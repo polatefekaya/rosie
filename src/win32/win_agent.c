@@ -5,8 +5,10 @@
 #include "core/rosie_agent.h"
 #include "core/rosie_base.h"
 #include "core/rosie_cu_bridge.h"
+#include "core/rosie_db.h"
 #include "core/rosie_memory.h"
 #include "core/rosie_privacy.h"
+#include "core/rosie_sqlite_stores.h"
 #include "core/rosie_workflow_state.h"
 #include "win_crop.h"
 #include "win_deliver.h"
@@ -35,6 +37,8 @@ struct RosieWinAgent {
     RosieRemoteClient *remote_cli;
     RosieCuBridge     *bridge;
     RosieAgent        *agent;
+    RosieDb            db;
+    bool               db_ready;
     RosieUserMemory    user_mem;
     CRITICAL_SECTION   mu;
     volatile LONG      shutting_down;
@@ -723,7 +727,26 @@ RosieWinAgent *rosie_win_agent_new(HINSTANCE hinst, const RosieConfig *cfg) {
 
     char *data_dir = rosie_user_data_dir();
     if (data_dir) {
+        char *rdir  = rosie_fs_join(data_dir, "rosie");
         char *mpath = rosie_fs_join3(data_dir, "rosie", "memory.jsonl");
+        char *dbp   = rosie_db_default_path(rdir);
+        if (dbp && rosie_db_open(&wa->db, dbp)) {
+            wa->db_ready = true;
+            rosie_db_set_shared(&wa->db);
+            RosieAuthzCtx owner_az;
+            rosie_authz_ctx_init(&owner_az, "You", ROSIE_ROLE_OWNER, rdir ? rdir : data_dir);
+            char *spath = rosie_spk_vault_default_path();
+            char *mvdir = rosie_meeting_vault_dir(&wa->cfg);
+            char *wfdir = rosie_wf_state_default_dir();
+            char *hpath = rosie_fs_join(rdir ? rdir : data_dir, "history.jsonl");
+            (void)rosie_db_migrate_legacy_all(&wa->db, &owner_az, rdir, mvdir, spath, hpath, mpath, wfdir);
+            free(spath);
+            free(mvdir);
+            free(wfdir);
+            free(hpath);
+        }
+        free(dbp);
+        free(rdir);
         free(data_dir);
         if (mpath) {
             rosie_usermem_init(&wa->user_mem, mpath);
@@ -787,6 +810,11 @@ void rosie_win_agent_free(RosieWinAgent *wa) {
 
     if (wa->agent)  { rosie_agent_free(wa->agent); wa->agent = NULL; }
     if (wa->bridge) { rosie_cu_bridge_stop(wa->bridge); wa->bridge = NULL; }
+    if (wa->db_ready) {
+        rosie_db_set_shared(NULL);
+        rosie_db_close(&wa->db);
+        wa->db_ready = false;
+    }
     rosie_config_clear(&wa->cfg);
     DeleteCriticalSection(&wa->mu);
     free(wa);

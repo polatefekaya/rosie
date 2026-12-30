@@ -233,6 +233,7 @@ typedef struct {
     bool                privacy_quiet_hours;      /* enable quiet-hours TTS attenuation (default false) */
     int                 privacy_quiet_start_hour; /* quiet hours start [0..23] (default 22) */
     int                 privacy_quiet_end_hour;   /* quiet hours end [0..23] (default 7) */
+    bool                vault_encrypt_default;    /* opt-in RSE2 encryption for new Drop-Vault uploads (default false) */
 
     /* Thin-client remote Rosie server connection ([remote] in config.toml). */
     bool                remote_enabled;           /* true -> 0 MB local VRAM, stream to remote server */

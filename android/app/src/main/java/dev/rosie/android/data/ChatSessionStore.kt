@@ -1,6 +1,7 @@
 package dev.rosie.android.data
 
 import android.content.Context
+import dev.rosie.android.core.RosieMarkdown
 
 /**
  * Persistence contract so `ChatSessionStore` works identically on Android (`SharedPreferences`)
@@ -68,8 +69,8 @@ internal object RecordCodec {
 }
 
 /**
- * Multi-window chat thread manager with local persistence, incognito isolation, and
- * clean prose normalization (strips raw markdown clutter and `<think>` blocks).
+ * Multi-window chat thread manager with local persistence, pinning, search, incognito isolation,
+ * rich Markdown preservation (for editorial rendering), and clean prose extraction (for TTS).
  */
 class ChatSessionStore(private val backing: KeyValueBacking = InMemoryBacking()) {
 
@@ -81,6 +82,8 @@ class ChatSessionStore(private val backing: KeyValueBacking = InMemoryBacking())
         val text: String,
         val timestampMs: Long,
         val taskTag: String = "",
+        val markdown: String = text,
+        val thinking: String = "",
     )
 
     data class Window(
@@ -89,6 +92,7 @@ class ChatSessionStore(private val backing: KeyValueBacking = InMemoryBacking())
         val createdMs: Long,
         val updatedMs: Long,
         val incognito: Boolean = false,
+        val pinned: Boolean = false,
         val messages: List<Message> = emptyList(),
     )
 
@@ -104,7 +108,17 @@ class ChatSessionStore(private val backing: KeyValueBacking = InMemoryBacking())
         }
     }
 
-    fun listWindows(): List<Window> = windows.toList()
+    fun listWindows(): List<Window> =
+        windows.sortedWith(compareByDescending<Window> { it.pinned }.thenByDescending { it.updatedMs })
+
+    fun searchWindows(query: String): List<Window> {
+        val q = query.trim()
+        if (q.isEmpty()) return listWindows()
+        return listWindows().filter { w ->
+            w.title.contains(q, ignoreCase = true) ||
+                w.messages.any { it.text.contains(q, ignoreCase = true) }
+        }
+    }
 
     fun activeWindow(): Window {
         return windows.firstOrNull { it.id == activeId } ?: windows.first().also { activeId = it.id }
@@ -132,6 +146,7 @@ class ChatSessionStore(private val backing: KeyValueBacking = InMemoryBacking())
             createdMs = now,
             updatedMs = now,
             incognito = incognito,
+            pinned = false,
             messages = emptyList(),
         )
         windows.add(0, win)
@@ -141,13 +156,22 @@ class ChatSessionStore(private val backing: KeyValueBacking = InMemoryBacking())
     }
 
     fun renameWindow(id: String, newTitle: String): Boolean {
-        val clean = newTitle.trim().take(48)
+        val clean = newTitle.trim().take(64)
         if (clean.isEmpty()) return false
         val idx = windows.indexOfFirst { it.id == id }
         if (idx < 0) return false
         windows[idx] = windows[idx].copy(title = clean, updatedMs = System.currentTimeMillis())
         persist()
         return true
+    }
+
+    fun togglePin(id: String): Boolean {
+        val idx = windows.indexOfFirst { it.id == id }
+        if (idx < 0) return false
+        val next = !windows[idx].pinned
+        windows[idx] = windows[idx].copy(pinned = next)
+        persist()
+        return next
     }
 
     fun setWindowIncognito(id: String, incognito: Boolean): Window {
@@ -168,7 +192,7 @@ class ChatSessionStore(private val backing: KeyValueBacking = InMemoryBacking())
             return createWindow("Rosie", incognito = false)
         }
         if (activeId == id) {
-            activeId = windows.first().id
+            activeId = listWindows().first().id
         }
         persist()
         return activeWindow()
@@ -189,7 +213,10 @@ class ChatSessionStore(private val backing: KeyValueBacking = InMemoryBacking())
         taskTag: String = "",
         windowId: String = activeWindow().id,
     ): Message {
+        val parsed = if (role == Role.ASSISTANT) RosieMarkdown.extractThinking(rawText) else null
         val cleanText = if (role == Role.ASSISTANT) cleanProse(rawText) else rawText.trim()
+        val richMd = if (role == Role.ASSISTANT) (parsed?.visibleMarkdown?.ifBlank { cleanText } ?: cleanText) else rawText.trim()
+        val think = parsed?.thinkingTrace.orEmpty()
         val now = System.currentTimeMillis()
         val msg = Message(
             id = "m_${now}_${seq++}",
@@ -197,18 +224,19 @@ class ChatSessionStore(private val backing: KeyValueBacking = InMemoryBacking())
             text = cleanText,
             timestampMs = now,
             taskTag = taskTag.trim(),
+            markdown = richMd,
+            thinking = think,
         )
         val idx = windows.indexOfFirst { it.id == windowId }
         if (idx >= 0) {
             val cur = windows[idx]
             val nextMsgs = (cur.messages + msg).takeLast(120)
-            // Auto-title untitled default thread from first user prompt
             val autoTitle = if (
                 role == Role.USER &&
                 cur.messages.isEmpty() &&
                 (cur.title == "Rosie" || cur.title.startsWith("Chat "))
             ) {
-                cleanText.replace('\n', ' ').trim().take(28).ifEmpty { cur.title }
+                cleanText.replace('\n', ' ').trim().take(36).ifEmpty { cur.title }
             } else {
                 cur.title
             }
@@ -228,7 +256,8 @@ class ChatSessionStore(private val backing: KeyValueBacking = InMemoryBacking())
                 .append(RecordCodec.esc(w.id)).append('|')
                 .append(RecordCodec.esc(w.title)).append('|')
                 .append(w.createdMs).append('|')
-                .append(w.updatedMs).append('\n')
+                .append(w.updatedMs).append('|')
+                .append(if (w.pinned) "1" else "0").append('\n')
             for (m in w.messages) {
                 sb.append("MSG|")
                     .append(RecordCodec.esc(w.id)).append('|')
@@ -236,7 +265,9 @@ class ChatSessionStore(private val backing: KeyValueBacking = InMemoryBacking())
                     .append(m.role.name).append('|')
                     .append(m.timestampMs).append('|')
                     .append(RecordCodec.esc(m.taskTag)).append('|')
-                    .append(RecordCodec.esc(m.text)).append('\n')
+                    .append(RecordCodec.esc(m.text)).append('|')
+                    .append(RecordCodec.esc(m.markdown)).append('|')
+                    .append(RecordCodec.esc(m.thinking)).append('\n')
             }
         }
         backing.putString(KEY_STATE, sb.toString())
@@ -258,7 +289,8 @@ class ChatSessionStore(private val backing: KeyValueBacking = InMemoryBacking())
                     val title = RecordCodec.unesc(parts[2])
                     val created = parts[3].toLongOrNull() ?: System.currentTimeMillis()
                     val updated = parts[4].toLongOrNull() ?: created
-                    byId[id] = Window(id, title, created, updated, incognito = false)
+                    val pinned = parts.size >= 6 && parts[5] == "1"
+                    byId[id] = Window(id, title, created, updated, incognito = false, pinned = pinned)
                     msgsByWin[id] = ArrayList()
                 }
                 "MSG" -> if (parts.size >= 7) {
@@ -268,7 +300,9 @@ class ChatSessionStore(private val backing: KeyValueBacking = InMemoryBacking())
                     val ts = parts[4].toLongOrNull() ?: 0L
                     val tag = RecordCodec.unesc(parts[5])
                     val txt = RecordCodec.unesc(parts[6])
-                    msgsByWin[wid]?.add(Message(mid, role, txt, ts, tag))
+                    val md = if (parts.size >= 8) RecordCodec.unesc(parts[7]).ifEmpty { txt } else txt
+                    val th = if (parts.size >= 9) RecordCodec.unesc(parts[8]) else ""
+                    msgsByWin[wid]?.add(Message(mid, role, txt, ts, tag, md, th))
                 }
             }
         }
@@ -294,7 +328,7 @@ class ChatSessionStore(private val backing: KeyValueBacking = InMemoryBacking())
         private val INLINE_CODE = Regex("`([^`]+)`")
         private val BULLET_PREFIX = Regex("(?m)^\\s*[-*+]\\s+")
 
-        /** Scrubs raw markdown syntax and hidden `<think>` traces into calm, readable prose. */
+        /** Scrubs raw markdown syntax and hidden `<think>` traces into calm, speakable prose. */
         fun cleanProse(raw: String): String {
             var s = raw.replace(THINK_BLOCK, "")
             s = s.replace(FENCE_LINE, "")

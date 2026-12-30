@@ -29,6 +29,8 @@ data class RosieConfigData(
     val customColor2: Int = 0xFFF58094.toInt(),
     // Companion App & Mascot preferences
     val mascotPersonality: String = "playful", // "playful" | "calm"
+    val mascotColorMode: String = "theme", // "theme" | "rose" | "ink"
+    val motionMode: String = "system", // "system" | "full" | "reduced"
     val ttsEnabled: Boolean = true,
     val ttsSpeed: Float = 1.08f,
     val ttsVoice: String = "F1",
@@ -128,6 +130,8 @@ class RosiePrefs(context: Context) {
         customColor1 = sp.getInt("custom_c1", 0xFFC23870.toInt()),
         customColor2 = sp.getInt("custom_c2", 0xFFF58094.toInt()),
         mascotPersonality = sp.getString("mascot_personality", "playful") ?: "playful",
+        mascotColorMode = sp.getString("mascot_color_mode", "theme") ?: "theme",
+        motionMode = sp.getString("motion_mode", "system") ?: "system",
         ttsEnabled = sp.getBoolean("tts_enabled", true),
         ttsSpeed = sp.getFloat("tts_speed", 1.08f),
         ttsVoice = sp.getString("tts_voice", "F1") ?: "F1",
@@ -162,6 +166,8 @@ class RosiePrefs(context: Context) {
             .putInt("custom_c1", cfg.customColor1)
             .putInt("custom_c2", cfg.customColor2)
             .putString("mascot_personality", cfg.mascotPersonality)
+            .putString("mascot_color_mode", cfg.mascotColorMode)
+            .putString("motion_mode", cfg.motionMode)
             .putBoolean("tts_enabled", cfg.ttsEnabled)
             .putFloat("tts_speed", cfg.ttsSpeed.coerceIn(0.75f, 1.50f))
             .putString("tts_voice", cfg.ttsVoice)

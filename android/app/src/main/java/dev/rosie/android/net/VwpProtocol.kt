@@ -78,6 +78,16 @@ object VwpProtocol {
     const val MSG_APPROVAL_RESP: Int = 0x20
     const val MSG_VAULT_QUERY: Int = 0x21
     const val MSG_VAULT_RESP: Int = 0x22
+    const val MSG_VAULT_BLOB_REQ: Int = 0x23
+    const val MSG_VAULT_BLOB_RESP: Int = 0x24
+
+    // Vault binary blob ops (mirrors VwpVaultBlobOp in rosie_vwp.h)
+    const val VBLOB_PUT_INIT: Int = 1
+    const val VBLOB_PUT_CHUNK: Int = 2
+    const val VBLOB_PUT_STATUS: Int = 3
+    const val VBLOB_PUT_COMMIT: Int = 4
+    const val VBLOB_PUT_ABORT: Int = 5
+    const val VBLOB_GET_CHUNK: Int = 6
 
     // Chat ops & flags
     const val CHAT_OP_START: Int = 1
@@ -362,6 +372,25 @@ object VwpProtocol {
         val reqId: Int,
         val ok: Boolean,
         val results: String,
+    )
+
+    data class VaultBlobReqMsg(
+        val reqId: Int,
+        val op: Int,
+        val offset: Long = 0L,
+        val totalSize: Long = 0L,
+        val metaJson: String = "",
+        val data: ByteArray = ByteArray(0),
+    )
+
+    data class VaultBlobRespMsg(
+        val reqId: Int,
+        val op: Int,
+        val ok: Boolean,
+        val offset: Long = 0L,
+        val totalSize: Long = 0L,
+        val metaJson: String = "",
+        val data: ByteArray = ByteArray(0),
     )
 
     private fun utf8(s: String?): ByteArray = (s ?: "").toByteArray(StandardCharsets.UTF_8)
@@ -666,6 +695,35 @@ object VwpProtocol {
         bb.putInt(m.reqId)
         bb.put((if (m.ok) 1 else 0).toByte())
         bb.putInt(rb.size).put(rb)
+        return bb.array()
+    }
+
+    fun encodeVaultBlobReq(seq: Int, m: VaultBlobReqMsg): ByteArray {
+        val mb = utf8Max(m.metaJson, 65535)
+        val db = m.data
+        val bb = alloc(MSG_VAULT_BLOB_REQ, 0, seq, 4 + 1 + 8 + 8 + 2 + mb.size + 4 + db.size)
+        bb.putInt(m.reqId)
+        bb.put(m.op.toByte())
+        bb.putLong(m.offset)
+        bb.putLong(m.totalSize)
+        bb.putShort(mb.size.toShort()).put(mb)
+        bb.putInt(db.size)
+        if (db.isNotEmpty()) bb.put(db)
+        return bb.array()
+    }
+
+    fun encodeVaultBlobResp(seq: Int, m: VaultBlobRespMsg): ByteArray {
+        val mb = utf8Max(m.metaJson, 65535)
+        val db = m.data
+        val bb = alloc(MSG_VAULT_BLOB_RESP, 0, seq, 4 + 1 + 1 + 8 + 8 + 2 + mb.size + 4 + db.size)
+        bb.putInt(m.reqId)
+        bb.put(m.op.toByte())
+        bb.put((if (m.ok) 1 else 0).toByte())
+        bb.putLong(m.offset)
+        bb.putLong(m.totalSize)
+        bb.putShort(mb.size.toShort()).put(mb)
+        bb.putInt(db.size)
+        if (db.isNotEmpty()) bb.put(db)
         return bb.array()
     }
 
@@ -1001,5 +1059,30 @@ object VwpProtocol {
         val ok = (bb.get().toInt() and 0xFF) != 0
         val results = readStrU32(bb) ?: return null
         return VaultRespMsg(reqId, ok, results)
+    }
+
+    fun decodeVaultBlobReq(frame: ByteArray): VaultBlobReqMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 21) return null
+        val reqId = bb.int
+        val op = bb.get().toInt() and 0xFF
+        val offset = bb.long
+        val totalSize = bb.long
+        val meta = readStrU16(bb) ?: return null
+        val data = readBytesU32(bb) ?: return null
+        return VaultBlobReqMsg(reqId, op, offset, totalSize, meta, data)
+    }
+
+    fun decodeVaultBlobResp(frame: ByteArray): VaultBlobRespMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 22) return null
+        val reqId = bb.int
+        val op = bb.get().toInt() and 0xFF
+        val ok = (bb.get().toInt() and 0xFF) != 0
+        val offset = bb.long
+        val totalSize = bb.long
+        val meta = readStrU16(bb) ?: return null
+        val data = readBytesU32(bb) ?: return null
+        return VaultBlobRespMsg(reqId, op, ok, offset, totalSize, meta, data)
     }
 }

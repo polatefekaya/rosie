@@ -138,6 +138,14 @@ typedef struct {
         void       *userdata
     );
 
+    /* Optional (Slice 1): owner-authenticated binary chunked Drop-Vault upload/download RPC
+     * (`VWP_MSG_VAULT_BLOB_REQ` -> `VWP_MSG_VAULT_BLOB_RESP`). Gated on `cli->is_owner && !cli->is_satellite`. */
+    bool (*vault_blob)(
+        const VwpVaultBlobReqMsg *req,
+        VwpVaultBlobRespMsg      *resp_out,
+        void                     *userdata
+    );
+
     /* Optional override for server cert directory (NULL -> default ~/.local/share/rosie/server). */
     const char *cert_dir_override;
 

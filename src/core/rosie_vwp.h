@@ -109,7 +109,19 @@ typedef enum {
     VWP_MSG_APPROVAL_RESP = 0x20,
     VWP_MSG_VAULT_QUERY   = 0x21,
     VWP_MSG_VAULT_RESP    = 0x22,
+    /* Slice 1: Server-Centric Drop-Vault Binary Chunked Transfer (0 base64 overhead!) */
+    VWP_MSG_VAULT_BLOB_REQ  = 0x23,
+    VWP_MSG_VAULT_BLOB_RESP = 0x24,
 } VwpMsgType;
+
+typedef enum {
+    VWP_VBLOB_PUT_INIT   = 1,
+    VWP_VBLOB_PUT_CHUNK  = 2,
+    VWP_VBLOB_PUT_STATUS = 3,
+    VWP_VBLOB_PUT_COMMIT = 4,
+    VWP_VBLOB_PUT_ABORT  = 5,
+    VWP_VBLOB_GET_CHUNK  = 6,
+} VwpVaultBlobOp;
 
 typedef enum {
     VWP_PQ_INIT_SERVER = 0, /* Server -> Client: pk[1216] + server_nonce[32] */
@@ -399,6 +411,27 @@ typedef struct {
     char    *results;                    /* heap-allocated (freed by vwp_vault_resp_clear) */
 } VwpVaultRespMsg;
 
+typedef struct {
+    uint32_t req_id;
+    uint8_t  op;                         /* VwpVaultBlobOp */
+    uint64_t offset;                     /* byte offset for PUT_CHUNK / GET_CHUNK */
+    uint64_t total_size;                 /* expected_size (PUT_INIT) or requested cap (GET_CHUNK) */
+    char     meta_json[1024];            /* compact JSON args: upload_id/file_id/scope/rel_path/sha256/... */
+    uint8_t *data;                       /* heap-allocated binary chunk (freed by vwp_vault_blob_req_clear) */
+    uint32_t data_len;
+} VwpVaultBlobReqMsg;
+
+typedef struct {
+    uint32_t req_id;
+    uint8_t  op;                         /* echoed VwpVaultBlobOp */
+    bool     ok;
+    uint64_t offset;                     /* bytes_received (PUT) or next_offset (GET) */
+    uint64_t total_size;                 /* total file bytes (GET) */
+    char     meta_json[1024];            /* compact JSON result: file_id/state/error/sha256 */
+    uint8_t *data;                       /* heap-allocated binary chunk (freed by vwp_vault_blob_resp_clear) */
+    uint32_t data_len;
+} VwpVaultBlobRespMsg;
+
 /* Clear heap fields of decoded messages */
 void vwp_start_clear(VwpStartMsg *m);
 void vwp_preview_clear(VwpPreviewMsg *m);
@@ -412,6 +445,8 @@ void vwp_agent_cmd_clear(VwpAgentCmdMsg *m);
 void vwp_chat_req_clear(VwpChatReqMsg *m);
 void vwp_chat_resp_clear(VwpChatRespMsg *m);
 void vwp_vault_resp_clear(VwpVaultRespMsg *m);
+void vwp_vault_blob_req_clear(VwpVaultBlobReqMsg *m);
+void vwp_vault_blob_resp_clear(VwpVaultBlobRespMsg *m);
 
 /* ---------- Encoders (each resets `out` and writes a complete VWP1 frame) ---------- */
 bool vwp_encode_auth(VwpBuf *out, uint32_t seq, const char *token, const char *device_name);
@@ -456,6 +491,8 @@ bool vwp_encode_approval_req(VwpBuf *out, uint32_t seq, const VwpApprovalReqMsg 
 bool vwp_encode_approval_resp(VwpBuf *out, uint32_t seq, const VwpApprovalRespMsg *m);
 bool vwp_encode_vault_query(VwpBuf *out, uint32_t seq, const VwpVaultQueryMsg *m);
 bool vwp_encode_vault_resp(VwpBuf *out, uint32_t seq, const VwpVaultRespMsg *m);
+bool vwp_encode_vault_blob_req(VwpBuf *out, uint32_t seq, const VwpVaultBlobReqMsg *m);
+bool vwp_encode_vault_blob_resp(VwpBuf *out, uint32_t seq, const VwpVaultBlobRespMsg *m);
 
 /* ---------- Decoders (accept payload after 8-byte header, or full frame for FINAL) ---------- */
 bool vwp_decode_auth(const uint8_t *payload, size_t len, VwpAuthMsg *out);
@@ -488,6 +525,8 @@ bool vwp_decode_approval_req(const uint8_t *payload, size_t len, VwpApprovalReqM
 bool vwp_decode_approval_resp(const uint8_t *payload, size_t len, VwpApprovalRespMsg *out);
 bool vwp_decode_vault_query(const uint8_t *payload, size_t len, VwpVaultQueryMsg *out);
 bool vwp_decode_vault_resp(const uint8_t *payload, size_t len, VwpVaultRespMsg *out);
+bool vwp_decode_vault_blob_req(const uint8_t *payload, size_t len, VwpVaultBlobReqMsg *out);
+bool vwp_decode_vault_blob_resp(const uint8_t *payload, size_t len, VwpVaultBlobRespMsg *out);
 
 #ifdef __cplusplus
 }

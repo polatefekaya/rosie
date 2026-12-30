@@ -784,6 +784,8 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
             cfg->privacy_quiet_start_hour = ROSIE_CLAMP((int)strtol(val, NULL, 10), 0, 23);
         } else if (rosie_str_eq(key, "quiet_end_hour")) {
             cfg->privacy_quiet_end_hour = ROSIE_CLAMP((int)strtol(val, NULL, 10), 0, 23);
+        } else if (rosie_str_eq(key, "vault_encrypt_default")) {
+            cfg->vault_encrypt_default = rosie_str_ieq(val, "true");
         }
     }
 
@@ -1318,6 +1320,7 @@ void rosie_config_load(
         .privacy_quiet_hours         = false,
         .privacy_quiet_start_hour    = 22,
         .privacy_quiet_end_hour      = 7,
+        .vault_encrypt_default       = false,
         .remote_enabled              = false,
         .remote_host                 = rosie_strdup(""),
         .remote_port                 = 7878,
@@ -1668,6 +1671,8 @@ bool rosie_config_save_privacy(const char *config_path, const RosieConfig *cfg) 
     ok = ok && rosie_config_write_key(config_path, "privacy", "quiet_start_hour", num);
     snprintf(num, sizeof(num), "%d", ROSIE_CLAMP(cfg->privacy_quiet_end_hour, 0, 23));
     ok = ok && rosie_config_write_key(config_path, "privacy", "quiet_end_hour", num);
+    ok = ok && rosie_config_write_key(config_path, "privacy", "vault_encrypt_default",
+                                      cfg->vault_encrypt_default ? "true" : "false");
     return ok;
 }
 

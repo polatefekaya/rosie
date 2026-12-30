@@ -273,6 +273,9 @@ static bool hud_meeting_brain_fn(const char *sys_prompt, const char *user_prompt
 static bool hud_meeting_is_active_fn(void *userdata);
 static bool hud_meeting_voice_action_cb(int intent_id, const char *arg,
                                         char *reply_out, size_t reply_cap, void *userdata);
+static bool hud_meeting_snap_json_cb(char *json_out, size_t json_cap, void *userdata);
+static bool hud_meeting_companion_op_cb(const char *op, const char *arg1, const char *arg2,
+                                        char *reply_out, size_t reply_cap, void *userdata);
 static void hud_on_call_nudge_dismissed(const char *app_name, void *userdata);
 static void on_agent_ui_snap(const RosieAgentSnapshot *snap, void *userdata);
 static void on_chat_ui_snap(const RosieChatSnapshot *snap, void *userdata);
@@ -809,6 +812,17 @@ static bool hud_srv_vault_query(
     return rosie_linux_agent_companion_rpc(h->agent, q, results_out, results_cap);
 }
 
+static bool hud_srv_vault_blob(
+    const VwpVaultBlobReqMsg *req,
+    VwpVaultBlobRespMsg      *resp_out,
+    void                     *userdata
+) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !h->agent || !req || !resp_out) return false;
+    if (atomic_load_explicit(&h->shutting_down, memory_order_acquire)) return false;
+    return rosie_linux_agent_vault_blob(h->agent, req, resp_out);
+}
+
 typedef struct {
     HudApp           *h;
     RosieChatSnapshot snap;
@@ -1073,6 +1087,7 @@ static void hud_sync_network_server(HudApp *h) {
         .chat_op            = hud_srv_chat_op,
         .chat_op_stream     = hud_srv_chat_op_stream,
         .vault_query        = hud_srv_vault_query,
+        .vault_blob         = hud_srv_vault_blob,
         .pq_pairing_pin     = pq_pin,
         .userdata           = h,
     };
@@ -3480,6 +3495,7 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
         vox_meeting_engine_set_veil(h->meeting, hud_on_capture_veil, h);
         vox_meeting_hud_set_nudge_dismiss_cb(h->meeting_hud, hud_on_call_nudge_dismissed, h);
         rosie_linux_agent_set_meeting_host(h->agent, hud_meeting_is_active_fn, hud_meeting_voice_action_cb, h);
+        rosie_linux_agent_set_meeting_companion_cb(h->agent, hud_meeting_snap_json_cb, hud_meeting_companion_op_cb, h);
         hud_sync_agent_live_flags(h);
         hud_sync_remote_client(h);
     }
@@ -3814,6 +3830,172 @@ static bool hud_meeting_voice_action_cb(int intent_id, const char *arg,
         default:
             return false;
     }
+}
+
+static bool hud_meeting_snap_json_cb(char *json_out, size_t json_cap, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!json_out || json_cap < 32u) return false;
+    if (!h || !h->meeting) {
+        rosie_strlcpy(json_out, "{\"active\":false}", json_cap);
+        return true;
+    }
+    VoxMeetingSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    vox_meeting_snapshot(h->meeting, &snap);
+
+    const char *cap_str = rosie_meeting_capture_name(snap.capture_mode);
+    const char *sub_str = rosie_subtitle_mode_name(snap.subtitle_mode);
+
+    RosieStr js;
+    rosie_str_init(&js, 1024u);
+    rosie_str_append_fmt(
+        &js,
+        "{\"active\":%s,\"paused\":%s,\"summarizing\":%s,\"asking\":%s,\"bookmarking\":%s,"
+        "\"captureMode\":\"%s\",\"subtitleMode\":\"%s\",\"elapsedMs\":%lld,"
+        "\"segments\":%zu,\"notes\":%zu,\"bookmarks\":%zu,\"meetingId\":\"",
+        snap.active ? "true" : "false",
+        snap.paused ? "true" : "false",
+        snap.summarizing ? "true" : "false",
+        snap.asking ? "true" : "false",
+        snap.bookmarking ? "true" : "false",
+        cap_str,
+        sub_str,
+        (long long)snap.elapsed_ms,
+        snap.segment_count,
+        snap.note_count,
+        snap.bookmark_count);
+    rosie_json_append_escaped(&js, snap.meeting_id);
+    rosie_str_append(&js, "\",\"title\":\"");
+    rosie_json_append_escaped(&js, snap.title);
+    rosie_str_append(&js, "\",\"subtitleText\":\"");
+    rosie_json_append_escaped(&js, snap.subtitle_text);
+    rosie_str_append(&js, "\",\"subtitleSpeaker\":\"");
+    rosie_json_append_escaped(&js, snap.subtitle_speaker);
+    rosie_str_append(&js, "\",\"lastTranscript\":\"");
+    rosie_json_append_escaped(&js, snap.last_transcript);
+    rosie_str_append(&js, "\",\"lastQuestion\":\"");
+    rosie_json_append_escaped(&js, snap.last_question);
+    rosie_str_append(&js, "\",\"lastAnswer\":\"");
+    rosie_json_append_escaped(&js, snap.last_answer);
+    rosie_str_append(&js, "\",\"flashMsg\":\"");
+    rosie_json_append_escaped(&js, snap.flash_msg);
+    rosie_str_append(&js, "\"}");
+    rosie_strlcpy(json_out, js.data ? js.data : "{\"active\":false}", json_cap);
+    rosie_str_clear(&js);
+    return true;
+}
+
+static bool hud_meeting_companion_op_cb(const char *op, const char *arg1, const char *arg2,
+                                        char *reply_out, size_t reply_cap, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !h->meeting || !op) return false;
+    if (reply_out && reply_cap > 0u) reply_out[0] = '\0';
+
+    if (strcmp(op, "mtg_start") == 0) {
+        if (arg1 && strcmp(arg1, "subtitles") == 0) {
+            bool ok = vox_meeting_start_subtitles(h->meeting);
+            hud_sync_agent_live_flags(h);
+            return ok;
+        }
+        RosieMeetingCaptureMode mode = ROSIE_MEETING_DUAL;
+        bool use_ov = false;
+        if (arg1 && *arg1) {
+            if (strcmp(arg1, "both") == 0) { mode = ROSIE_MEETING_DUAL; use_ov = true; }
+            else if (rosie_meeting_capture_parse(arg1, &mode)) { use_ov = true; }
+        }
+        bool ok = vox_meeting_start(h->meeting, mode, use_ov);
+        hud_sync_agent_live_flags(h);
+        return ok;
+    }
+    if (strcmp(op, "mtg_pause") == 0) {
+        vox_meeting_toggle_pause(h->meeting);
+        return true;
+    }
+    if (strcmp(op, "mtg_stop") == 0) {
+        vox_meeting_finish(h->meeting, (arg1 && *arg1) ? arg1 : NULL, NULL, NULL);
+        hud_sync_agent_live_flags(h);
+        return true;
+    }
+    if (strcmp(op, "mtg_cancel") == 0) {
+        vox_meeting_cancel(h->meeting);
+        hud_sync_agent_live_flags(h);
+        return true;
+    }
+    if (strcmp(op, "mtg_note") == 0 && arg1 && *arg1) {
+        vox_meeting_add_note(h->meeting, arg1);
+        return true;
+    }
+    if (strcmp(op, "mtg_bookmark") == 0) {
+        vox_meeting_trigger_bookmark(h->meeting);
+        return true;
+    }
+    if (strcmp(op, "mtg_ask") == 0) {
+        int64_t recent_ms = (arg1 && *arg1) ? (int64_t)strtoll(arg1, NULL, 10) : 0;
+        const char *q = (arg2 && *arg2) ? arg2 : "Summarize what I just missed in 3 short bullets.";
+        vox_meeting_ask(h->meeting, q, recent_ms);
+        return true;
+    }
+    if (strcmp(op, "mtg_subtitles") == 0) {
+        RosieSubtitleMode sm = ROSIE_SUB_OFF;
+        if (arg1 && strcmp(arg1, "live") == 0) vox_meeting_set_subtitles(h->meeting, ROSIE_SUB_ORIGINAL);
+        else if (arg1 && *arg1 && rosie_subtitle_mode_parse(arg1, &sm)) vox_meeting_set_subtitles(h->meeting, sm);
+        else vox_meeting_cycle_subtitles(h->meeting);
+        return true;
+    }
+    if (strcmp(op, "mtg_rename_speaker") == 0 && arg1 && *arg1 && arg2 && *arg2) {
+        return vox_meeting_rename_speaker(h->meeting, arg1, arg2) > 0u;
+    }
+    if (strcmp(op, "mtg_vault_ask") == 0 && arg1 && *arg1 && arg2 && *arg2) {
+        VoxConfig csnap;
+        hud_clone_cfg(h, &csnap);
+        char *vdir = rosie_meeting_vault_dir(&csnap);
+        RosieMeetingRecord rec;
+        rosie_meeting_record_init(&rec);
+        bool ok = false;
+        if (vdir && rosie_meeting_load(vdir, arg1, &rec)) {
+            char linked_ctx[2048] = "";
+            if (h->agent) {
+                (void)rosie_linux_agent_meeting_vault_context(h->agent, arg1, linked_ctx, sizeof(linked_ctx));
+            }
+            const char *eff_q = arg2;
+            char *aug_q = NULL;
+            if (linked_ctx[0]) {
+                size_t cap = strlen(arg2) + strlen(linked_ctx) + 96u;
+                aug_q = (char *)malloc(cap);
+                if (aug_q) {
+                    snprintf(aug_q, cap, "%s\n\n%s", arg2, linked_ctx);
+                    eff_q = aug_q;
+                }
+            }
+            char *ans = vox_meeting_vault_ask(&csnap, &rec, eff_q);
+            free(aug_q);
+            if (ans) {
+                if (reply_out && reply_cap > 0u) rosie_strlcpy(reply_out, ans, reply_cap);
+                free(ans);
+                ok = true;
+            }
+        }
+        rosie_meeting_record_clear(&rec);
+        free(vdir);
+        vox_config_clear(&csnap);
+        return ok;
+    }
+    if (strcmp(op, "mtg_vault_resummarize") == 0 && arg1 && *arg1) {
+        VoxConfig csnap;
+        hud_clone_cfg(h, &csnap);
+        char *vdir = rosie_meeting_vault_dir(&csnap);
+        RosieMeetingRecord rec;
+        rosie_meeting_record_init(&rec);
+        bool ok = false;
+        if (vdir && rosie_meeting_load(vdir, arg1, &rec)) {
+            ok = vox_meeting_vault_resummarize(&csnap, vdir, &rec, (arg2 && *arg2) ? arg2 : NULL);
+        }
+        rosie_meeting_record_clear(&rec);
+        free(vdir);
+        vox_config_clear(&csnap);
+        return ok;
+    }
+    return false;
 }
 
 static void hud_on_call_nudge_dismissed(const char *app_name, void *userdata) {

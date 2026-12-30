@@ -226,6 +226,7 @@ typedef enum {
     OID_PRIV_PANIC_LOCK,
     OID_PRIV_VAULT_PRIV,
     OID_PRIV_VAULT_SHARED,
+    OID_PRIV_VAULT_ENCRYPT,
     OID_PRIV_AUDIT_VERIFY,
     /* Profiles (M62 / M65 / M73 / M76) */
     OID_PROF_MANAGE,
@@ -234,6 +235,7 @@ typedef enum {
     OID_PROF_ROLE,
     OID_PROF_LANG,
     OID_PROF_VOICE,
+    OID_PROF_AGENT_PROMPT,
     OID_PROF_REMOVE,
     /* Smart Home (M69 / M73 / M76: Simultaneous Dual MQTT + Home Assistant + Auto-Discovery) */
     OID_IOT_MQTT_ON,
@@ -376,7 +378,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
     },
     {
         .name = "Privacy",
-        .opt_count = 8,
+        .opt_count = 9,
         .opts = {
             { OID_PRIV_INCOGNITO,     "Incognito",     "Zero disk writes",                                           OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_PRIV_AUTO_HUSH,     "Auto-Hush",     "Mute over private apps",                                     OPT_BOOL,     0.0,    1.0,   1.0, false },
@@ -385,12 +387,13 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
             { OID_PRIV_PANIC_LOCK,    "Lock Now",      "Lock Rosie immediately",                                     OPT_ACTION,   0.0,    1.0,   1.0, false },
             { OID_PRIV_VAULT_PRIV,    "Private Vault", "Open private folder",                                        OPT_ACTION,   0.0,    1.0,   1.0, false },
             { OID_PRIV_VAULT_SHARED,  "Shared Vault",  "Open shared folder",                                         OPT_ACTION,   0.0,    1.0,   1.0, false },
+            { OID_PRIV_VAULT_ENCRYPT, "Encrypt Vault", "Opt-in RSE2 encryption for new Drop-Vault uploads",          OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_PRIV_AUDIT_VERIFY,  "Audit Log",     "Verify audit hash chain",                                    OPT_ACTION,   0.0,    1.0,   1.0, false },
         },
     },
     {
         .name = "Profiles",
-        .opt_count = 7,
+        .opt_count = 8,
         .opts = {
             { OID_PROF_MANAGE,        "Profile",       "Switch active speaker",                                      OPT_CHOICE,   0.0,    1.0,   1.0, false },
             { OID_PROF_RENAME,        "Rename",        "Give this profile a custom name",                            OPT_ACTION,   0.0,    1.0,   1.0, false },
@@ -398,6 +401,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
             { OID_PROF_ROLE,          "Role",          "Speaker permission tier",                                    OPT_CHOICE,   0.0,    3.0,   1.0, false },
             { OID_PROF_LANG,          "Language",      "Preferred spoken language",                                  OPT_CHOICE,   0.0,    5.0,   1.0, false },
             { OID_PROF_VOICE,         "Voice",         "Preferred TTS voice",                                        OPT_CHOICE,   0.0,    5.0,   1.0, false },
+            { OID_PROF_AGENT_PROMPT,  "Agent Prompt",  "Per-profile instructions for Rosie (paste from clipboard)",  OPT_ACTION,   0.0,    1.0,   1.0, false },
             { OID_PROF_REMOVE,        "Remove",        "Delete selected profile",                                    OPT_ACTION,   0.0,    1.0,   1.0, false },
         },
     },
@@ -584,7 +588,8 @@ typedef enum {
     CLIP_PASTE_IOT_MQTT_PASS,
     CLIP_PASTE_IOT_HA_URL,
     CLIP_PASTE_IOT_HA_TOKEN,
-    CLIP_PASTE_PROF_RENAME
+    CLIP_PASTE_PROF_RENAME,
+    CLIP_PASTE_PROF_AGENT_PROMPT
 } ClipPasteMode;
 
 typedef struct {
@@ -2365,6 +2370,7 @@ static int opt_choice_count(const SettingsApp *s, OptId id) {
         case OID_PRIV_PANIC_LOCK: return 2;
         case OID_PRIV_VAULT_PRIV: return 2;
         case OID_PRIV_VAULT_SHARED: return 2;
+        case OID_PRIV_VAULT_ENCRYPT: return 2;
         case OID_PRIV_AUDIT_VERIFY: return 2;
         case OID_PROF_MANAGE:     return (s && s->spk_vault.count > 0u) ? (int)s->spk_vault.count : 1;
         case OID_PROF_RENAME:     return 2;
@@ -2372,6 +2378,7 @@ static int opt_choice_count(const SettingsApp *s, OptId id) {
         case OID_PROF_ROLE:       return 4;
         case OID_PROF_LANG:       return 6;
         case OID_PROF_VOICE:      return 6;
+        case OID_PROF_AGENT_PROMPT: return 2;
         case OID_PROF_REMOVE:     return 2;
         case OID_IOT_MQTT_ON:     return 2;
         case OID_IOT_MQTT_HOST:   return 2;
@@ -2666,9 +2673,11 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_PRIV_VAULT_PRIV:
         case OID_PRIV_VAULT_SHARED:
         case OID_PRIV_AUDIT_VERIFY: return 0.0;
+        case OID_PRIV_VAULT_ENCRYPT: return c->vault_encrypt_default ? 1.0 : 0.0;
 
         case OID_PROF_MANAGE:      return (double)s->spk_sel_idx;
         case OID_PROF_RENAME:      return 0.0;
+        case OID_PROF_AGENT_PROMPT: return 0.0;
         case OID_PROF_ENROLL:      return 0.0;
         case OID_PROF_ROLE: {
             const RosieSpeakerProfile *sp = settings_selected_speaker(s);
@@ -2758,6 +2767,12 @@ static void opt_format_value(const SettingsApp *s, const SettingOpt *opt, char *
     if (opt->id == OID_PROF_RENAME) {
         const RosieSpeakerProfile *sp = settings_selected_speaker(s);
         snprintf(buf, cap, "%s", sp ? sp->name : "—");
+        return;
+    }
+    if (opt->id == OID_PROF_AGENT_PROMPT) {
+        const RosieSpeakerProfile *sp = settings_selected_speaker(s);
+        if (!sp || !sp->agent_prompt[0]) snprintf(buf, cap, "Default");
+        else snprintf(buf, cap, "%.18s…", sp->agent_prompt);
         return;
     }
     if (opt->id == OID_IOT_MQTT_HOST) {
@@ -3166,6 +3181,18 @@ static void settings_apply_iot_clip(SettingsApp *s, ClipPasteMode mode, const ch
         rosie_strlcpy(s->rename_buf, val, sizeof(s->rename_buf));
         s->rename_pristine = false;
         s->needs_redraw = true;
+    } else if (mode == CLIP_PASTE_PROF_AGENT_PROMPT) {
+        settings_reload_speakers(s);
+        const RosieSpeakerProfile *sp = settings_selected_speaker(s);
+        if (sp && rosie_spk_vault_set_agent_prompt(&s->spk_vault, sp->name, val)) {
+            char *spath = rosie_spk_vault_default_path();
+            if (spath) {
+                (void)rosie_spk_vault_save(&s->spk_vault, spath);
+                free(spath);
+            }
+            settings_show_toast(s, "Saved profile agent instructions", 1.8);
+            s->needs_redraw = true;
+        }
     }
     rosie_secure_zero(copy, strlen(copy));
     free(copy);
@@ -3908,6 +3935,12 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             rosie_config_write_key(p, "privacy", "auto_hush", s->cfg.privacy_auto_hush ? "true" : "false");
             settings_refresh_hub_status(s, false);
             break;
+        case OID_PRIV_VAULT_ENCRYPT:
+            s->cfg.vault_encrypt_default = (raw_val > 0.5);
+            rosie_config_write_key(p, "privacy", "vault_encrypt_default",
+                                   s->cfg.vault_encrypt_default ? "true" : "false");
+            settings_refresh_hub_status(s, false);
+            break;
         case OID_PRIV_IDLE_LOCK: {
             int idx = CLAMP((int)lrint(raw_val), 0, 4);
             s->cfg.privacy_idle_lock_min = kIdleLockVals[idx];
@@ -4013,6 +4046,9 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
         }
         case OID_PROF_RENAME:
             if ((int)lrint(raw_val) == 1) settings_profile_rename_begin(s);
+            return;
+        case OID_PROF_AGENT_PROMPT:
+            if ((int)lrint(raw_val) == 1) settings_paste_clip_for(s, CLIP_PASTE_PROF_AGENT_PROMPT);
             return;
         case OID_PROF_REMOVE:
             if ((int)lrint(raw_val) == 1) settings_profile_remove_selected(s);
@@ -4126,6 +4162,9 @@ static void settings_exec_opt_action(SettingsApp *s, const SettingOpt *opt) {
             break;
         case OID_PROF_RENAME:
             settings_profile_rename_begin(s);
+            break;
+        case OID_PROF_AGENT_PROMPT:
+            settings_paste_clip_for(s, CLIP_PASTE_PROF_AGENT_PROMPT);
             break;
         case OID_PROF_ENROLL:
             settings_enroll_start(s);

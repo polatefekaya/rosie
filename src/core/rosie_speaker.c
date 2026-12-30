@@ -1,6 +1,8 @@
 /* Pure C17 Portable Speaker Identity, Retroactive AHC Diarization & Multi-Prototype Voiceprint Vault. */
 #define _POSIX_C_SOURCE 200809L
 #include "core/rosie_speaker.h"
+#include "core/rosie_db.h"
+#include "core/rosie_sqlite_stores.h"
 
 #include "core/rosie_base.h"
 
@@ -774,6 +776,7 @@ bool rosie_spk_vault_load(RosieSpeakerVault *v, const char *path) {
                 }
                 (void)rosie_json_get_str(slice, "preferred_lang", prof.preferred_lang, sizeof(prof.preferred_lang));
                 (void)rosie_json_get_str(slice, "tts_voice", prof.tts_voice, sizeof(prof.tts_voice));
+                (void)rosie_json_get_str(slice, "agent_prompt", prof.agent_prompt, sizeof(prof.agent_prompt));
 
                 /* Parse `"protos": [[...], [...]]` */
                 const char *pr = rosie_json_find_key_shallow(slice, "protos");
@@ -893,6 +896,8 @@ bool rosie_spk_vault_save(const RosieSpeakerVault *v, const char *path) {
         rosie_json_append_escaped(&sb, pr->preferred_lang);
         rosie_str_append(&sb, "\",\"tts_voice\":\"");
         rosie_json_append_escaped(&sb, pr->tts_voice);
+        rosie_str_append(&sb, "\",\"agent_prompt\":\"");
+        rosie_json_append_escaped(&sb, pr->agent_prompt);
         rosie_str_append_fmt(&sb,
                              "\",\"dim\":%u,\"anchor_locked\":%s,\"total_samples\":%u,"
                              "\"created_ts\":%lld,\"updated_ts\":%lld,\"counts\":[",
@@ -941,6 +946,8 @@ bool rosie_spk_vault_save(const RosieSpeakerVault *v, const char *path) {
 
     bool ok = rosie_fs_write_atomic(path, sb.data ? sb.data : "", sb.len);
     rosie_str_clear(&sb);
+    RosieDb *sdb = rosie_db_shared();
+    if (sdb) (void)rosie_spkdb_save(sdb, v);
     return ok;
 }
 
@@ -1287,6 +1294,24 @@ bool rosie_spk_vault_set_prefs(RosieSpeakerVault *v,
             if (voice_opt) {
                 rosie_strlcpy(v->items[i].tts_voice, voice_opt, sizeof(v->items[i].tts_voice));
             }
+            v->items[i].updated_ts = now_ts;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+bool rosie_spk_vault_set_agent_prompt(RosieSpeakerVault *v,
+                                      const char        *name,
+                                      const char        *agent_prompt) {
+    if (!v || !name || !*name) return false;
+    bool changed = false;
+    int64_t now_ts = rosie_time_wall_secs();
+    for (size_t i = 0u; i < v->count; i++) {
+        if (rosie_str_ieq(v->items[i].name, name)) {
+            rosie_strlcpy(v->items[i].agent_prompt,
+                          agent_prompt ? agent_prompt : "",
+                          sizeof(v->items[i].agent_prompt));
             v->items[i].updated_ts = now_ts;
             changed = true;
         }
@@ -2847,6 +2872,7 @@ RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
         res.role = win->role;
         rosie_strlcpy(res.preferred_lang, win->preferred_lang, sizeof(res.preferred_lang));
         rosie_strlcpy(res.tts_voice, win->tts_voice, sizeof(res.tts_voice));
+        rosie_strlcpy(res.agent_prompt, win->agent_prompt, sizeof(res.agent_prompt));
     }
 
     if (out) *out = res;

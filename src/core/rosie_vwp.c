@@ -669,6 +669,49 @@ bool vwp_encode_vault_resp(VwpBuf *out, uint32_t seq, const VwpVaultRespMsg *m) 
            put_str_u32(out, m->results ? m->results : "");
 }
 
+void vwp_vault_blob_req_clear(VwpVaultBlobReqMsg *m) {
+    if (!m) return;
+    free(m->data);
+    m->data = NULL;
+    m->data_len = 0u;
+}
+
+void vwp_vault_blob_resp_clear(VwpVaultBlobRespMsg *m) {
+    if (!m) return;
+    free(m->data);
+    m->data = NULL;
+    m->data_len = 0u;
+}
+
+bool vwp_encode_vault_blob_req(VwpBuf *out, uint32_t seq, const VwpVaultBlobReqMsg *m) {
+    if (!m) return false;
+    if (m->data_len > 0u && !m->data) return false;
+    if (m->data_len > VWP_MAX_FRAME_BYTES - 2048u) return false;
+    return put_header(out, VWP_MSG_VAULT_BLOB_REQ, 0, seq) &&
+           put_u32(out, m->req_id) &&
+           put_u8(out, m->op) &&
+           put_u64(out, m->offset) &&
+           put_u64(out, m->total_size) &&
+           put_str_u16(out, m->meta_json) &&
+           put_u32(out, m->data_len) &&
+           (m->data_len == 0u || put_bytes(out, m->data, m->data_len));
+}
+
+bool vwp_encode_vault_blob_resp(VwpBuf *out, uint32_t seq, const VwpVaultBlobRespMsg *m) {
+    if (!m) return false;
+    if (m->data_len > 0u && !m->data) return false;
+    if (m->data_len > VWP_MAX_FRAME_BYTES - 2048u) return false;
+    return put_header(out, VWP_MSG_VAULT_BLOB_RESP, 0, seq) &&
+           put_u32(out, m->req_id) &&
+           put_u8(out, m->op) &&
+           put_u8(out, m->ok ? 1u : 0u) &&
+           put_u64(out, m->offset) &&
+           put_u64(out, m->total_size) &&
+           put_str_u16(out, m->meta_json) &&
+           put_u32(out, m->data_len) &&
+           (m->data_len == 0u || put_bytes(out, m->data, m->data_len));
+}
+
 /* ---------- Decoders ---------- */
 
 bool vwp_decode_auth(const uint8_t *payload, size_t len, VwpAuthMsg *out) {
@@ -1104,5 +1147,64 @@ bool vwp_decode_vault_resp(const uint8_t *payload, size_t len, VwpVaultRespMsg *
         return false;
     }
     out->ok = (ok_u8 != 0u);
+    return true;
+}
+
+bool vwp_decode_vault_blob_req(const uint8_t *payload, size_t len, VwpVaultBlobReqMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint32_t dlen = 0u;
+    if (!get_u32(&r, &out->req_id) ||
+        !get_u8(&r, &out->op) ||
+        !get_u64(&r, &out->offset) ||
+        !get_u64(&r, &out->total_size) ||
+        !get_str_u16_fixed(&r, out->meta_json, sizeof(out->meta_json)) ||
+        !get_u32(&r, &dlen) ||
+        dlen > VWP_MAX_FRAME_BYTES ||
+        r.pos + (size_t)dlen > r.len) {
+        vwp_vault_blob_req_clear(out);
+        return false;
+    }
+    if (dlen > 0u) {
+        out->data = (uint8_t *)malloc(dlen);
+        if (!out->data) {
+            vwp_vault_blob_req_clear(out);
+            return false;
+        }
+        memcpy(out->data, r.p + r.pos, dlen);
+        out->data_len = dlen;
+    }
+    return true;
+}
+
+bool vwp_decode_vault_blob_resp(const uint8_t *payload, size_t len, VwpVaultBlobRespMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint8_t ok_u8 = 0u;
+    uint32_t dlen = 0u;
+    if (!get_u32(&r, &out->req_id) ||
+        !get_u8(&r, &out->op) ||
+        !get_u8(&r, &ok_u8) ||
+        !get_u64(&r, &out->offset) ||
+        !get_u64(&r, &out->total_size) ||
+        !get_str_u16_fixed(&r, out->meta_json, sizeof(out->meta_json)) ||
+        !get_u32(&r, &dlen) ||
+        dlen > VWP_MAX_FRAME_BYTES ||
+        r.pos + (size_t)dlen > r.len) {
+        vwp_vault_blob_resp_clear(out);
+        return false;
+    }
+    out->ok = (ok_u8 != 0u);
+    if (dlen > 0u) {
+        out->data = (uint8_t *)malloc(dlen);
+        if (!out->data) {
+            vwp_vault_blob_resp_clear(out);
+            return false;
+        }
+        memcpy(out->data, r.p + r.pos, dlen);
+        out->data_len = dlen;
+    }
     return true;
 }

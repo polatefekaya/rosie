@@ -80,6 +80,11 @@ set(ROSIE_CORE_SRCS
     src/core/rosie_os_control.c
     src/core/rosie_chat_store.c
     src/core/rosie_vault_rag.c
+    src/core/rosie_db.c
+    src/core/rosie_doc_extract.c
+    src/core/rosie_vault_store.c
+    src/core/rosie_vault_ui.c
+    src/core/rosie_sqlite_stores.c
     src/core/rosie_iot.c
     src/core/rosie_action_bus.c
     src/core/rosie_hub_model.c
@@ -90,8 +95,29 @@ set(ROSIE_CORE_SRCS
     src/core/rosie_tts.c
 )
 
+# Vendored MIT/Public-Domain single-file libraries (SQLite3 + FTS5, md4c, miniz, yxml)
+add_library(rosie_third_party STATIC
+    third_party/sqlite3.c
+    third_party/md4c.c
+    third_party/miniz.c
+    third_party/yxml.c
+)
+target_compile_definitions(rosie_third_party PUBLIC
+    SQLITE_ENABLE_FTS5=1
+    SQLITE_THREADSAFE=1
+    SQLITE_DEFAULT_WAL_SYNCHRONOUS=2
+    SQLITE_DQS=0
+    SQLITE_OMIT_LOAD_EXTENSION=1
+    SQLITE_USE_URI=1
+)
+target_include_directories(rosie_third_party SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+if(NOT MSVC)
+    target_compile_options(rosie_third_party PRIVATE -w)
+endif()
+
 add_library(rosie_core STATIC ${ROSIE_CORE_SRCS})
 target_include_directories(rosie_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(rosie_core PUBLIC rosie_third_party)
 
 # Optional network stack: mbedTLS 3.x (TLS 1.3) + libopus (WAN voice codec)
 set(ROSIE_HAS_TLS 0)

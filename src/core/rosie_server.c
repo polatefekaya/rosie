@@ -266,6 +266,7 @@ typedef enum {
     JOB_TTS_REQ,
     JOB_CHAT_REQ,
     JOB_VAULT_QUERY,
+    JOB_VAULT_BLOB,
 } ServerJobKind;
 
 typedef struct ServerJob {
@@ -296,6 +297,7 @@ typedef struct ServerJob {
     char              *llm_user;
     uint8_t           *llm_img;
     uint32_t           llm_img_len;
+    VwpVaultBlobReqMsg blob_req;
     float             *pcm;
     size_t             pcm_len;
     size_t             chunk_end;      /* absolute sample index for JOB_BG_CHUNK */
@@ -430,6 +432,7 @@ static void job_free(ServerJob *j) {
     free(j->llm_sys);
     free(j->llm_user);
     free(j->llm_img);
+    vwp_vault_blob_req_clear(&j->blob_req);
     free(j->pcm);
     cancel_tok_unref(j->cancel_tok);
     free(j);
@@ -1043,6 +1046,30 @@ static void execute_job(RosieServer *srv, ServerJob *j) {
         if (vwp_encode_chat_resp(&frame, j->session_seq, &resp)) {
             client_send_vwp(srv, j->conn_id, &frame);
         }
+        vwp_buf_clear(&frame);
+        rosie_mutex_lock(&srv->mu);
+        srv->total_requests++;
+        rosie_mutex_unlock(&srv->mu);
+        rosie_config_clear(&cfg);
+        return;
+    }
+
+    if (j->kind == JOB_VAULT_BLOB) {
+        VwpBuf frame;
+        vwp_buf_init(&frame, 2048);
+        VwpVaultBlobRespMsg resp;
+        memset(&resp, 0, sizeof(resp));
+        resp.req_id = j->blob_req.req_id;
+        resp.op     = j->blob_req.op;
+        if (srv->hooks.vault_blob) {
+            resp.ok = srv->hooks.vault_blob(&j->blob_req, &resp, srv->hooks.userdata);
+        } else {
+            rosie_strlcpy(resp.meta_json, "{\"error\":\"Vault blob service unavailable\"}", sizeof(resp.meta_json));
+        }
+        if (vwp_encode_vault_blob_resp(&frame, j->session_seq, &resp)) {
+            client_send_vwp(srv, j->conn_id, &frame);
+        }
+        vwp_vault_blob_resp_clear(&resp);
         vwp_buf_clear(&frame);
         rosie_mutex_lock(&srv->mu);
         srv->total_requests++;
@@ -2407,6 +2434,48 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                         client_send_vwp_direct(cli, &out);
                     }
                 }
+            }
+            break;
+        }
+
+        case VWP_MSG_VAULT_BLOB_REQ: {
+            VwpVaultBlobReqMsg br;
+            if (!vwp_decode_vault_blob_req(payload, plen, &br)) break;
+            if (!cli->is_owner || cli->is_satellite) {
+                VwpVaultBlobRespMsg deny;
+                memset(&deny, 0, sizeof(deny));
+                deny.req_id = br.req_id;
+                deny.op     = br.op;
+                deny.ok     = false;
+                rosie_strlcpy(deny.meta_json, "{\"error\":\"Owner role required\"}", sizeof(deny.meta_json));
+                if (vwp_encode_vault_blob_resp(&out, hdr.seq, &deny)) {
+                    client_send_vwp_direct(cli, &out);
+                }
+                vwp_vault_blob_req_clear(&br);
+                break;
+            }
+            ServerJob *bj = (ServerJob *)calloc(1, sizeof(*bj));
+            if (bj) {
+                bj->kind        = JOB_VAULT_BLOB;
+                bj->conn_id     = cli->conn_id;
+                bj->session_seq = hdr.seq;
+                bj->req_id      = br.req_id;
+                bj->blob_req    = br; /* transfers ownership of br.data */
+                if (!job_enqueue(srv, bj)) {
+                    vwp_vault_blob_req_clear(&bj->blob_req);
+                    job_free(bj);
+                    VwpVaultBlobRespMsg busy;
+                    memset(&busy, 0, sizeof(busy));
+                    busy.req_id = br.req_id;
+                    busy.op     = br.op;
+                    busy.ok     = false;
+                    rosie_strlcpy(busy.meta_json, "{\"error\":\"Server busy\"}", sizeof(busy.meta_json));
+                    if (vwp_encode_vault_blob_resp(&out, hdr.seq, &busy)) {
+                        client_send_vwp_direct(cli, &out);
+                    }
+                }
+            } else {
+                vwp_vault_blob_req_clear(&br);
             }
             break;
         }

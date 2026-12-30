@@ -55,6 +55,8 @@ class VwpProtocolTest {
         assertNull(VwpProtocol.decodeTtsAudio(ByteArray(10)))
         assertNull(VwpProtocol.decodeApprovalReq(ByteArray(9)))
         assertNull(VwpProtocol.decodeVaultResp(ByteArray(9)))
+        assertNull(VwpProtocol.decodeVaultBlobReq(ByteArray(12)))
+        assertNull(VwpProtocol.decodeVaultBlobResp(ByteArray(12)))
     }
 
     @Test
@@ -176,6 +178,50 @@ class VwpProtocolTest {
         assertArrayEquals(byteArrayOf(9, 8), llmReq.imageBytes)
         val llmResp = VwpProtocol.decodeLlmResp(VwpProtocol.encodeLlmResp(25, 606, true, "answer"))!!
         assertEquals("answer", llmResp.text)
+
+        // 8. VAULT_BLOB_REQ / VAULT_BLOB_RESP (binary chunked upload & download)
+        val blobBytes = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x11, 0x22, 0x33)
+        val breq = VwpProtocol.decodeVaultBlobReq(
+            VwpProtocol.encodeVaultBlobReq(
+                26,
+                VwpProtocol.VaultBlobReqMsg(
+                    reqId = 707,
+                    op = VwpProtocol.VBLOB_PUT_CHUNK,
+                    offset = 65536L,
+                    totalSize = 131072L,
+                    metaJson = "{\"upload_id\":\"up_abc123\"}",
+                    data = blobBytes,
+                ),
+            ),
+        )!!
+        assertEquals(707, breq.reqId)
+        assertEquals(VwpProtocol.VBLOB_PUT_CHUNK, breq.op)
+        assertEquals(65536L, breq.offset)
+        assertEquals(131072L, breq.totalSize)
+        assertEquals("{\"upload_id\":\"up_abc123\"}", breq.metaJson)
+        assertArrayEquals(blobBytes, breq.data)
+
+        val bresp = VwpProtocol.decodeVaultBlobResp(
+            VwpProtocol.encodeVaultBlobResp(
+                27,
+                VwpProtocol.VaultBlobRespMsg(
+                    reqId = 707,
+                    op = VwpProtocol.VBLOB_GET_CHUNK,
+                    ok = true,
+                    offset = 7L,
+                    totalSize = 7L,
+                    metaJson = "{\"eof\":true}",
+                    data = blobBytes,
+                ),
+            ),
+        )!!
+        assertEquals(707, bresp.reqId)
+        assertEquals(VwpProtocol.VBLOB_GET_CHUNK, bresp.op)
+        assertTrue(bresp.ok)
+        assertEquals(7L, bresp.offset)
+        assertEquals(7L, bresp.totalSize)
+        assertEquals("{\"eof\":true}", bresp.metaJson)
+        assertArrayEquals(blobBytes, bresp.data)
     }
 
     @Test
@@ -187,6 +233,7 @@ class VwpProtocolTest {
         var gotApproval: VwpProtocol.ApprovalReqMsg? = null
         var gotSpeaker: VwpProtocol.SpeakerCtxMsg? = null
         var gotOrb: VwpProtocol.OrbStateMsg? = null
+        var gotBlob: VwpProtocol.VaultBlobRespMsg? = null
 
         val client = RosieClient(
             deviceName = "test-dispatch",
@@ -195,6 +242,7 @@ class VwpProtocolTest {
                 override fun onAgentSnap(msg: VwpProtocol.AgentSnapMsg) { gotAgent = msg }
                 override fun onTtsAudio(msg: VwpProtocol.TtsAudioMsg) { gotTts = msg }
                 override fun onVaultResp(msg: VwpProtocol.VaultRespMsg) { gotVault = msg }
+                override fun onVaultBlobResp(msg: VwpProtocol.VaultBlobRespMsg) { gotBlob = msg }
                 override fun onApprovalReq(msg: VwpProtocol.ApprovalReqMsg) { gotApproval = msg }
                 override fun onSpeakerCtx(msg: VwpProtocol.SpeakerCtxMsg) { gotSpeaker = msg }
                 override fun onOrbState(msg: VwpProtocol.OrbStateMsg) { gotOrb = msg }
@@ -208,6 +256,12 @@ class VwpProtocolTest {
         client.dispatchBinaryFrame(VwpProtocol.encodeApprovalReq(5, VwpProtocol.ApprovalReqMsg(4, "exec", "rm", "Confirm", "123456")))
         client.dispatchBinaryFrame(VwpProtocol.encodeSpeakerCtx(6, VwpProtocol.SpeakerCtxMsg("Polat", VwpProtocol.ROLE_OWNER, VwpProtocol.HALO_OWNER, false, "en")))
         client.dispatchBinaryFrame(VwpProtocol.encodeOrbState(7, VwpProtocol.OrbStateMsg(1, VwpProtocol.HALO_OWNER, 40, 10, "Listening")))
+        client.dispatchBinaryFrame(
+            VwpProtocol.encodeVaultBlobResp(
+                8,
+                VwpProtocol.VaultBlobRespMsg(9, VwpProtocol.VBLOB_PUT_COMMIT, true, 1024L, 1024L, "{\"file_id\":\"vf_42\"}"),
+            ),
+        )
 
         assertEquals("Hello from Rosie", gotChat?.say)
         assertEquals(VwpProtocol.AGENT_PAUSED, gotAgent?.state)
@@ -216,6 +270,8 @@ class VwpProtocolTest {
         assertEquals("123456", gotApproval?.tier2Code)
         assertEquals("Polat", gotSpeaker?.speakerName)
         assertEquals("Listening", gotOrb?.caption)
+        assertEquals(VwpProtocol.VBLOB_PUT_COMMIT, gotBlob?.op)
+        assertEquals("{\"file_id\":\"vf_42\"}", gotBlob?.metaJson)
         client.close()
     }
 

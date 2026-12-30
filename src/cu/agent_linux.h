@@ -18,6 +18,7 @@
 #include "core/rosie_chat.h"
 #include "core/rosie_identity.h"
 #include "core/rosie_remote.h"
+#include "core/rosie_vwp.h"
 #include "state.h"
 
 #include <stdbool.h>
@@ -98,6 +99,9 @@ bool     rosie_linux_agent_pick_native_anchor(RosieLinuxAgent *la, const char *i
 typedef bool (*RosieLinuxMeetingActiveFn)(void *userdata);
 typedef bool (*RosieLinuxMeetingHostCb)(int intent_id, const char *arg,
                                         char *reply_out, size_t reply_cap, void *userdata);
+typedef bool (*RosieLinuxMeetingSnapJsonCb)(char *json_out, size_t json_cap, void *userdata);
+typedef bool (*RosieLinuxMeetingCompOpCb)(const char *op, const char *arg1, const char *arg2,
+                                          char *reply_out, size_t reply_cap, void *userdata);
 bool rosie_linux_agent_think_text(RosieLinuxAgent *la, const char *sys_prompt,
                                   const char *user_prompt, int max_tokens,
                                   char *out, size_t out_cap);
@@ -105,6 +109,10 @@ void rosie_linux_agent_set_meeting_host(RosieLinuxAgent *la,
                                         RosieLinuxMeetingActiveFn is_active_fn,
                                         RosieLinuxMeetingHostCb   action_cb,
                                         void                     *userdata);
+void rosie_linux_agent_set_meeting_companion_cb(RosieLinuxAgent            *la,
+                                                RosieLinuxMeetingSnapJsonCb snap_cb,
+                                                RosieLinuxMeetingCompOpCb   op_cb,
+                                                void                       *userdata);
 
 /* Milestone 64–67: Live Identity, Biometric Verification, Idle-Lock & Output Policy Hooks. */
 void rosie_linux_agent_set_privacy_policy_cb(RosieLinuxAgent *la,
@@ -140,6 +148,15 @@ bool rosie_linux_agent_companion_rpc(RosieLinuxAgent *la,
                                      const char      *query,
                                      char            *out,
                                      size_t           out_cap);
+/* Owner-authenticated Drop-Vault binary chunked blob transfer (`VWP_MSG_VAULT_BLOB_REQ`). */
+bool rosie_linux_agent_vault_blob(RosieLinuxAgent          *la,
+                                  const VwpVaultBlobReqMsg *req,
+                                  VwpVaultBlobRespMsg      *resp_out);
+/* Format linked Drop-Vault file excerpts for a meeting (0 if none linked). */
+size_t rosie_linux_agent_meeting_vault_context(RosieLinuxAgent *la,
+                                               const char      *meeting_id,
+                                               char            *out,
+                                               size_t           out_cap);
 bool rosie_linux_agent_get_last_turn_outcome(RosieLinuxAgent *la, RosieTurnOutcome *out);
 void rosie_linux_agent_on_screen_lock(RosieLinuxAgent *la);
 void rosie_linux_agent_panic_lock(RosieLinuxAgent *la);

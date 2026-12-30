@@ -37,6 +37,7 @@ class RosieMascotView(
     private var hasPendingAudio = false
 
     private var paletteName: String = "rose"
+    private var colorMode: String = "theme"
     private var privacyHalo: Int = VwpProtocol.HALO_OWNER
     private var active: Boolean = true
     private var lastFrameMs: Long = 0L
@@ -67,6 +68,14 @@ class RosieMascotView(
     fun setTheme(palette: String) {
         paletteName = palette.lowercase()
         invalidate()
+    }
+
+    fun setColorMode(mode: String) {
+        val next = mode.lowercase()
+        if (colorMode != next) {
+            colorMode = next
+            invalidate()
+        }
     }
 
     fun setPrivacyHalo(halo: Int) {
@@ -165,7 +174,11 @@ class RosieMascotView(
             VwpProtocol.HALO_INCOGNITO -> Color.rgb(164, 134, 248) // calm violet incognito halo
             VwpProtocol.HALO_LOCKED -> Color.rgb(239, 98, 108) // soft crimson lock
             VwpProtocol.HALO_APPROVAL -> Color.rgb(242, 168, 66) // warm approval amber
-            else -> RosiePalettes.primaryMascotColor(paletteName)
+            else -> when (colorMode) {
+                "rose" -> Color.rgb(227, 87, 110) // signature Wild Rose Crimson
+                "ink" -> Color.rgb(242, 245, 250) // crisp chalk ink
+                else -> RosiePalettes.primaryMascotColor(paletteName)
+            }
         }
     }
 

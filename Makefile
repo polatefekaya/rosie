@@ -134,10 +134,19 @@ EXTRA_LIBS   += $(NET_LIBS)
 PKG_CFLAGS := $(patsubst -I%,-isystem %,$(shell pkg-config --cflags $(PKGS))) $(EXTRA_CFLAGS)
 PKG_LIBS   := $(shell pkg-config --libs $(PKGS)) $(EXTRA_LIBS)
 
+# Vendored MIT/Public-Domain single-file C libraries (guaranteed FTS5, md4c, miniz, yxml across all OS/distros)
+TP_SRCS    := third_party/sqlite3.c third_party/md4c.c third_party/miniz.c third_party/yxml.c
+TP_DEFINES := -DSQLITE_ENABLE_FTS5=1 -DSQLITE_THREADSAFE=1 -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=2 \
+              -DSQLITE_DQS=0 -DSQLITE_OMIT_LOAD_EXTENSION=1 -DSQLITE_USE_URI=1
+TP_OBJS    := $(patsubst third_party/%.c,$(OBJDIR)/third_party/%.o,$(TP_SRCS))
+TP_LIB     := $(OBJDIR)/third_party/librosie_tp.a
+TP_WIN_OBJS := $(patsubst third_party/%.c,build/win32/third_party/%.o,$(TP_SRCS))
+TP_WIN_LIB := build/win32/third_party/librosie_tp.a
+
 # Strict C17 warnings + compile-time feature defines
 BASE_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L \
                -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
-               -Isrc $(PKG_CFLAGS) \
+               -Isrc -isystem third_party $(PKG_CFLAGS) \
                -DROSIE_ASR_NAME=\"$(ASR_BACKEND)\" \
                -DROSIE_LLM_NAME=\"$(LLM_BACKEND)\" \
                -DROSIE_AUDIO_NAME=\"$(AUDIO_BACKEND)\" \
@@ -230,6 +239,11 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_os_control.c \
              src/core/rosie_chat_store.c \
              src/core/rosie_vault_rag.c \
+             src/core/rosie_db.c \
+             src/core/rosie_doc_extract.c \
+             src/core/rosie_vault_store.c \
+             src/core/rosie_vault_ui.c \
+             src/core/rosie_sqlite_stores.c \
              src/core/rosie_iot.c \
              src/core/rosie_action_bus.c \
              src/core/rosie_http.c \
@@ -298,8 +312,24 @@ ifeq ($(NEED_LLAMA),1)
   SRCS += src/core/rosie_gemma_ctx.c
 endif
 
-OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS)) $(patsubst build/gen/%.c,$(OBJDIR)/gen/%.o,$(CU_WL_GEN_C))
-DEPS := $(OBJS:.o=.d)
+OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS)) $(patsubst build/gen/%.c,$(OBJDIR)/gen/%.o,$(CU_WL_GEN_C)) $(TP_OBJS)
+DEPS := $(patsubst src/%.c,$(OBJDIR)/%.d,$(SRCS)) $(patsubst build/gen/%.c,$(OBJDIR)/gen/%.d,$(CU_WL_GEN_C))
+
+$(OBJDIR)/third_party/%.o: third_party/%.c
+	@mkdir -p $(dir $@)
+	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -O2 -w -isystem third_party $(TP_DEFINES) -c $< -o $@
+
+$(TP_LIB): $(TP_OBJS)
+	@mkdir -p $(dir $@)
+	ar rcs $@ $^
+
+build/win32/third_party/%.o: third_party/%.c
+	@mkdir -p $(dir $@)
+	$(MINGW_CC) -std=c17 -O2 -w -isystem third_party $(TP_DEFINES) -c $< -o $@
+
+$(TP_WIN_LIB): $(TP_WIN_OBJS)
+	@mkdir -p $(dir $@)
+	x86_64-w64-mingw32-ar rcs $@ $^
 
 .PHONY: all clean install install-native-hosts uninstall info test satellite chaos-test cu-gym cu-bench cu-live-bench cu-e2e cu-real-agent-e2e cu-long-horizon cu-marathon cu-bridges-e2e cu-presence-e2e cu-vision-multi cu-regression cu-screenspot cu-vision-cli cu-lab-official cu-lab-adversarial
 
@@ -587,7 +617,7 @@ clean:
 CORE_TEST_BIN := build/rosie-core-tests
 CORE_TEST_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L \
                     -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
-                    -Isrc $(NET_CFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+                    -Isrc -isystem third_party $(NET_CFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
                     -DROSIE_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
                     -DROSIE_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
                     -DROSIE_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" \
@@ -607,7 +637,7 @@ TEST_SRCS := tests/test_main.c \
 TEST_PKGS := cairo pangocairo glib-2.0 gio-2.0
 TEST_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L \
                -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
-               -Isrc $(NET_CFLAGS) $(patsubst -I%,-isystem %,$(shell pkg-config --cflags $(TEST_PKGS))) \
+               -Isrc -isystem third_party $(NET_CFLAGS) $(patsubst -I%,-isystem %,$(shell pkg-config --cflags $(TEST_PKGS))) \
                -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
                -DROSIE_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
                -DROSIE_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
@@ -616,25 +646,29 @@ TEST_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L \
                -DROSIE_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\"
 TEST_LIBS := -fsanitize=address,undefined $(shell pkg-config --libs $(TEST_PKGS)) $(NET_LIBS) -lm -lpthread
 
-test:
+test: $(TP_LIB)
 	@mkdir -p build
-	$(CC) $(CORE_TEST_CFLAGS) tests/test_core.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c -o $(CORE_TEST_BIN) -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_core.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o $(CORE_TEST_BIN) -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
 	ASAN_OPTIONS=detect_leaks=0 ./$(CORE_TEST_BIN)
-	$(CC) $(TEST_CFLAGS) $(TEST_SRCS) -o $(TEST_BIN) $(TEST_LIBS)
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_vault_store.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-vault-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	ASAN_OPTIONS=detect_leaks=0 ./build/rosie-vault-tests
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_unified_db.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-unified-db-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	ASAN_OPTIONS=detect_leaks=1 ./build/rosie-unified-db-tests
+	$(CC) $(TEST_CFLAGS) $(TEST_SRCS) $(TP_LIB) -o $(TEST_BIN) $(TEST_LIBS)
 	ASAN_OPTIONS=detect_leaks=0 ./$(TEST_BIN)
 
 # Open-Source-Grade Chaos, Concurrency & Zero-FD-Leak Stress Suite (ASan + UBSan)
 .PHONY: test-stress fuzz test-eval-audit bench-realworld check-ci
 check-ci: test test-stress test-eval-audit win32-check
 	$(MAKE) fuzz FUZZ_SECONDS=3
-test-stress:
+test-stress: $(TP_LIB)
 	@mkdir -p build
-	$(CC) $(CORE_TEST_CFLAGS) tests/test_stress.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c -o build/rosie-stress-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_stress.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-stress-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
 	ASAN_OPTIONS=detect_leaks=0 ./build/rosie-stress-tests
 
-chaos-test:
+chaos-test: $(TP_LIB)
 	@mkdir -p build
-	$(CC) $(CORE_TEST_CFLAGS) tests/test_chaos_torture.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c -o build/rosie-chaos-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_chaos_torture.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-chaos-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
 	ASAN_OPTIONS=detect_leaks=0 ./build/rosie-chaos-tests
 
 # Continuous Coverage-Guided Clang libFuzzer + ASan + UBSan + LSan Suite (6 core attack surfaces)
@@ -729,7 +763,7 @@ WIN_NET_LIBS   := $(if $(wildcard build/win32-deps/lib/libmbedtls.a),-Lbuild/win
                   $(if $(wildcard build/win32-deps/lib/libopus.a),-Lbuild/win32-deps/lib -lopus,) \
                   -lwinhttp -lws2_32 -lbcrypt -ladvapi32 -lcrypt32
 WIN_CFLAGS := -std=c17 -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
-              -Isrc $(WIN_ORT_INC) $(WIN_NET_CFLAGS) -O2 -DROSIE_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
+              -Isrc -isystem third_party $(WIN_ORT_INC) $(WIN_NET_CFLAGS) -O2 -DROSIE_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
               -DROSIE_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
               -DROSIE_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" \
               -DROSIE_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
@@ -738,12 +772,14 @@ WIN_CXXFLAGS := -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Wshadow -Isr
 WIN_LIBS := -mwindows -static-libgcc $(WIN_NET_LIBS) -luser32 -lgdi32 -lshell32 -lole32 -loleaut32 -luuid -ld3d11 -ldxgi -ld2d1 -ldwrite -lwinmm -lm
 
 .PHONY: win32-check
-win32-check:
+win32-check: $(TP_WIN_LIB)
 	@mkdir -p build/win32
-	$(MINGW_CC) $(WIN_CFLAGS) tests/test_core.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c -o build/win32/rosie_core_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
+	$(MINGW_CC) $(WIN_CFLAGS) tests/test_core.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_WIN_LIB) -o build/win32/rosie_core_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
+	$(MINGW_CC) $(WIN_CFLAGS) tests/test_vault_store.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_WIN_LIB) -o build/win32/rosie_vault_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
+	$(MINGW_CC) $(WIN_CFLAGS) tests/test_unified_db.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_WIN_LIB) -o build/win32/rosie_unified_db_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_gpu.cpp -o build/win32/win_gpu.o
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_uia.cpp -o build/win32/win_uia.o
-	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o build/win32/win_uia.o -o build/win32/rosie.exe $(WIN_LIBS)
+	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o build/win32/win_uia.o $(TP_WIN_LIB) -o build/win32/rosie.exe $(WIN_LIBS)
 	@echo "Cross-compiled Windows GPU+UIA binaries cleanly: build/win32/rosie.exe & build/win32/rosie_core_tests.exe"
 
 .PHONY: live-e2e-test

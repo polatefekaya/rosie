@@ -42,6 +42,7 @@ class RosieClient(
         fun onOrbState(msg: VwpProtocol.OrbStateMsg) {}
         fun onApprovalReq(msg: VwpProtocol.ApprovalReqMsg) {}
         fun onVaultResp(msg: VwpProtocol.VaultRespMsg) {}
+        fun onVaultBlobResp(msg: VwpProtocol.VaultBlobRespMsg) {}
     }
 
     data class ProbeResult(
@@ -313,6 +314,10 @@ class RosieClient(
             VwpProtocol.MSG_VAULT_RESP -> {
                 VwpProtocol.decodeVaultResp(frame)?.let { msg -> for (l in listeners) l.onVaultResp(msg) }
             }
+
+            VwpProtocol.MSG_VAULT_BLOB_RESP -> {
+                VwpProtocol.decodeVaultBlobResp(frame)?.let { msg -> for (l in listeners) l.onVaultBlobResp(msg) }
+            }
         }
     }
 
@@ -486,6 +491,28 @@ class RosieClient(
         val frame = VwpProtocol.encodeVaultQuery(
             seqGen.incrementAndGet(),
             VwpProtocol.VaultQueryMsg(reqId = id, query = query),
+        )
+        return if (sendRaw(frame)) id else 0
+    }
+
+    fun sendVaultBlobReq(
+        op: Int,
+        offset: Long = 0L,
+        totalSize: Long = 0L,
+        metaJson: String = "",
+        data: ByteArray = ByteArray(0),
+    ): Int {
+        val id = reqIdGen.incrementAndGet()
+        val frame = VwpProtocol.encodeVaultBlobReq(
+            seqGen.incrementAndGet(),
+            VwpProtocol.VaultBlobReqMsg(
+                reqId = id,
+                op = op,
+                offset = offset,
+                totalSize = totalSize,
+                metaJson = metaJson,
+                data = data,
+            ),
         )
         return if (sendRaw(frame)) id else 0
     }

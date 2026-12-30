@@ -1,5 +1,7 @@
 /* Pure C17 Durable Workflow State Store Implementation. */
 #include "core/rosie_workflow_state.h"
+#include "core/rosie_db.h"
+#include "core/rosie_sqlite_stores.h"
 
 #include "core/rosie_base.h"
 #include "core/rosie_workflow_anchor.h"
@@ -292,10 +294,29 @@ bool rosie_wf_state_parse(const char *text, RosieWorkflowState *out) {
     return saw_any;
 }
 
+static bool wf_slug_from_path(const char *path, char *slug_out, size_t cap) {
+    if (!path || !*path || !slug_out || cap < 2u) return false;
+    const char *s1 = strrchr(path, '/');
+    const char *s2 = strrchr(path, '\\');
+    const char *base = (s1 && s2) ? (s1 > s2 ? s1 + 1 : s2 + 1) : (s1 ? s1 + 1 : (s2 ? s2 + 1 : path));
+    size_t n = strlen(base);
+    if (n > 6u && strcmp(base + n - 6u, ".state") == 0) n -= 6u;
+    if (n == 0u) return false;
+    if (n >= cap) n = cap - 1u;
+    memcpy(slug_out, base, n);
+    slug_out[n] = '\0';
+    return true;
+}
+
 bool rosie_wf_state_load(RosieWorkflowState *st, const char *path) {
     if (!st) return false;
     rosie_wf_state_init(st);
     if (!path || !*path) return false;
+    RosieDb *sdb = rosie_db_shared();
+    char slug[128];
+    if (sdb && wf_slug_from_path(path, slug, sizeof(slug))) {
+        if (rosie_wfdb_load_state(sdb, slug, st)) return true;
+    }
     size_t len = 0u;
     char *raw = rosie_fs_read_file(path, &len);
     if (!raw) return false;
@@ -306,6 +327,11 @@ bool rosie_wf_state_load(RosieWorkflowState *st, const char *path) {
 
 bool rosie_wf_state_save(const RosieWorkflowState *st, const char *path) {
     if (!st || !path || !*path) return false;
+    RosieDb *sdb = rosie_db_shared();
+    char slug[128];
+    if (sdb && wf_slug_from_path(path, slug, sizeof(slug))) {
+        (void)rosie_wfdb_save_state(sdb, slug, st);
+    }
     /* Ensure parent directory exists cleanly */
     char dir[512];
     rosie_strlcpy(dir, path, sizeof(dir));

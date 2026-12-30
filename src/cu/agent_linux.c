@@ -17,6 +17,9 @@
 #include "core/rosie_cu_presence.h"
 #include "core/rosie_cu_pty.h"
 #include "core/rosie_cu_retina.h"
+#include "core/rosie_vault_store.h"
+#include "core/rosie_vault_ui.h"
+#include "core/rosie_sqlite_stores.h"
 #include "core/rosie_cu_term.h"
 #include "core/rosie_cu_tiles.h"
 #include "core/rosie_cu_tools.h"
@@ -178,6 +181,14 @@ struct RosieLinuxAgent {
     RosieUserMemory             user_mem;
     pthread_mutex_t             user_mem_mu;
 
+    /* Unified Shared SQLite Core (`rosie.sqlite` Schema v2: WAL + FTS5 + ACID durability) */
+    RosieDb                     db;
+    bool                        db_ready;
+
+    /* Slice 1: Server-Centric Lossless Drop-Vault (shares `&la->db`!) */
+    RosieVaultStore             vault_store;
+    bool                        vault_store_ready;
+
     /* Milestone 17+20: Universal Multi-Bridge Registry (Browser/IDE WS + PTY + MCP + Actionable A11y) */
     RosieCuBridge              *bridge;
     atomic_bool                 bridge_matches_active;
@@ -206,10 +217,13 @@ struct RosieLinuxAgent {
     AgentBgThreadSlot           bg_threads[AGENT_MAX_BG_THREADS];
     pthread_mutex_t             bg_mu;
 
-    /* Milestone 60: Decoupled Meeting Host Callback (live voice control without coupling) */
+    /* Milestone 60: Decoupled Meeting Host Callback (live voice & companion control without coupling) */
     RosieLinuxMeetingActiveFn   meeting_active_fn;
     RosieLinuxMeetingHostCb     meeting_action_cb;
     void                       *meeting_host_ud;
+    RosieLinuxMeetingSnapJsonCb meeting_snap_cb;
+    RosieLinuxMeetingCompOpCb   meeting_comp_op_cb;
+    void                       *meeting_comp_ud;
 
     /* Milestone 64–67: Live Identity, Biometrics, Encryption Key, Scoped Chat Store, IoT & ActionBus */
     pthread_mutex_t             identity_mu;
@@ -2173,6 +2187,18 @@ void rosie_linux_agent_set_meeting_host(RosieLinuxAgent *la,
     pthread_mutex_unlock(&la->cfg_mu);
 }
 
+void rosie_linux_agent_set_meeting_companion_cb(RosieLinuxAgent            *la,
+                                                RosieLinuxMeetingSnapJsonCb snap_cb,
+                                                RosieLinuxMeetingCompOpCb   op_cb,
+                                                void                       *userdata) {
+    if (!la) return;
+    pthread_mutex_lock(&la->cfg_mu);
+    la->meeting_snap_cb    = snap_cb;
+    la->meeting_comp_op_cb = op_cb;
+    la->meeting_comp_ud    = userdata;
+    pthread_mutex_unlock(&la->cfg_mu);
+}
+
 static bool lx_decide_next_stream(void *ctx, const char *sys_prompt, const char *user_prompt,
                                   RosieVisionStreamCb on_partial, void *stream_ud,
                                   char *raw_out, size_t raw_cap) {
@@ -3796,11 +3822,23 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         if (ddir && *ddir) {
             g_mkdir_with_parents(ddir, 0700);
             (void)chmod(ddir, 0700);
+            /* Unified Shared SQLite Core (`rosie.sqlite`, Schema v2, WAL + synchronous=FULL) */
+            char *db_path = rosie_db_default_path(ddir);
+            if (db_path && rosie_db_open(&la->db, db_path)) {
+                la->db_ready = true;
+                rosie_db_set_shared(&la->db);
+            }
+            free(db_path);
+
             rosie_identity_init(&la->identity, ddir, true);
             snprintf(la->spk_vault_path, sizeof(la->spk_vault_path), "%s/speakers.json", ddir);
-            int64_t spk_mt = rosie_fs_mtime_us(la->spk_vault_path);
-            if (spk_mt > 0 && rosie_spk_vault_load(&la->spk_vault, la->spk_vault_path)) {
-                la->spk_vault_mtime_us = spk_mt;
+            if (la->db_ready && rosie_spkdb_load(&la->db, &la->spk_vault)) {
+                la->spk_vault_mtime_us = rosie_fs_mtime_us(la->spk_vault_path);
+            } else {
+                int64_t spk_mt = rosie_fs_mtime_us(la->spk_vault_path);
+                if (spk_mt > 0 && rosie_spk_vault_load(&la->spk_vault, la->spk_vault_path)) {
+                    la->spk_vault_mtime_us = spk_mt;
+                }
             }
             const RosieSpeakerProfile *init_own = rosie_spk_vault_find_owner(&la->spk_vault, NULL);
             rosie_strlcpy(la->identity.session_owner,
@@ -3813,12 +3851,45 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
             la->identity.last_turn_ms       = rosie_time_monotonic_us() / 1000LL;
             rosie_os_actions_init(&la->os_actions, NULL, NULL);
             rosie_os_ctrl_init(&la->os_ctrl, NULL, NULL);
-            (void)rosie_chat_store_init(&la->chat_store, ddir, NULL, NULL);
+
+            if (la->db_ready) {
+                /* One-time idempotent lossless migration of legacy flat-file stores into rosie.sqlite */
+                RosieAuthzCtx mig_az;
+                rosie_authz_ctx_init(&mig_az, la->identity.session_owner, ROSIE_ROLE_OWNER, ddir);
+                char *mvdir_init = rosie_meeting_vault_dir(&la->cfg);
+                char *mem_init   = rosie_fs_join(ddir, "memory.jsonl");
+                char *wfs_init   = rosie_wf_state_default_dir();
+                (void)rosie_db_migrate_legacy_all(&la->db, &mig_az, ddir, mvdir_init,
+                                                  la->spk_vault_path, la->paths.disk_history_file,
+                                                  mem_init, wfs_init);
+                free(mvdir_init);
+                free(mem_init);
+                free(wfs_init);
+                if (la->spk_vault.count == 0u) (void)rosie_spkdb_load(&la->db, &la->spk_vault);
+            }
+
+            (void)rosie_chat_store_init(&la->chat_store, ddir,
+                                        la->db_ready ? rosie_store_sqlite_ops() : NULL,
+                                        la->db_ready ? (void *)&la->db : NULL);
             if (rosie_chat_store_load_or_create_key(ddir, la->enc_key) == 0) {
                 la->has_enc_key = true;
                 rosie_chat_store_set_enc_key(&la->chat_store, la->enc_key);
             }
+            if ((la->db_ready && rosie_vault_store_open_shared(&la->vault_store, ddir, &la->db)) ||
+                (!la->db_ready && rosie_vault_store_open(&la->vault_store, ddir, NULL))) {
+                la->vault_store_ready = true;
+                if (la->has_enc_key) rosie_vault_store_set_enc_key(&la->vault_store, la->enc_key);
+                rosie_vault_store_set_encrypt_default(&la->vault_store, la->cfg.vault_encrypt_default);
+                RosieAuthzCtx init_az;
+                rosie_authz_ctx_init(&init_az, la->identity.session_owner, ROSIE_ROLE_OWNER, ddir);
+                (void)rosie_vault_reconcile(&la->vault_store, &init_az, NULL);
+                (void)rosie_vault_drain_jobs(&la->vault_store, &init_az, 32u);
+            }
             agent_iot_load_if_configured(&la->iot_hub, &la->iot_rt);
+            if (la->db_ready) {
+                if (la->iot_hub.count > 0u) (void)rosie_iotdb_save(&la->db, &la->iot_hub);
+                else (void)rosie_iotdb_load(&la->db, &la->iot_hub);
+            }
             rosie_action_bus_init(&la->action_bus);
             la->action_bus.os_actions    = &la->os_actions;
             la->action_bus.os_ctrl       = &la->os_ctrl;
@@ -4017,9 +4088,18 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
         la->spk_enc = NULL;
     }
     rosie_spk_vault_clear(&la->spk_vault);
+    if (la->vault_store_ready) {
+        rosie_vault_store_close(&la->vault_store);
+        la->vault_store_ready = false;
+    }
     if (la->bus_ready) {
         rosie_chat_store_clear(&la->chat_store);
         la->bus_ready = false;
+    }
+    if (la->db_ready) {
+        rosie_db_set_shared(NULL);
+        rosie_db_close(&la->db);
+        la->db_ready = false;
     }
     agent_iot_clear(&la->iot_rt);
     agent_vault_cache_clear(&la->vault_cache);
@@ -4111,6 +4191,9 @@ void rosie_linux_agent_update_config(RosieLinuxAgent *la, const VoxConfig *cfg) 
     agent_clone_config(la, &job->cfg);
 
     /* Sync [privacy] config fields onto live identity FSM and hot-reload iot.json if changed. */
+    if (la->vault_store_ready) {
+        rosie_vault_store_set_encrypt_default(&la->vault_store, job->cfg.vault_encrypt_default);
+    }
     pthread_mutex_lock(&la->identity_mu);
     la->privacy_auto_hush_enabled = job->cfg.privacy_auto_hush;
     if (la->bus_ready) {
@@ -4857,9 +4940,10 @@ static void agent_build_chat_self_ctx(RosieLinuxAgent *la,
     RosieStr sb;
     rosie_str_init(&sb, 512u);
 
-    char spk_name[64]  = "You";
-    char spk_voice[48] = "";
-    char spk_lang[16]  = "";
+    char spk_name[64]    = "You";
+    char spk_voice[48]   = "";
+    char spk_lang[16]    = "";
+    char spk_prompt[512] = "";
     bool is_locked     = false;
     bool is_incognito  = false;
     bool is_hushed     = false;
@@ -4896,6 +4980,9 @@ static void agent_build_chat_self_ctx(RosieLinuxAgent *la,
         }
         if (!spk_lang[0] && cur_prof->preferred_lang[0]) {
             rosie_strlcpy(spk_lang, cur_prof->preferred_lang, sizeof(spk_lang));
+        }
+        if (cur_prof->agent_prompt[0]) {
+            rosie_strlcpy(spk_prompt, cur_prof->agent_prompt, sizeof(spk_prompt));
         }
     }
 
@@ -4936,6 +5023,9 @@ static void agent_build_chat_self_ctx(RosieLinuxAgent *la,
                          rosie_role_name(tout->effective_role),
                          spk_voice[0] ? spk_voice : "default",
                          spk_lang[0] ? spk_lang : ((cur_lang && *cur_lang) ? cur_lang : "auto"));
+    if (spk_prompt[0]) {
+        rosie_str_append_fmt(&sb, "speaker_instructions: %s\n", spk_prompt);
+    }
 
     if (qs_hour != qe_hour) {
         rosie_str_append_fmt(&sb, "privacy: mode=%s, auto_hush=%s, quiet_hours=%02d:00-%02d:00, idle_lock_min=%lld\n",
@@ -6223,23 +6313,43 @@ static bool agent_chat_turn_impl(RosieLinuxAgent        *la,
                 }
             }
 
-            /* Milestone 60: Cross-Meeting Local Vault RAG (mtime-cached, gated on !incognito & files cap!) */
-            if (!la->bus_ready || (tout.authz.caps_mask & ROSIE_CAP_FILES_PRIVATE)) {
-                VoxConfig cfg_snap;
-                agent_clone_config(la, &cfg_snap);
-                char *vdir = rosie_meeting_vault_dir(&cfg_snap);
-                vox_config_clear(&cfg_snap);
-                if (vdir) {
-                    char mtg_rag[1480] = "";
-                    if (agent_vault_cache_meeting_rag(&la->vault_cache, vdir, user_utterance,
-                                                      mtg_rag, sizeof(mtg_rag)) > 0u) {
-                        size_t ulen = strlen(user_mem_buf);
-                        if (ulen + 2u < sizeof(user_mem_buf)) {
-                            snprintf(user_mem_buf + ulen, sizeof(user_mem_buf) - ulen, "%s%s",
-                                     ulen > 0u ? "\n\n" : "", mtg_rag);
-                        }
+            /* 3-Layer Personal Memory & Knowledge Graph from unified SQLite */
+            if (la->db_ready) {
+                char sq_mem[640] = "";
+                if (rosie_memdb_format_prompt(&la->db, &tout.authz, user_utterance,
+                                              sq_mem, sizeof(sq_mem)) > 0u) {
+                    size_t ulen = strlen(user_mem_buf);
+                    if (ulen + 2u < sizeof(user_mem_buf)) {
+                        snprintf(user_mem_buf + ulen, sizeof(user_mem_buf) - ulen, "%s%s",
+                                 ulen > 0u ? "\n\n" : "", sq_mem);
                     }
-                    free(vdir);
+                }
+            }
+
+            /* Milestone 60 + Unified SQLite FTS5 Cross-Meeting RAG (gated on !incognito & files cap!) */
+            if (!la->bus_ready || (tout.authz.caps_mask & ROSIE_CAP_FILES_PRIVATE)) {
+                char mtg_rag[1480] = "";
+                size_t mlen = 0u;
+                if (la->db_ready) {
+                    mlen = rosie_meeting_db_search_rag(&la->db, user_utterance, mtg_rag, sizeof(mtg_rag));
+                }
+                if (mlen == 0u) {
+                    VoxConfig cfg_snap;
+                    agent_clone_config(la, &cfg_snap);
+                    char *vdir = rosie_meeting_vault_dir(&cfg_snap);
+                    vox_config_clear(&cfg_snap);
+                    if (vdir) {
+                        mlen = agent_vault_cache_meeting_rag(&la->vault_cache, vdir, user_utterance,
+                                                             mtg_rag, sizeof(mtg_rag));
+                        free(vdir);
+                    }
+                }
+                if (mlen > 0u) {
+                    size_t ulen = strlen(user_mem_buf);
+                    if (ulen + 2u < sizeof(user_mem_buf)) {
+                        snprintf(user_mem_buf + ulen, sizeof(user_mem_buf) - ulen, "%s%s",
+                                 ulen > 0u ? "\n\n" : "", mtg_rag);
+                    }
                 }
             }
 
@@ -6255,16 +6365,24 @@ static bool agent_chat_turn_impl(RosieLinuxAgent        *la,
                 }
             }
 
-            /* Milestone 65/76: Personal Drop-Vault RAG (hard path-jail authz + AES-256-GCM + mtime cache) */
+            /* Milestone 65/76 + SQLite Drop-Vault FTS5 RAG (hard path-jail authz + opt-in AES-256-GCM) */
             if (la->bus_ready && (!fast_rag_is_vault || !fast_rag_ctx[0])) {
                 char vrag[1280] = "";
-                const uint8_t *ek = la->has_enc_key ? la->enc_key : NULL;
-                size_t vlen = agent_vault_cache_drop_rag(&la->vault_cache, &tout.authz, ek,
-                                                         user_utterance, vrag, sizeof(vrag));
-                /* If BM25 got 0 hits on a generic vault/files question, supply authorized overview! */
-                if (vlen == 0u && fast_rag_is_vault) {
-                    vlen = rosie_runtime_vault_search_or_overview(&tout.authz, ek, user_utterance,
-                                                                  vrag, sizeof(vrag));
+                size_t vlen = 0u;
+                if (la->vault_store_ready) {
+                    vlen = rosie_vault_format_rag_context(&la->vault_store, &tout.authz, NULL,
+                                                          user_utterance, "all", NULL,
+                                                          vrag, sizeof(vrag));
+                }
+                if (vlen == 0u) {
+                    const uint8_t *ek = la->has_enc_key ? la->enc_key : NULL;
+                    vlen = agent_vault_cache_drop_rag(&la->vault_cache, &tout.authz, ek,
+                                                      user_utterance, vrag, sizeof(vrag));
+                    /* If BM25 got 0 hits on a generic vault/files question, supply authorized overview! */
+                    if (vlen == 0u && fast_rag_is_vault) {
+                        vlen = rosie_runtime_vault_search_or_overview(&tout.authz, ek, user_utterance,
+                                                                      vrag, sizeof(vrag));
+                    }
                 }
                 if (vlen > 0u) {
                     size_t ulen = strlen(user_mem_buf);
@@ -6430,14 +6548,26 @@ static bool agent_chat_turn_impl(RosieLinuxAgent        *la,
                 if (has_fact) {
                     (void)rosie_chat_store_mem_remember(&la->chat_store, &tout.authz,
                                                         ROSIE_SCOPE_PRIVATE, fact_k, fact_v);
+                    if (la->db_ready) {
+                        (void)rosie_memdb_upsert_fact(&la->db, &tout.authz, ROSIE_SCOPE_PRIVATE,
+                                                      "fact", fact_k, fact_v, "chat", "live", false);
+                    }
                 }
                 if (reply_out->remember[0]) {
                     (void)rosie_chat_store_mem_remember(&la->chat_store, &tout.authz,
                                                         ROSIE_SCOPE_PRIVATE, "note", reply_out->remember);
+                    if (la->db_ready) {
+                        (void)rosie_memdb_upsert_fact(&la->db, &tout.authz, ROSIE_SCOPE_PRIVATE,
+                                                      "note", reply_out->remember, reply_out->remember,
+                                                      "chat", "live", false);
+                    }
                 }
                 if (reply_out->forget[0]) {
                     (void)rosie_chat_store_mem_forget(&la->chat_store, &tout.authz,
                                                       ROSIE_SCOPE_PRIVATE, reply_out->forget);
+                    if (la->db_ready) {
+                        (void)rosie_memdb_forget_fact(&la->db, &tout.authz, 0, reply_out->forget);
+                    }
                 }
             }
         }
@@ -6523,6 +6653,13 @@ static bool agent_chat_turn_impl(RosieLinuxAgent        *la,
             (void)rosie_chat_store_append_msg(&la->chat_store, &tout.authz, sess_id,
                                               "assistant", "Rosie", reply_out->say,
                                               reply_out->micro_tool[0] ? reply_out->micro_tool : NULL);
+            if (la->db_ready) {
+                (void)rosie_chatdb_index_msg(&la->db, &tout.authz, sess_id, user_utterance,
+                                             "user", spk_lbl, user_utterance, NULL, 0);
+                (void)rosie_chatdb_index_msg(&la->db, &tout.authz, sess_id, NULL,
+                                             "assistant", "Rosie", reply_out->say,
+                                             reply_out->micro_tool[0] ? reply_out->micro_tool : NULL, 0);
+            }
         }
     }
 
@@ -6854,6 +6991,7 @@ static void rpc_build_sync_json(RosieLinuxAgent *la, char *out, size_t out_cap) 
         rpc_json_kv_str(&sb, &pf, "lang", p->preferred_lang[0] ? p->preferred_lang : "en");
         rpc_json_kv_str(&sb, &pf, "voice", p->tts_voice[0] ? p->tts_voice : "F1");
         rpc_json_kv_str(&sb, &pf, "backend", p->backend);
+        rpc_json_kv_str(&sb, &pf, "agentPrompt", p->agent_prompt);
         rosie_str_append_char(&sb, '}');
     }
     pthread_mutex_unlock(&la->identity_mu);
@@ -6875,10 +7013,11 @@ static void rpc_build_sync_json(RosieLinuxAgent *la, char *out, size_t out_cap) 
     rpc_json_kv_bool(&sb, &sf, "incognito", rosie_linux_agent_is_incognito(la));
     rpc_json_kv_bool(&sb, &sf, "locked", rosie_linux_agent_is_locked(la));
     rpc_json_kv_bool(&sb, &sf, "wakeEnabled", csnap.wake_enabled);
+    rpc_json_kv_bool(&sb, &sf, "vaultEncryptDefault", csnap.vault_encrypt_default);
     vox_config_clear(&csnap);
     rosie_str_append_char(&sb, '}');
 
-    /* 6) Real Drop-Vault Overview */
+    /* 6) Real Drop-Vault Overview + Server-Centric SQLite File Index */
     RosieAuthzCtx authz;
     rpc_make_owner_authz(la, &authz);
     char vbuf[8192] = "";
@@ -6887,6 +7026,22 @@ static void rpc_build_sync_json(RosieLinuxAgent *la, char *out, size_t out_cap) 
     rosie_str_append(&sb, ",\"vaultOverview\":\"");
     rosie_json_append_escaped(&sb, vbuf);
     rosie_str_append_char(&sb, '"');
+    if (la->vault_store_ready) {
+        char *vf_json = (char *)calloc(1u, 16384u);
+        char *vt_json = (char *)calloc(1u, 4096u);
+        if (vf_json) {
+            (void)rosie_vault_format_files_json(&la->vault_store, &authz, "all", false, vf_json, 16384u);
+            rosie_str_append(&sb, ",\"vaultFiles\":");
+            rosie_str_append(&sb, vf_json);
+            free(vf_json);
+        }
+        if (vt_json) {
+            (void)rosie_vault_format_files_json(&la->vault_store, &authz, "all", true, vt_json, 4096u);
+            rosie_str_append(&sb, ",\"vaultTrash\":");
+            rosie_str_append(&sb, vt_json);
+            free(vt_json);
+        }
+    }
 
     /* 7) Milestone 84: Pluggable Providers, Models, Adaptive Controls & Role Bindings (masked keys!) */
     pthread_mutex_lock(&la->infer_mu);
@@ -6894,6 +7049,116 @@ static void rpc_build_sync_json(RosieLinuxAgent *la, char *out, size_t out_cap) 
     rosie_str_append(&sb, ",\"modelRegistry\":");
     rosie_model_registry_to_public_json(&la->infer.reg, &sb);
     pthread_mutex_unlock(&la->infer_mu);
+
+    /* 8) Full Meeting Assistant Suite (live state, vault catalog, cross-meeting tasks, templates) */
+    pthread_mutex_lock(&la->cfg_mu);
+    RosieLinuxMeetingSnapJsonCb msnap_cb = la->meeting_snap_cb;
+    void *mcomp_ud = la->meeting_comp_ud;
+    pthread_mutex_unlock(&la->cfg_mu);
+
+    char msnap_buf[4096] = "{\"active\":false}";
+    if (msnap_cb) {
+        if (!msnap_cb(msnap_buf, sizeof(msnap_buf), mcomp_ud) || msnap_buf[0] != '{') {
+            rosie_strlcpy(msnap_buf, "{\"active\":false}", sizeof(msnap_buf));
+        }
+    }
+    rosie_str_append(&sb, ",\"meetingLive\":");
+    rosie_str_append(&sb, msnap_buf);
+
+    rosie_str_append(&sb, ",\"meetingTemplates\":[");
+    size_t ntpl = rosie_meeting_builtin_template_count();
+    for (size_t i = 0u; i < ntpl; i++) {
+        if (i > 0u) rosie_str_append_char(&sb, ',');
+        rosie_str_append_char(&sb, '{');
+        bool tf = true;
+        rpc_json_kv_str(&sb, &tf, "id", rosie_meeting_builtin_template_name(i));
+        rpc_json_kv_str(&sb, &tf, "label", rosie_meeting_builtin_template_label(i));
+        rosie_str_append_char(&sb, '}');
+    }
+    rosie_str_append_char(&sb, ']');
+
+    VoxConfig mcfg;
+    agent_clone_config(la, &mcfg);
+    char *mvdir = rosie_meeting_vault_dir(&mcfg);
+    vox_config_clear(&mcfg);
+
+    rosie_str_append(&sb, ",\"meetings\":[");
+    if (la->db_ready || mvdir) {
+        if (la->db_ready && mvdir) (void)rosie_meeting_db_import_dir(&la->db, mvdir);
+        RosieVec mrecs;
+        rosie_vec_init(&mrecs, rosie_meeting_record_free);
+        if (la->db_ready) rosie_meeting_db_list(&la->db, &mrecs);
+        if (mrecs.len == 0u && mvdir) rosie_meeting_vault_list(mvdir, &mrecs);
+        size_t lim = mrecs.len < 40u ? mrecs.len : 40u;
+        for (size_t i = 0u; i < lim; i++) {
+            const RosieMeetingRecord *r = (const RosieMeetingRecord *)mrecs.items[i];
+            if (!r || !r->id) continue;
+            RosieMeetingTask tbuf[32];
+            size_t tcnt = rosie_meeting_parse_actions(r, tbuf, 32u);
+            size_t open_cnt = 0u;
+            for (size_t k = 0u; k < tcnt; k++) if (!tbuf[k].done) open_cnt++;
+            if (i > 0u) rosie_str_append_char(&sb, ',');
+            rosie_str_append_char(&sb, '{');
+            bool mf = true;
+            rpc_json_kv_str(&sb, &mf, "id", r->id);
+            rpc_json_kv_str(&sb, &mf, "title", r->title ? r->title : r->id);
+            rpc_json_kv_int(&sb, &mf, "createdTs", (long long)r->created_ts);
+            rpc_json_kv_int(&sb, &mf, "durationMs", (long long)r->duration_ms);
+            rpc_json_kv_str(&sb, &mf, "template", r->template_name ? r->template_name : "general");
+            rpc_json_kv_int(&sb, &mf, "segments", (long long)r->segments.len);
+            rpc_json_kv_int(&sb, &mf, "notes", (long long)r->notes.len);
+            rpc_json_kv_int(&sb, &mf, "bookmarks", (long long)r->bookmarks.len);
+            rpc_json_kv_int(&sb, &mf, "openTasks", (long long)open_cnt);
+            rpc_json_kv_int(&sb, &mf, "totalTasks", (long long)tcnt);
+            char sprev[180] = "";
+            if (r->summary_md && r->summary_md[0]) {
+                rosie_strlcpy(sprev, r->summary_md, sizeof(sprev));
+                for (char *p = sprev; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
+            }
+            rpc_json_kv_str(&sb, &mf, "summaryPreview", sprev);
+            rosie_str_append_char(&sb, '}');
+        }
+        rosie_vec_clear(&mrecs);
+    }
+    rosie_str_append_char(&sb, ']');
+
+    rosie_str_append(&sb, ",\"meetingTasks\":[");
+    if (la->db_ready || mvdir) {
+        RosieMeetingTask all_tasks[48];
+        size_t nt = la->db_ready
+                  ? rosie_meeting_db_collect_tasks(&la->db, true, NULL, all_tasks, 48u)
+                  : rosie_meeting_collect_tasks(mvdir, true, NULL, all_tasks, 48u);
+        for (size_t i = 0u; i < nt; i++) {
+            if (i > 0u) rosie_str_append_char(&sb, ',');
+            rosie_str_append_char(&sb, '{');
+            bool kf = true;
+            rpc_json_kv_str(&sb, &kf, "meetingId", all_tasks[i].meeting_id);
+            rpc_json_kv_str(&sb, &kf, "meetingTitle", all_tasks[i].meeting_title);
+            rpc_json_kv_int(&sb, &kf, "actionIdx", (long long)all_tasks[i].action_idx);
+            rpc_json_kv_str(&sb, &kf, "owner", all_tasks[i].owner);
+            rpc_json_kv_str(&sb, &kf, "text", all_tasks[i].text);
+            rpc_json_kv_bool(&sb, &kf, "done", all_tasks[i].done);
+            rosie_str_append_char(&sb, '}');
+        }
+    }
+    rosie_str_append_char(&sb, ']');
+    free(mvdir);
+
+    /* Unified SQLite Health Stats & Authorized Personal Memories */
+    if (la->db_ready) {
+        char dbs_json[512] = "{}";
+        (void)rosie_db_format_stats_json(&la->db, dbs_json, sizeof(dbs_json));
+        rosie_str_append(&sb, ",\"dbStats\":");
+        rosie_str_append(&sb, dbs_json);
+
+        char *mem_json = (char *)calloc(1u, 8192u);
+        if (mem_json) {
+            (void)rosie_memdb_format_facts_json(&la->db, &authz, mem_json, 8192u);
+            rosie_str_append(&sb, ",\"memories\":");
+            rosie_str_append(&sb, mem_json);
+            free(mem_json);
+        }
+    }
 
     rosie_str_append_char(&sb, '}');
     rosie_strlcpy(out, sb.data ? sb.data : "{}", out_cap);
@@ -7145,6 +7410,138 @@ bool rosie_linux_agent_companion_rpc(RosieLinuxAgent *la,
             rpc_build_sync_json(la, out, out_cap);
             return ok;
         }
+        if (strcmp(op, "profile_prompt") == 0 && np >= 2u && parts[1][0]) {
+            /* Extract raw prompt after second '|' so prompt can contain punctuation cleanly. */
+            const char *p1 = strchr(q + 4, '|');
+            const char *p2 = p1 ? strchr(p1 + 1, '|') : NULL;
+            const char *prompt_txt = p2 ? (p2 + 1) : "";
+            pthread_mutex_lock(&la->identity_mu);
+            agent_reload_spk_vault_locked(la);
+            bool ok = rosie_spk_vault_set_agent_prompt(&la->spk_vault, parts[1], prompt_txt) &&
+                      la->spk_vault_path[0] &&
+                      rosie_spk_vault_save(&la->spk_vault, la->spk_vault_path);
+            if (ok) la->spk_vault_mtime_us = rosie_fs_mtime_us(la->spk_vault_path);
+            pthread_mutex_unlock(&la->identity_mu);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "vault_encrypt_default") == 0 && np >= 2u) {
+            bool en = (strcmp(parts[1], "1") == 0 || rosie_str_ieq(parts[1], "true"));
+            pthread_mutex_lock(&la->cfg_mu);
+            la->cfg.vault_encrypt_default = en;
+            VoxConfig ccopy;
+            memset(&ccopy, 0, sizeof(ccopy));
+            vox_config_clone(&ccopy, &la->cfg);
+            pthread_mutex_unlock(&la->cfg_mu);
+            if (la->vault_store_ready) rosie_vault_store_set_encrypt_default(&la->vault_store, en);
+            char *cpath = rosie_config_default_path();
+            if (cpath) {
+                (void)rosie_config_save_privacy(cpath, &ccopy);
+                free(cpath);
+            }
+            vox_config_clear(&ccopy);
+            rpc_build_sync_json(la, out, out_cap);
+            return true;
+        }
+        if (strcmp(op, "vault_read") == 0 && np >= 2u && parts[1][0] && la->vault_store_ready) {
+            RosieAuthzCtx authz;
+            rpc_make_owner_authz(la, &authz);
+            return rosie_vault_format_reader_json(&la->vault_store, &authz, parts[1], out, out_cap);
+        }
+        if (strcmp(op, "vault_section") == 0 && np >= 3u && parts[1][0] && la->vault_store_ready) {
+            RosieAuthzCtx authz;
+            rpc_make_owner_authz(la, &authz);
+            int64_t sid = strtoll(parts[2], NULL, 10);
+            char *body = NULL;
+            bool ok = rosie_vault_read_section(&la->vault_store, &authz, parts[1], sid, &body);
+            RosieStr js;
+            rosie_str_init(&js, 512u);
+            rosie_str_append_fmt(&js, "{\"ok\":%s,\"body\":\"", ok ? "true" : "false");
+            rosie_json_append_escaped(&js, body ? body : "");
+            rosie_str_append(&js, "\"}");
+            rosie_strlcpy(out, js.data ? js.data : "{}", out_cap);
+            rosie_str_clear(&js);
+            free(body);
+            return ok;
+        }
+        if (strcmp(op, "vault_link") == 0 && np >= 3u && parts[1][0] && parts[2][0] && la->vault_store_ready) {
+            bool ok = rosie_vault_link(&la->vault_store, "meeting", parts[1], "file", parts[2], "references");
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "vault_unlink") == 0 && np >= 3u && parts[1][0] && parts[2][0] && la->vault_store_ready) {
+            bool ok = rosie_vault_unlink(&la->vault_store, "meeting", parts[1], "file", parts[2]);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "vault_trash") == 0 && np >= 2u && parts[1][0] && la->vault_store_ready) {
+            RosieAuthzCtx authz;
+            rpc_make_owner_authz(la, &authz);
+            bool ok = rosie_vault_trash_file(&la->vault_store, &authz, parts[1]);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "vault_restore") == 0 && np >= 2u && parts[1][0] && la->vault_store_ready) {
+            RosieAuthzCtx authz;
+            rpc_make_owner_authz(la, &authz);
+            bool ok = rosie_vault_restore_file(&la->vault_store, &authz, parts[1]);
+            if (ok) (void)rosie_vault_drain_jobs(&la->vault_store, &authz, 4u);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "vault_purge") == 0 && np >= 2u && parts[1][0] && la->vault_store_ready) {
+            RosieAuthzCtx authz;
+            rpc_make_owner_authz(la, &authz);
+            uint32_t n = rosie_vault_purge_trashed(&la->vault_store, &authz, parts[1], 0);
+            rpc_build_sync_json(la, out, out_cap);
+            return n > 0u;
+        }
+        if (strcmp(op, "vault_retry") == 0 && np >= 2u && parts[1][0] && la->vault_store_ready) {
+            RosieAuthzCtx authz;
+            rpc_make_owner_authz(la, &authz);
+            bool ok = rosie_vault_retry_index(&la->vault_store, parts[1]);
+            if (ok) (void)rosie_vault_drain_jobs(&la->vault_store, &authz, 4u);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "vault_reconcile") == 0 && la->vault_store_ready) {
+            RosieAuthzCtx authz;
+            rpc_make_owner_authz(la, &authz);
+            bool ok = rosie_vault_reconcile(&la->vault_store, &authz, NULL);
+            if (ok) (void)rosie_vault_drain_jobs(&la->vault_store, &authz, 32u);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        /* Unified Cross-Everything SQLite FTS5 Search + Personal Memory CRUD + DB Stats */
+        if (strcmp(op, "unified_search") == 0 && np >= 2u && parts[1][0] && la->db_ready) {
+            RosieAuthzCtx authz;
+            rpc_make_owner_authz(la, &authz);
+            return rosie_unified_search_json(&la->db, &authz, parts[1], out, out_cap) > 0u;
+        }
+        if (strcmp(op, "db_stats") == 0 && la->db_ready) {
+            return rosie_db_format_stats_json(&la->db, out, out_cap) > 0u;
+        }
+        if (strcmp(op, "memory_add") == 0 && np >= 4u && parts[2][0] && parts[3][0] && la->db_ready) {
+            RosieAuthzCtx authz;
+            rpc_make_owner_authz(la, &authz);
+            RosieScope sc = rosie_str_ieq(parts[1], "shared") ? ROSIE_SCOPE_EVERYONE : ROSIE_SCOPE_PRIVATE;
+            const char *cat = (np >= 5u && parts[4][0]) ? parts[4] : "fact";
+            bool ok = rosie_memdb_upsert_fact(&la->db, &authz, sc, cat, parts[2], parts[3],
+                                              "companion", "manual", true);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "memory_forget") == 0 && np >= 2u && parts[1][0] && la->db_ready) {
+            RosieAuthzCtx authz;
+            rpc_make_owner_authz(la, &authz);
+            char *endp = NULL;
+            long long fid = strtoll(parts[1], &endp, 10);
+            size_t n = (endp && *endp == '\0' && fid > 0)
+                     ? rosie_memdb_forget_fact(&la->db, &authz, (int64_t)fid, NULL)
+                     : rosie_memdb_forget_fact(&la->db, &authz, 0, parts[1]);
+            rpc_build_sync_json(la, out, out_cap);
+            return n > 0u;
+        }
         if (strcmp(op, "profile_delete") == 0 && np >= 2u && parts[1][0]) {
             pthread_mutex_lock(&la->identity_mu);
             agent_reload_spk_vault_locked(la);
@@ -7325,6 +7722,225 @@ bool rosie_linux_agent_companion_rpc(RosieLinuxAgent *la,
             return ok;
         }
 
+        /* Full Meeting Assistant & Vault Companion RPCs */
+        if (strcmp(op, "mtg_get") == 0 && np >= 2u && parts[1][0]) {
+            VoxConfig mcfg;
+            agent_clone_config(la, &mcfg);
+            char *mvdir = rosie_meeting_vault_dir(&mcfg);
+            vox_config_clear(&mcfg);
+            RosieMeetingRecord rec;
+            rosie_meeting_record_init(&rec);
+            bool ok = mvdir && rosie_meeting_load(mvdir, parts[1], &rec);
+            free(mvdir);
+            if (!ok) {
+                rosie_meeting_record_clear(&rec);
+                snprintf(out, out_cap, "{\"ok\":false,\"error\":\"meeting not found\"}");
+                return false;
+            }
+            RosieStr js;
+            rosie_str_init(&js, 4096u);
+            rosie_str_append(&js, "{\"ok\":true,\"id\":\"");
+            rosie_json_append_escaped(&js, rec.id ? rec.id : parts[1]);
+            rosie_str_append(&js, "\",\"title\":\"");
+            rosie_json_append_escaped(&js, rec.title ? rec.title : parts[1]);
+            rosie_str_append_fmt(&js, "\",\"createdTs\":%lld,\"durationMs\":%lld,\"template\":\"",
+                                 (long long)rec.created_ts, (long long)rec.duration_ms);
+            rosie_json_append_escaped(&js, rec.template_name ? rec.template_name : "general");
+            rosie_str_append(&js, "\",\"summaryMd\":\"");
+            rosie_json_append_escaped(&js, rec.summary_md ? rec.summary_md : "");
+            rosie_str_append(&js, "\",\"tasks\":[");
+            RosieMeetingTask tbuf[48];
+            size_t tcnt = rosie_meeting_parse_actions(&rec, tbuf, 48u);
+            for (size_t i = 0u; i < tcnt; i++) {
+                if (i > 0u) rosie_str_append_char(&js, ',');
+                rosie_str_append_char(&js, '{');
+                bool kf = true;
+                rpc_json_kv_int(&js, &kf, "actionIdx", (long long)tbuf[i].action_idx);
+                rpc_json_kv_str(&js, &kf, "owner", tbuf[i].owner);
+                rpc_json_kv_str(&js, &kf, "text", tbuf[i].text);
+                rpc_json_kv_bool(&js, &kf, "done", tbuf[i].done);
+                rosie_str_append_char(&js, '}');
+            }
+            rosie_str_append(&js, "],\"notes\":[");
+            for (size_t i = 0u; i < rec.notes.len; i++) {
+                const RosieMeetingNote *n = (const RosieMeetingNote *)rec.notes.items[i];
+                if (!n) continue;
+                if (i > 0u) rosie_str_append_char(&js, ',');
+                rosie_str_append_char(&js, '{');
+                bool nf = true;
+                rpc_json_kv_int(&js, &nf, "offsetMs", (long long)n->offset_ms);
+                rpc_json_kv_str(&js, &nf, "text", n->text ? n->text : "");
+                rosie_str_append_char(&js, '}');
+            }
+            rosie_str_append(&js, "],\"bookmarks\":[");
+            for (size_t i = 0u; i < rec.bookmarks.len; i++) {
+                const RosieMeetingBookmark *b = (const RosieMeetingBookmark *)rec.bookmarks.items[i];
+                if (!b) continue;
+                if (i > 0u) rosie_str_append_char(&js, ',');
+                rosie_str_append_char(&js, '{');
+                bool bf = true;
+                rpc_json_kv_int(&js, &bf, "offsetMs", (long long)b->offset_ms);
+                rpc_json_kv_str(&js, &bf, "caption", b->caption ? b->caption : "");
+                rosie_str_append_char(&js, '}');
+            }
+            rosie_str_append(&js, "],\"qas\":[");
+            for (size_t i = 0u; i < rec.qas.len; i++) {
+                const RosieMeetingQa *qa = (const RosieMeetingQa *)rec.qas.items[i];
+                if (!qa) continue;
+                if (i > 0u) rosie_str_append_char(&js, ',');
+                rosie_str_append_char(&js, '{');
+                bool qf = true;
+                rpc_json_kv_int(&js, &qf, "offsetMs", (long long)qa->offset_ms);
+                rpc_json_kv_str(&js, &qf, "question", qa->question ? qa->question : "");
+                rpc_json_kv_str(&js, &qf, "answer", qa->answer ? qa->answer : "");
+                rosie_str_append_char(&js, '}');
+            }
+            rosie_str_append(&js, "],\"segments\":[");
+            size_t seg_lim = rec.segments.len < 200u ? rec.segments.len : 200u;
+            for (size_t i = 0u; i < seg_lim; i++) {
+                const RosieMeetingSegment *sg = (const RosieMeetingSegment *)rec.segments.items[i];
+                if (!sg) continue;
+                if (i > 0u) rosie_str_append_char(&js, ',');
+                rosie_str_append_char(&js, '{');
+                bool sf2 = true;
+                rpc_json_kv_int(&js, &sf2, "offsetMs", (long long)sg->offset_ms);
+                rpc_json_kv_str(&js, &sf2, "speaker", sg->speaker ? sg->speaker : "Speaker");
+                rpc_json_kv_str(&js, &sf2, "text", sg->text ? sg->text : "");
+                rosie_str_append_char(&js, '}');
+            }
+            rosie_str_append(&js, "],\"linkedFiles\":[");
+            if (la->vault_store_ready) {
+                RosieAuthzCtx lf_az;
+                rpc_make_owner_authz(la, &lf_az);
+                RosieVaultFileRecord lfs[16];
+                size_t nlf = rosie_vault_list_linked_files(&la->vault_store, &lf_az, "meeting", parts[1], lfs, 16u);
+                for (size_t i = 0u; i < nlf; i++) {
+                    if (i > 0u) rosie_str_append_char(&js, ',');
+                    rosie_str_append(&js, "{\"file_id\":\"");
+                    rosie_json_append_escaped(&js, lfs[i].file_id);
+                    rosie_str_append(&js, "\",\"title\":\"");
+                    rosie_json_append_escaped(&js, lfs[i].title);
+                    rosie_str_append(&js, "\",\"rel_path\":\"");
+                    rosie_json_append_escaped(&js, lfs[i].rel_path);
+                    rosie_str_append(&js, "\",\"scope\":\"");
+                    rosie_json_append_escaped(&js, lfs[i].scope);
+                    rosie_str_append_fmt(&js, "\",\"size_bytes\":%llu,\"index_state\":%d}",
+                                         (unsigned long long)lfs[i].size_bytes, lfs[i].index_state);
+                }
+            }
+            rosie_str_append(&js, "]}");
+            rosie_strlcpy(out, js.data ? js.data : "{}", out_cap);
+            rosie_str_clear(&js);
+            rosie_meeting_record_clear(&rec);
+            return true;
+        }
+        if (strcmp(op, "mtg_action_toggle") == 0 && np >= 3u && parts[1][0]) {
+            VoxConfig mcfg;
+            agent_clone_config(la, &mcfg);
+            char *mvdir = rosie_meeting_vault_dir(&mcfg);
+            vox_config_clear(&mcfg);
+            RosieMeetingRecord rec;
+            rosie_meeting_record_init(&rec);
+            bool ok = false;
+            if (mvdir && rosie_meeting_load(mvdir, parts[1], &rec)) {
+                size_t idx = (size_t)strtoul(parts[2], NULL, 10);
+                bool ndone = false;
+                ok = rosie_meeting_toggle_action(mvdir, &rec, idx, &ndone);
+                if (ok && la->db_ready) (void)rosie_meeting_db_upsert(&la->db, &rec);
+            } else if (la->db_ready) {
+                size_t idx = (size_t)strtoul(parts[2], NULL, 10);
+                bool ndone = false;
+                ok = rosie_meeting_db_toggle_action(&la->db, mvdir, parts[1], idx, &ndone);
+            }
+            rosie_meeting_record_clear(&rec);
+            free(mvdir);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "mtg_vault_rename_speaker") == 0 && np >= 4u && parts[1][0] && parts[2][0] && parts[3][0]) {
+            VoxConfig mcfg;
+            agent_clone_config(la, &mcfg);
+            char *mvdir = rosie_meeting_vault_dir(&mcfg);
+            vox_config_clear(&mcfg);
+            RosieMeetingRecord rec;
+            rosie_meeting_record_init(&rec);
+            bool ok = false;
+            if (mvdir && rosie_meeting_load(mvdir, parts[1], &rec)) {
+                ok = rosie_meeting_rename_speaker(mvdir, &rec, parts[2], parts[3]) > 0u;
+                if (ok && la->db_ready) (void)rosie_meeting_db_upsert(&la->db, &rec);
+            } else if (la->db_ready) {
+                ok = rosie_meeting_db_rename_speaker(&la->db, mvdir, parts[1], parts[2], parts[3]) > 0u;
+            }
+            rosie_meeting_record_clear(&rec);
+            free(mvdir);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "mtg_export") == 0 && np >= 3u && parts[1][0]) {
+            VoxConfig mcfg;
+            agent_clone_config(la, &mcfg);
+            char *mvdir = rosie_meeting_vault_dir(&mcfg);
+            vox_config_clear(&mcfg);
+            RosieMeetingRecord rec;
+            rosie_meeting_record_init(&rec);
+            RosieMeetingExportFmt fmt = ROSIE_EXPORT_MD;
+            (void)rosie_meeting_parse_export_fmt(parts[2], &fmt);
+            char *exported = NULL;
+            if (mvdir && rosie_meeting_load(mvdir, parts[1], &rec)) {
+                exported = rosie_meeting_export_format(&rec, fmt);
+            }
+            rosie_meeting_record_clear(&rec);
+            free(mvdir);
+            RosieStr js;
+            rosie_str_init(&js, 1024u);
+            rosie_str_append_fmt(&js, "{\"ok\":%s,\"format\":\"", exported ? "true" : "false");
+            rosie_json_append_escaped(&js, parts[2]);
+            rosie_str_append(&js, "\",\"content\":\"");
+            rosie_json_append_escaped(&js, exported ? exported : "");
+            rosie_str_append(&js, "\"}");
+            rosie_strlcpy(out, js.data ? js.data : "{}", out_cap);
+            rosie_str_clear(&js);
+            free(exported);
+            return exported != NULL;
+        }
+        if (strcmp(op, "mtg_delete") == 0 && np >= 2u && parts[1][0]) {
+            VoxConfig mcfg;
+            agent_clone_config(la, &mcfg);
+            char *mvdir = rosie_meeting_vault_dir(&mcfg);
+            vox_config_clear(&mcfg);
+            bool ok = false;
+            if (la->db_ready && rosie_meeting_db_delete(&la->db, parts[1])) ok = true;
+            if (mvdir && rosie_meeting_delete(mvdir, parts[1])) ok = true;
+            free(mvdir);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strncmp(op, "mtg_", 4u) == 0) {
+            pthread_mutex_lock(&la->cfg_mu);
+            RosieLinuxMeetingCompOpCb mop_cb = la->meeting_comp_op_cb;
+            void *mcomp_ud = la->meeting_comp_ud;
+            pthread_mutex_unlock(&la->cfg_mu);
+            if (!mop_cb) {
+                snprintf(out, out_cap, "{\"ok\":false,\"error\":\"meeting engine inactive\"}");
+                return false;
+            }
+            char mreply[4096] = "";
+            bool ok = mop_cb(op, np >= 2u ? parts[1] : "", np >= 3u ? parts[2] : "",
+                             mreply, sizeof(mreply), mcomp_ud);
+            if (strcmp(op, "mtg_vault_ask") == 0) {
+                RosieStr js;
+                rosie_str_init(&js, 1024u);
+                rosie_str_append_fmt(&js, "{\"ok\":%s,\"answer\":\"", ok ? "true" : "false");
+                rosie_json_append_escaped(&js, mreply);
+                rosie_str_append(&js, "\"}");
+                rosie_strlcpy(out, js.data ? js.data : "{}", out_cap);
+                rosie_str_clear(&js);
+                return ok;
+            }
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+
         snprintf(out, out_cap, "{\"ok\":false,\"error\":\"unknown op\"}");
         return false;
     }
@@ -7333,12 +7949,39 @@ bool rosie_linux_agent_companion_rpc(RosieLinuxAgent *la,
     RosieAuthzCtx authz;
     rpc_make_owner_authz(la, &authz);
     const char *eff_q = (strcmp(q, "*") == 0) ? "" : q;
-    const uint8_t *ek = la->has_enc_key ? la->enc_key : NULL;
-    size_t n = rosie_runtime_vault_search_or_overview(&authz, ek, eff_q, out, out_cap);
+    size_t n = 0u;
+    if (la->vault_store_ready && eff_q[0]) {
+        n = rosie_vault_format_rag_context(&la->vault_store, &authz, NULL, eff_q, "all", NULL, out, out_cap);
+    }
+    if (n == 0u) {
+        const uint8_t *ek = la->has_enc_key ? la->enc_key : NULL;
+        n = rosie_runtime_vault_search_or_overview(&authz, ek, eff_q, out, out_cap);
+    }
     if (n == 0u) {
         rosie_strlcpy(out, "No matching documents in your Drop-Vault.", out_cap);
     }
     return true;
+}
+
+bool rosie_linux_agent_vault_blob(RosieLinuxAgent          *la,
+                                  const VwpVaultBlobReqMsg *req,
+                                  VwpVaultBlobRespMsg      *resp_out) {
+    if (!la || !la->vault_store_ready || !req || !resp_out) return false;
+    RosieAuthzCtx authz;
+    rpc_make_owner_authz(la, &authz);
+    return rosie_vault_handle_vwp_blob(&la->vault_store, &authz, req, resp_out);
+}
+
+size_t rosie_linux_agent_meeting_vault_context(RosieLinuxAgent *la,
+                                               const char      *meeting_id,
+                                               char            *out,
+                                               size_t           out_cap) {
+    if (!out || out_cap == 0u) return 0u;
+    out[0] = '\0';
+    if (!la || !la->vault_store_ready || !meeting_id || !*meeting_id) return 0u;
+    RosieAuthzCtx authz;
+    rpc_make_owner_authz(la, &authz);
+    return rosie_vault_format_meeting_context(&la->vault_store, &authz, meeting_id, out, out_cap);
 }
 
 /* ---------- Milestone 52+54: Deterministic Hybrid Workflow Host & Native Crop Picker ---------- */

@@ -1,19 +1,32 @@
 package dev.rosie.android.ui
 
 import android.content.Context
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import dev.rosie.android.data.ChatSessionStore
 import dev.rosie.android.data.CompanionSyncParser
+import dev.rosie.android.data.DbStatsSnap
+import dev.rosie.android.data.MeetingDetailSnap
+import dev.rosie.android.data.MeetingLiveSnap
+import dev.rosie.android.data.MeetingSummaryItem
+import dev.rosie.android.data.MeetingTaskItem
+import dev.rosie.android.data.MeetingTemplateItem
+import dev.rosie.android.data.MemoryFactItem
 import dev.rosie.android.data.ModelRegistrySnap
 import dev.rosie.android.data.PrefsBacking
 import dev.rosie.android.data.ServerSettingsSnap
 import dev.rosie.android.data.SmartHomeStore
+import dev.rosie.android.data.UnifiedSearchHit
 import dev.rosie.android.data.VaultCacheStore
+import dev.rosie.android.data.VaultFileItem
+import dev.rosie.android.data.VaultReaderSnap
+import dev.rosie.android.data.VaultTransferManager
 import dev.rosie.android.data.VoiceProfileStore
 import dev.rosie.android.data.VoiceSilenceVad
 import dev.rosie.android.data.WorkflowStore
+import java.io.File
 import dev.rosie.android.ime.RosieMicRecorder
 import dev.rosie.android.mascot.MascotAudioFrame
 import dev.rosie.android.mascot.MascotState
@@ -26,6 +39,7 @@ import dev.rosie.android.net.RosieTtsPlayer
 import dev.rosie.android.net.VwpProtocol
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -57,11 +71,30 @@ class RosieSessionHub(context: Context) {
         fun onSpeakerUpdated(ctx: VwpProtocol.SpeakerCtxMsg) {}
         fun onServerSyncUpdated() {}
         fun onRemoteDictationResult(text: String) {}
+        fun onProviderModelsFetched(providerId: String, models: List<DiscoveredModel>, error: String) {}
+        fun onMeetingDetailLoaded(detail: MeetingDetailSnap?) {}
+        fun onMeetingAskAnswer(answer: String) {}
+        fun onMeetingExportReady(format: String, content: String) {}
+        fun onVaultReaderLoaded(reader: VaultReaderSnap?) {}
+        fun onVaultSectionLoaded(sectionId: Long, text: String?) {}
+        fun onPendingUploadsChanged() {}
+        fun onVaultDownloadReady(file: File, mime: String, title: String) {}
+        fun onUnifiedSearchResults(hits: List<UnifiedSearchHit>) {}
         fun onToast(message: String) {}
     }
 
+    data class DiscoveredModel(
+        val id: String,
+        val name: String,
+        val caps: Int,
+        val ctx: Int,
+    )
+
     enum class MicTarget { NONE, VOICE_CHAT, REMOTE_DICTATE, ENROLL_VOICE }
-    private enum class RpcKind { SYNC, VAULT_SEARCH, OP }
+    private enum class RpcKind {
+        SYNC, VAULT_SEARCH, OP, PROVIDER_FETCH, MEETING_GET, MEETING_ASK, MEETING_EXPORT,
+        VAULT_READ, VAULT_SECTION, UNIFIED_SEARCH,
+    }
 
     val prefs = RosiePrefs(context)
     val chatStore = ChatSessionStore(PrefsBacking(context, "rosie_chat_store"))
@@ -71,6 +104,9 @@ class RosieSessionHub(context: Context) {
     val vaultStore = VaultCacheStore()
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val parseExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rosie-json-parser").apply { isDaemon = true }
+    }
     private val observers = CopyOnWriteArrayList<Observer>()
     private val micAudioFrame = MascotAudioFrame()
     private val uiAudioFrameA = MascotAudioFrame()
@@ -88,6 +124,25 @@ class RosieSessionHub(context: Context) {
         private set
     var modelRegistry: ModelRegistrySnap = ModelRegistrySnap()
         private set
+    var meetingLive: MeetingLiveSnap = MeetingLiveSnap()
+        private set
+    var meetingTemplates: List<MeetingTemplateItem> = emptyList()
+        private set
+    var meetings: List<MeetingSummaryItem> = emptyList()
+        private set
+    var meetingTasks: List<MeetingTaskItem> = emptyList()
+        private set
+    var vaultFiles: List<VaultFileItem> = emptyList()
+        private set
+    var vaultTrash: List<VaultFileItem> = emptyList()
+        private set
+    var dbStats: DbStatsSnap = DbStatsSnap()
+        private set
+    var memories: List<MemoryFactItem> = emptyList()
+        private set
+    var pendingUploads: List<VaultTransferManager.PendingUploadSnap> = emptyList()
+        private set
+    private var pendingSectionReqId: Long = 0L
     var connected: Boolean = false
         private set
     var lastHello: VwpProtocol.HelloMsg? = null
@@ -112,18 +167,24 @@ class RosieSessionHub(context: Context) {
     var lastRemoteDictationText: String = ""
         private set
 
-    /** Live streaming reply text while Qwen 3.5 9B generates tokens on server (`""` when idle). */
+    /** Live streaming reply text while server generates tokens (`""` when idle). */
     var streamingReplyText: String = ""
+        private set
+    /** Live streaming rich Markdown (preserving headings/lists/code while `<think>` is hidden). */
+    var streamingMarkdownText: String = ""
         private set
     /** Live expressive preview words while speaking (`null` when not dictating). */
     var livePreview: VwpProtocol.PreviewMsg? = null
         private set
+
+    val isChatInFlight: Boolean get() = chatInFlight
 
     var micTarget: MicTarget = MicTarget.NONE
         private set
     private var activeSessionTarget: MicTarget = MicTarget.NONE
     private var enrollProfileId: String? = null
     private var pendingVaultQuery: String = ""
+    private var pendingFetchProviderId: String = ""
     private var chatInFlight: Boolean = false
     private var streamedTtsSentLen: Int = 0
     private var streamedTtsActive: Boolean = false
@@ -164,6 +225,7 @@ class RosieSessionHub(context: Context) {
             error: String?,
         ) {
             mainHandler.post {
+                val wasConnected = this@RosieSessionHub.connected
                 this@RosieSessionHub.connected = connected
                 this@RosieSessionHub.lastHello = hello
                 this@RosieSessionHub.rttMs = rttMs
@@ -176,15 +238,19 @@ class RosieSessionHub(context: Context) {
                         prefs.setLang(hello.activeLang)
                         for (o in observers) o.onConfigChanged(cfg)
                     }
-                    if (micTarget == MicTarget.NONE && !chatInFlight && !ttsPlayer.isSpeaking) {
-                        setMascot(MascotState.IDLE, defaultIdleWhisper())
+                    if (!wasConnected) {
+                        if (micTarget == MicTarget.NONE && !chatInFlight && !ttsPlayer.isSpeaking) {
+                            setMascot(MascotState.IDLE, defaultIdleWhisper())
+                        }
+                        syncFromServer()
+                        client.requestHistory(0L, 45)
+                        vaultTransfer.flushQueue()
                     }
-                    syncFromServer()
-                    client.requestHistory(0L, 45)
                 } else if (!connected) {
                     chatInFlight = false
                     clearStreamingReply()
                     clearLivePreview()
+                    vaultTransfer.onDisconnected()
                     if (gameModePaused) setMascot(MascotState.PAUSED, "Game mode")
                     else if (cfg.isConfigured) setMascot(MascotState.IDLE, "Offline")
                 }
@@ -225,10 +291,12 @@ class RosieSessionHub(context: Context) {
         override fun onDelta(text: String) {
             mainHandler.post {
                 if (chatInFlight && text.isNotBlank()) {
+                    val parsed = dev.rosie.android.core.RosieMarkdown.extractThinking(text)
                     val clean = ChatSessionStore.cleanProse(text)
                     streamingReplyText = clean
+                    streamingMarkdownText = parsed.visibleMarkdown.ifBlank { clean }
                     setMascot(MascotState.POLISHING, "Replying")
-                    for (o in observers) o.onStreamingReplyUpdated(clean)
+                    for (o in observers) o.onStreamingReplyUpdated(streamingMarkdownText)
                     maybeEnqueueEarlySentenceTts(clean)
                 }
             }
@@ -357,26 +425,96 @@ class RosieSessionHub(context: Context) {
         }
 
         override fun onVaultResp(msg: VwpProtocol.VaultRespMsg) {
-            mainHandler.post {
-                val kind = pendingRpc.remove(msg.reqId) ?: RpcKind.VAULT_SEARCH
-                if (kind == RpcKind.SYNC || kind == RpcKind.OP) {
-                    val bundle = CompanionSyncParser.parse(msg.results)
-                    if (bundle != null) {
-                        applySyncBundle(bundle)
+            val kind = pendingRpc.remove(msg.reqId) ?: RpcKind.VAULT_SEARCH
+            // Offload ALL heavy JSON & Vault parsing off the Android Main Thread -> zero UI freezes!
+            parseExecutor.execute {
+                when (kind) {
+                    RpcKind.PROVIDER_FETCH -> {
+                        val root = dev.rosie.android.data.RosieJson.parseObject(msg.results)
+                        val err = dev.rosie.android.data.RosieJson.str(root, "error")
+                        val list = dev.rosie.android.data.RosieJson.arr(root, "models").map { m ->
+                            DiscoveredModel(
+                                id = dev.rosie.android.data.RosieJson.str(m, "id"),
+                                name = dev.rosie.android.data.RosieJson.str(m, "name").ifBlank { dev.rosie.android.data.RosieJson.str(m, "id") },
+                                caps = dev.rosie.android.data.RosieJson.int(m, "caps", 0),
+                                ctx = dev.rosie.android.data.RosieJson.int(m, "ctx", 0),
+                            )
+                        }.filter { it.id.isNotBlank() }
+                        val pid = pendingFetchProviderId
+                        mainHandler.post {
+                            for (o in observers) o.onProviderModelsFetched(pid, list, err)
+                        }
                     }
-                    if (!msg.ok && kind == RpcKind.OP) {
-                        for (o in observers) o.onToast("Action couldn't complete on desktop")
+                    RpcKind.MEETING_GET -> {
+                        val detail = CompanionSyncParser.parseMeetingDetail(msg.results)
+                        mainHandler.post {
+                            for (o in observers) o.onMeetingDetailLoaded(detail)
+                        }
                     }
-                    return@post
-                }
-                if (msg.ok) {
-                    val docs = vaultStore.updateVaultResults(pendingVaultQuery, msg.results)
-                    val status = if (docs.isEmpty()) "No matching documents" else "${docs.size} document${if (docs.size == 1) "" else "s"}"
-                    for (o in observers) o.onVaultUpdated(true, status)
-                } else {
-                    for (o in observers) o.onVaultUpdated(false, "Vault search unavailable")
+                    RpcKind.MEETING_ASK -> {
+                        val root = dev.rosie.android.data.RosieJson.parseObject(msg.results)
+                        val ans = dev.rosie.android.data.RosieJson.str(root, "answer")
+                        mainHandler.post {
+                            for (o in observers) o.onMeetingAskAnswer(ans.ifBlank { "No answer returned" })
+                        }
+                    }
+                    RpcKind.MEETING_EXPORT -> {
+                        val root = dev.rosie.android.data.RosieJson.parseObject(msg.results)
+                        val fmt = dev.rosie.android.data.RosieJson.str(root, "format", "md")
+                        val content = dev.rosie.android.data.RosieJson.str(root, "content")
+                        mainHandler.post {
+                            for (o in observers) o.onMeetingExportReady(fmt, content)
+                        }
+                    }
+                    RpcKind.VAULT_READ -> {
+                        val reader = if (msg.ok) CompanionSyncParser.parseVaultReader(msg.results) else null
+                        mainHandler.post {
+                            for (o in observers) o.onVaultReaderLoaded(reader)
+                        }
+                    }
+                    RpcKind.VAULT_SECTION -> {
+                        val sid = pendingSectionReqId
+                        val text = if (msg.ok) CompanionSyncParser.parseVaultSectionText(msg.results) else null
+                        mainHandler.post {
+                            for (o in observers) o.onVaultSectionLoaded(sid, text)
+                        }
+                    }
+                    RpcKind.UNIFIED_SEARCH -> {
+                        val hits = if (msg.ok) CompanionSyncParser.parseUnifiedSearch(msg.results) else emptyList()
+                        mainHandler.post {
+                            for (o in observers) o.onUnifiedSearchResults(hits)
+                        }
+                    }
+                    RpcKind.SYNC, RpcKind.OP -> {
+                        val bundle = CompanionSyncParser.parse(msg.results)
+                        mainHandler.post {
+                            if (bundle != null) {
+                                applySyncBundle(bundle)
+                            }
+                            if (!msg.ok && kind == RpcKind.OP) {
+                                for (o in observers) o.onToast("Action couldn't complete on desktop")
+                            }
+                        }
+                    }
+                    RpcKind.VAULT_SEARCH -> {
+                        val query = pendingVaultQuery
+                        val parsedDocs = if (msg.ok) VaultCacheStore.parseVaultResults(msg.results) else emptyList()
+                        mainHandler.post {
+                            if (msg.ok) {
+                                vaultStore.updateVaultResults(query, msg.results)
+                                val status = if (parsedDocs.isEmpty()) "No matching documents" else "${parsedDocs.size} document${if (parsedDocs.size == 1) "" else "s"}"
+                                for (o in observers) o.onVaultUpdated(true, status)
+                            } else {
+                                for (o in observers) o.onVaultUpdated(false, "Vault search unavailable")
+                            }
+                        }
+                    }
                 }
             }
+        }
+
+        override fun onVaultBlobResp(msg: VwpProtocol.VaultBlobRespMsg) {
+            vaultTransfer.handleBlobResp(msg)
         }
 
         override fun onError(code: Int, message: String) {
@@ -399,6 +537,14 @@ class RosieSessionHub(context: Context) {
         voiceProfileStore.syncFromServer(bundle.profiles, bundle.activeSpeaker)
         serverSettings = bundle.settings
         modelRegistry = bundle.modelRegistry
+        meetingLive = bundle.meetingLive
+        meetingTemplates = bundle.meetingTemplates
+        meetings = bundle.meetings
+        meetingTasks = bundle.meetingTasks
+        vaultFiles = bundle.vaultFiles
+        vaultTrash = bundle.vaultTrash
+        dbStats = bundle.dbStats
+        memories = bundle.memories
 
         // Keep local vault overview populated when user hasn't run a specific search yet
         if (vaultStore.lastQuery.isBlank() && bundle.vaultOverview.isNotBlank()) {
@@ -430,8 +576,9 @@ class RosieSessionHub(context: Context) {
     }
 
     private fun clearStreamingReply() {
-        if (streamingReplyText.isNotEmpty()) {
+        if (streamingReplyText.isNotEmpty() || streamingMarkdownText.isNotEmpty()) {
             streamingReplyText = ""
+            streamingMarkdownText = ""
             for (o in observers) o.onStreamingReplyUpdated("")
         }
     }
@@ -525,7 +672,8 @@ class RosieSessionHub(context: Context) {
     fun currentPrivacyHalo(): Int = when {
         pendingApproval != null -> VwpProtocol.HALO_APPROVAL
         cfg.incognito || chatStore.activeWindow().incognito -> VwpProtocol.HALO_INCOGNITO
-        else -> voiceProfileStore.activeSpeaker.halo
+        serverSettings.locked -> VwpProtocol.HALO_LOCKED
+        else -> VwpProtocol.HALO_OWNER
     }
 
     private fun setMascot(state: MascotState, whisper: String) {
@@ -609,8 +757,121 @@ class RosieSessionHub(context: Context) {
     fun deleteProfile(name: String): Boolean =
         sendCompanionOp("profile_delete|${sanitizeArg(name)}")
 
+    fun setProfileAgentPrompt(name: String, prompt: String): Boolean =
+        sendCompanionOp("profile_prompt|${sanitizeArg(name)}|${prompt.replace('|', ' ').replace('\r', ' ').trim()}")
+
+    fun setVaultEncryptDefault(enabled: Boolean): Boolean =
+        sendCompanionOp("vault_encrypt_default|${if (enabled) "1" else "0"}")
+
     fun updateServerSetting(key: String, value: String): Boolean =
         sendCompanionOp("settings|${sanitizeArg(key)}|${sanitizeArg(value)}")
+
+    // ---------- Server-Centric Drop-Vault & Data-Lossless Transfer Engine ----------
+
+    val vaultTransfer: VaultTransferManager = VaultTransferManager(
+        context = context,
+        client = client,
+        callbacks = object : VaultTransferManager.Callbacks {
+            override fun onPendingUploadsChanged(items: List<VaultTransferManager.PendingUploadSnap>) {
+                mainHandler.post {
+                    pendingUploads = items
+                    for (o in observers) o.onPendingUploadsChanged()
+                }
+            }
+
+            override fun onUploadCommitted(fileName: String, fileId: String, linkMeetingId: String) {
+                mainHandler.post {
+                    for (o in observers) o.onToast("Uploaded $fileName")
+                    syncFromServer()
+                    if (linkMeetingId.isNotBlank()) loadMeetingDetail(linkMeetingId)
+                }
+            }
+
+            override fun onUploadFailed(fileName: String, error: String) {
+                mainHandler.post {
+                    for (o in observers) o.onToast("Upload failed ($fileName): $error")
+                }
+            }
+
+            override fun onDownloadComplete(file: File, mime: String, title: String) {
+                mainHandler.post {
+                    for (o in observers) o.onVaultDownloadReady(file, mime, title)
+                }
+            }
+
+            override fun onDownloadFailed(title: String, error: String) {
+                mainHandler.post {
+                    for (o in observers) o.onToast("Download failed ($title): $error")
+                }
+            }
+        },
+    )
+
+    fun enqueueVaultUpload(uri: Uri, scope: String = "private", linkMeetingId: String = "") {
+        vaultTransfer.enqueueUri(uri, scope, linkMeetingId)
+    }
+
+    fun cancelPendingUpload(uploadId: String) {
+        vaultTransfer.cancelUpload(uploadId)
+    }
+
+    fun retryPendingUploads() {
+        vaultTransfer.flushQueue()
+    }
+
+    fun downloadVaultFile(fileId: String, title: String, relPath: String, mime: String) {
+        vaultTransfer.downloadOriginal(fileId, title, relPath, mime)
+    }
+
+    fun readVaultFile(fileId: String): Boolean {
+        if (!connected) return false
+        val rid = client.sendVaultQuery("@op:vault_read|${cleanPipe(fileId)}")
+        if (rid > 0) pendingRpc[rid] = RpcKind.VAULT_READ
+        return rid > 0
+    }
+
+    fun readVaultSection(fileId: String, sectionId: Long): Boolean {
+        if (!connected) return false
+        pendingSectionReqId = sectionId
+        val rid = client.sendVaultQuery("@op:vault_section|${cleanPipe(fileId)}|$sectionId")
+        if (rid > 0) pendingRpc[rid] = RpcKind.VAULT_SECTION
+        return rid > 0
+    }
+
+    fun linkFileToMeeting(meetingId: String, fileId: String): Boolean =
+        sendCompanionOp("vault_link|${cleanPipe(meetingId)}|${cleanPipe(fileId)}")
+
+    fun unlinkFileFromMeeting(meetingId: String, fileId: String): Boolean =
+        sendCompanionOp("vault_unlink|${cleanPipe(meetingId)}|${cleanPipe(fileId)}")
+
+    fun trashVaultFile(fileId: String): Boolean =
+        sendCompanionOp("vault_trash|${cleanPipe(fileId)}")
+
+    fun restoreVaultFile(fileId: String): Boolean =
+        sendCompanionOp("vault_restore|${cleanPipe(fileId)}")
+
+    fun purgeVaultFile(fileId: String): Boolean =
+        sendCompanionOp("vault_purge|${cleanPipe(fileId)}")
+
+    fun retryVaultFile(fileId: String): Boolean =
+        sendCompanionOp("vault_retry|${cleanPipe(fileId)}")
+
+    fun reconcileVault(): Boolean =
+        sendCompanionOp("vault_reconcile")
+
+    fun unifiedSearch(query: String): Boolean {
+        val q = query.trim()
+        if (!connected || q.isEmpty()) return false
+        val rid = client.sendVaultQuery("@op:unified_search|${cleanPipe(q)}")
+        if (rid > 0) pendingRpc[rid] = RpcKind.UNIFIED_SEARCH
+        return rid > 0
+    }
+
+    fun addMemoryFact(scope: String, key: String, value: String, category: String = "fact"): Boolean =
+        sendCompanionOp("memory_add|${cleanPipe(scope)}|${cleanPipe(key)}|${cleanPipe(value)}|${cleanPipe(category)}")
+
+    fun forgetMemoryFact(idOrQuery: String): Boolean =
+        sendCompanionOp("memory_forget|${cleanPipe(idOrQuery)}")
 
     // ---------- Headless Phone Chat & Voice-to-Chat (NEVER wakes desktop HUD/speakers) ----------
 
@@ -874,10 +1135,53 @@ class RosieSessionHub(context: Context) {
         for (o in observers) o.onToast("Panic lock active")
     }
 
+    fun stopActiveTurn() {
+        ttsPlayer.stop()
+        if (micTarget != MicTarget.NONE) {
+            stopMicCapture(cancel = true)
+        }
+        if (chatInFlight) {
+            chatInFlight = false
+            val partial = streamingMarkdownText.ifBlank { streamingReplyText }.trim()
+            clearStreamingReply()
+            if (partial.isNotEmpty()) {
+                chatStore.appendMessage(ChatSessionStore.Role.ASSISTANT, partial)
+                for (o in observers) o.onChatUpdated()
+            }
+        }
+        streamedTtsSentLen = 0
+        streamedTtsActive = false
+        setMascot(MascotState.IDLE, defaultIdleWhisper())
+    }
+
     fun addProviderTemplate(templateId: String, name: String, apiKey: String) {
         if (!connected) return
         val id = client.sendVaultQuery("@op:provider_template|${cleanPipe(templateId)}|${cleanPipe(name)}|${cleanPipe(apiKey)}")
         if (id > 0) pendingRpc[id] = RpcKind.OP
+    }
+
+    fun saveProvider(
+        id: String,
+        name: String,
+        driver: String,
+        baseUrl: String,
+        apiKey: String,
+        privacyZone: String,
+        allowVaultToCloud: Boolean,
+    ) {
+        if (!connected) return
+        val rid = client.sendVaultQuery(
+            "@op:provider_save|${cleanPipe(id)}|${cleanPipe(name)}|${cleanPipe(driver)}|" +
+                "${cleanPipe(baseUrl)}|${cleanPipe(apiKey)}|${cleanPipe(privacyZone)}|${if (allowVaultToCloud) "1" else "0"}",
+        )
+        if (rid > 0) pendingRpc[rid] = RpcKind.OP
+    }
+
+    fun fetchProviderModels(providerId: String) {
+        if (!connected) return
+        pendingFetchProviderId = providerId
+        val rid = client.sendVaultQuery("@op:provider_fetch|${cleanPipe(providerId)}")
+        if (rid > 0) pendingRpc[rid] = RpcKind.PROVIDER_FETCH
     }
 
     fun saveModelSpec(id: String, displayName: String, providerId: String, wireModelId: String) {
@@ -923,6 +1227,53 @@ class RosieSessionHub(context: Context) {
         if (rid > 0) pendingRpc[rid] = RpcKind.OP
     }
 
+    // ---------- Full Meeting Assistant & Meeting Vault RPCs ----------
+
+    fun startMeeting(mode: String = "dual"): Boolean = sendCompanionOp("mtg_start|${cleanPipe(mode)}")
+    fun pauseMeeting(): Boolean = sendCompanionOp("mtg_pause")
+    fun stopMeeting(templateName: String = ""): Boolean = sendCompanionOp("mtg_stop|${cleanPipe(templateName)}")
+    fun cancelMeeting(): Boolean = sendCompanionOp("mtg_cancel")
+    fun addMeetingNote(text: String): Boolean = sendCompanionOp("mtg_note|${cleanPipe(text)}")
+    fun triggerMeetingBookmark(): Boolean = sendCompanionOp("mtg_bookmark")
+    fun askLiveMeeting(question: String, recentMs: Long = 0L): Boolean =
+        sendCompanionOp("mtg_ask|$recentMs|${cleanPipe(question)}")
+    fun setMeetingSubtitles(mode: String): Boolean = sendCompanionOp("mtg_subtitles|${cleanPipe(mode)}")
+    fun renameLiveMeetingSpeaker(oldName: String, newName: String): Boolean =
+        sendCompanionOp("mtg_rename_speaker|${cleanPipe(oldName)}|${cleanPipe(newName)}")
+
+    fun loadMeetingDetail(meetingId: String): Boolean {
+        if (!connected) return false
+        val rid = client.sendVaultQuery("@op:mtg_get|${cleanPipe(meetingId)}")
+        if (rid > 0) pendingRpc[rid] = RpcKind.MEETING_GET
+        return rid > 0
+    }
+
+    fun toggleMeetingAction(meetingId: String, actionIdx: Int): Boolean =
+        sendCompanionOp("mtg_action_toggle|${cleanPipe(meetingId)}|$actionIdx")
+
+    fun askSavedMeeting(meetingId: String, question: String): Boolean {
+        if (!connected) return false
+        val rid = client.sendVaultQuery("@op:mtg_vault_ask|${cleanPipe(meetingId)}|${cleanPipe(question)}")
+        if (rid > 0) pendingRpc[rid] = RpcKind.MEETING_ASK
+        return rid > 0
+    }
+
+    fun resummarizeMeeting(meetingId: String, templateName: String): Boolean =
+        sendCompanionOp("mtg_vault_resummarize|${cleanPipe(meetingId)}|${cleanPipe(templateName)}")
+
+    fun renameSavedMeetingSpeaker(meetingId: String, oldName: String, newName: String): Boolean =
+        sendCompanionOp("mtg_vault_rename_speaker|${cleanPipe(meetingId)}|${cleanPipe(oldName)}|${cleanPipe(newName)}")
+
+    fun exportMeeting(meetingId: String, format: String): Boolean {
+        if (!connected) return false
+        val rid = client.sendVaultQuery("@op:mtg_export|${cleanPipe(meetingId)}|${cleanPipe(format)}")
+        if (rid > 0) pendingRpc[rid] = RpcKind.MEETING_EXPORT
+        return rid > 0
+    }
+
+    fun deleteMeeting(meetingId: String): Boolean =
+        sendCompanionOp("mtg_delete|${cleanPipe(meetingId)}")
+
     private fun cleanPipe(s: String): String = s.replace("|", "").replace("\n", " ").trim()
 
     fun syncLanguageToServer(lang: String) {
@@ -936,6 +1287,8 @@ class RosieSessionHub(context: Context) {
     fun shutdown() {
         stopMicCapture(cancel = true)
         ttsPlayer.release()
+        vaultTransfer.shutdown()
         client.close()
+        parseExecutor.shutdownNow()
     }
 }

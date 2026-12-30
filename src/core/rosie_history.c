@@ -1,5 +1,7 @@
 /* Pure C17 implementation of JSONL dictation history ring buffers (zero GLib / zero json-glib). */
 #include "rosie_history.h"
+#include "core/rosie_db.h"
+#include "core/rosie_sqlite_stores.h"
 
 #include <inttypes.h>
 #include <stdlib.h>
@@ -77,8 +79,15 @@ void rosie_history_append(
     if (ram_limit > 0 && ram_path) {
         append_jsonl_ring(ram_path, line.data, ram_limit);
     }
-    if (disk_enabled && disk_limit > 0 && disk_path) {
-        append_jsonl_ring(disk_path, line.data, disk_limit);
+    if (disk_enabled && disk_limit > 0) {
+        RosieDb *sdb = rosie_db_shared();
+        if (sdb) {
+            (void)rosie_histdb_append(sdb, text, app_profile ? app_profile : "prose",
+                                      rosie_time_wall_secs(), (size_t)disk_limit);
+        }
+        if (disk_path) {
+            append_jsonl_ring(disk_path, line.data, disk_limit);
+        }
     }
     rosie_str_clear(&line);
 }
@@ -143,8 +152,33 @@ void rosie_history_load(
     rosie_map_init(&seen, NULL);
 
     if (ram_path) load_jsonl_into(ram_path, out_vec, &seen);
-    if ((!cfg || cfg->history_disk_enabled) && disk_path) {
-        load_jsonl_into(disk_path, out_vec, &seen);
+    if (!cfg || cfg->history_disk_enabled) {
+        RosieDb *sdb = rosie_db_shared();
+        if (sdb) {
+            RosieVec db_vec;
+            size_t lim = (cfg && cfg->history_disk_limit > 0) ? (size_t)cfg->history_disk_limit : 100u;
+            rosie_histdb_load(sdb, lim, &db_vec);
+            for (size_t i = 0u; i < db_vec.len; i++) {
+                RosieHistoryEntry *src = (RosieHistoryEntry *)db_vec.items[i];
+                if (!src || !src->text) continue;
+                char *dedupe = rosie_asprintf("%" PRId64 "|%s", src->ts, src->text);
+                if (dedupe && !rosie_map_has(&seen, dedupe)) {
+                    rosie_map_set(&seen, dedupe, (void *)1);
+                    RosieHistoryEntry *cp = (RosieHistoryEntry *)calloc(1u, sizeof(*cp));
+                    if (cp) {
+                        cp->ts      = src->ts;
+                        cp->profile = rosie_strdup(src->profile ? src->profile : "prose");
+                        cp->text    = rosie_strdup(src->text);
+                        rosie_vec_push(out_vec, cp);
+                    }
+                }
+                free(dedupe);
+            }
+            rosie_vec_clear(&db_vec);
+        }
+        if (disk_path) {
+            load_jsonl_into(disk_path, out_vec, &seen);
+        }
     }
     rosie_map_clear(&seen);
 
@@ -155,5 +189,9 @@ void rosie_history_load(
 
 void rosie_history_clear(const char *ram_path, const char *disk_path, bool include_disk) {
     if (ram_path) rosie_fs_unlink(ram_path);
-    if (include_disk && disk_path) rosie_fs_unlink(disk_path);
+    if (include_disk) {
+        RosieDb *sdb = rosie_db_shared();
+        if (sdb) (void)rosie_histdb_clear(sdb);
+        if (disk_path) rosie_fs_unlink(disk_path);
+    }
 }

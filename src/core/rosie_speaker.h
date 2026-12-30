@@ -51,6 +51,7 @@ typedef struct {
     RosieRole role;               /* Default: OWNER for "You"/"owner", CONTACT for everyone else */
     char      preferred_lang[16]; /* Optional ISO/BCP-47 language hint (e.g. "en", "tr") */
     char      tts_voice[48];      /* Optional preferred TTS voice ID */
+    char      agent_prompt[1024]; /* Optional per-profile custom instructions for Chat/Agent */
 } RosieSpeakerProfile;
 
 typedef struct {
@@ -190,6 +191,9 @@ bool rosie_spk_vault_set_prefs(RosieSpeakerVault *v,
                                const char        *name,
                                const char        *lang_opt,
                                const char        *voice_opt);
+bool rosie_spk_vault_set_agent_prompt(RosieSpeakerVault *v,
+                                      const char        *name,
+                                      const char        *agent_prompt);
 
 /* Match a query embedding against all same-backend profiles with Top-2 + anchor-corroborated
  * margin-gated confidence. Exposes both cosine similarity and runner-up margin. */
@@ -293,6 +297,7 @@ typedef struct {
     RosieRole         role;
     char              preferred_lang[16];
     char              tts_voice[48];
+    char              agent_prompt[1024];
     float             sim;
     float             asnorm_z;
     bool              asnorm_gated;   /* true when a real cohort (>= ROSIE_SPK_COHORT_MIN_GATE) gated HIGH */

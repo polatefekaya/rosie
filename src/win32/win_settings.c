@@ -104,8 +104,8 @@ typedef enum {
     WOID_PRIMARY_LANG, WOID_SECONDARY_LANG, WOID_PRIMARY_THEME, WOID_SECONDARY_THEME,
     WOID_WAKE_ENABLED, WOID_WAKE_THRESHOLD, WOID_WAKE_VERIFY, WOID_WAKE_COOLDOWN, WOID_AUTO_STOP, WOID_SILENCE_MS, WOID_MAX_WAIT_MS, WOID_AUTO_STOP_TOGGLE,
     WOID_VOICE_CMDS, WOID_TRAILING_SEND, WOID_TRAILING_SPACE, WOID_RESTORE_CLIP, WOID_MAX_RECORD, WOID_DOUBLE_TAP, WOID_HIST_RAM, WOID_HIST_DISK,
-    WOID_PRIV_INCOGNITO, WOID_PRIV_AUTO_HUSH, WOID_PRIV_IDLE_LOCK, WOID_PRIV_QUIET_HOURS, WOID_PRIV_VAULT_PRIV, WOID_PRIV_VAULT_SHARED, WOID_PRIV_AUDIT_VERIFY,
-    WOID_PROF_SELECT, WOID_PROF_RENAME, WOID_PROF_ENROLL, WOID_PROF_ROLE, WOID_PROF_LANG, WOID_PROF_VOICE, WOID_PROF_REMOVE,
+    WOID_PRIV_INCOGNITO, WOID_PRIV_AUTO_HUSH, WOID_PRIV_IDLE_LOCK, WOID_PRIV_QUIET_HOURS, WOID_PRIV_VAULT_PRIV, WOID_PRIV_VAULT_SHARED, WOID_PRIV_VAULT_ENCRYPT, WOID_PRIV_AUDIT_VERIFY,
+    WOID_PROF_SELECT, WOID_PROF_RENAME, WOID_PROF_ENROLL, WOID_PROF_ROLE, WOID_PROF_LANG, WOID_PROF_VOICE, WOID_PROF_AGENT_PROMPT, WOID_PROF_REMOVE,
     WOID_MODEL_REGISTRY, WOID_HW_TIER, WOID_REMOVE_MODELS, WOID_CLEANUP_MODE, WOID_SPECULATIVE, WOID_KV_CACHE, WOID_APP_AWARE, WOID_IDLE_UNLOAD, WOID_ON_DEMAND, WOID_GAME_MODE,
     WOID_SRV_ENABLED, WOID_PAIR_HOST, WOID_PAIR_REMOTE, WOID_PQ_PIN, WOID_BRIDGE_TOKEN, WOID_SRV_PORT, WOID_REM_CODEC, WOID_SRV_WAKE, WOID_SRV_GAME_PAUSE, WOID_REM_FALLBACK,
     WOID_IOT_MQTT_ON, WOID_IOT_MQTT_HOST, WOID_IOT_MQTT_PORT, WOID_IOT_MQTT_PASS, WOID_IOT_HA_ON, WOID_IOT_HA_URL, WOID_IOT_HA_TOKEN, WOID_IOT_DISCOVER, WOID_IOT_DEVICES, WOID_IOT_OPEN_CFG,
@@ -177,8 +177,9 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
         { WOID_PRIV_QUIET_HOURS,  "Quiet Hours",   WOPT_BOOL,     0.0,    1.0,   1.0, false },
         { WOID_PRIV_VAULT_PRIV,   "Private Vault", WOPT_ACTION,   0.0,    0.0,   1.0, false },
         { WOID_PRIV_VAULT_SHARED, "Shared Vault",  WOPT_ACTION,   0.0,    0.0,   1.0, false },
+        { WOID_PRIV_VAULT_ENCRYPT,"Encrypt Vault", WOPT_BOOL,     0.0,    1.0,   1.0, false },
         { WOID_PRIV_AUDIT_VERIFY, "Audit Log",     WOPT_ACTION,   0.0,    0.0,   1.0, false },
-    }, 7 },
+    }, 8 },
     { "Profiles", {
         { WOID_PROF_SELECT,       "Profile",       WOPT_CHOICE,   0.0,    0.0,   1.0, false },
         { WOID_PROF_RENAME,       "Rename",        WOPT_ACTION,   0.0,    0.0,   1.0, false },
@@ -186,8 +187,9 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
         { WOID_PROF_ROLE,         "Role",          WOPT_CHOICE,   0.0,    3.0,   1.0, false },
         { WOID_PROF_LANG,         "Language",      WOPT_CHOICE,   0.0,   10.0,   1.0, false },
         { WOID_PROF_VOICE,        "Voice",         WOPT_CHOICE,   0.0,    5.0,   1.0, false },
+        { WOID_PROF_AGENT_PROMPT, "Agent Prompt",  WOPT_ACTION,   0.0,    0.0,   1.0, false },
         { WOID_PROF_REMOVE,       "Remove",        WOPT_ACTION,   0.0,    0.0,   1.0, false },
-    }, 7 },
+    }, 8 },
     /* ---- Scope 1: System Engine Settings (indices 7..9) ---- */
     { "Model", {
         { WOID_MODEL_REGISTRY,    "Model Studio",  WOPT_ACTION,   0.0,    0.0,   1.0, false },
@@ -323,6 +325,7 @@ typedef struct {
     bool                      io_priv_incognito;
     bool                      io_priv_auto_hush;
     bool                      io_priv_quiet_hours;
+    bool                      io_vault_encrypt_default;
     int                       io_priv_idle_lock_min;
     char                      io_meeting_export_dir[512];
     RosieHubStatus            io_status_out;
@@ -730,7 +733,7 @@ static int opt_choice_count(const WinSettings *s, WinOptId id) {
         case WOID_REMOVE_MODELS: case WOID_IOT_MQTT_HOST: case WOID_IOT_MQTT_PASS:
         case WOID_IOT_HA_URL: case WOID_IOT_HA_TOKEN: return 2;
         case WOID_PRIV_VAULT_PRIV: case WOID_PRIV_VAULT_SHARED: case WOID_PRIV_AUDIT_VERIFY:
-        case WOID_PROF_RENAME: case WOID_PROF_ENROLL: case WOID_PROF_REMOVE:
+        case WOID_PROF_RENAME: case WOID_PROF_ENROLL: case WOID_PROF_AGENT_PROMPT: case WOID_PROF_REMOVE:
         case WOID_BRIDGE_TOKEN: case WOID_IOT_DISCOVER: case WOID_IOT_OPEN_CFG: case WOID_MODEL_REGISTRY: return 1;
         case WOID_PROF_SELECT:
             return (s && s->spk_vault.count > 0u) ? (int)s->spk_vault.count : 1;
@@ -772,6 +775,7 @@ static void opt_choice_label(const WinSettings *s, WinOptId id, int idx, char *b
             }
             return;
         case WOID_PROF_RENAME: rosie_strlcpy(buf, "Paste Name", cap); return;
+        case WOID_PROF_AGENT_PROMPT: rosie_strlcpy(buf, "Paste Prompt", cap); return;
         case WOID_PROF_ENROLL: rosie_strlcpy(buf, "Record 5s Mic", cap); return;
         case WOID_PROF_ROLE: rosie_strlcpy(buf, kProfRoleLabels[iclamp(idx, 0, 3)], cap); return;
         case WOID_PROF_LANG: rosie_strlcpy(buf, kProfLangLabels[iclamp(idx, 0, 10)], cap); return;
@@ -871,6 +875,7 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
         }
         case WOID_PRIV_INCOGNITO:   return c->privacy_incognito ? 1.0 : 0.0;
         case WOID_PRIV_AUTO_HUSH:   return c->privacy_auto_hush ? 1.0 : 0.0;
+        case WOID_PRIV_VAULT_ENCRYPT: return c->vault_encrypt_default ? 1.0 : 0.0;
         case WOID_PRIV_IDLE_LOCK: {
             int best = 0;
             for (int i = 0; i < 5; i++) {
@@ -885,6 +890,7 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
         case WOID_PROF_SELECT:
             return (s->spk_vault.count > 0u) ? (double)iclamp(s->prof_idx, 0, (int)s->spk_vault.count - 1) : 0.0;
         case WOID_PROF_RENAME:      return 0.0;
+        case WOID_PROF_AGENT_PROMPT: return 0.0;
         case WOID_PROF_ENROLL:      return 0.0;
         case WOID_PROF_ROLE: {
             const RosieSpeakerProfile *pr = active_profile(s);
@@ -959,6 +965,12 @@ static void opt_format_value(const WinSettings *s, const WinSettingOpt *opt, cha
     if (opt->id == WOID_PROF_RENAME) {
         const RosieSpeakerProfile *pr = active_profile(s);
         rosie_strlcpy(buf, pr ? pr->name : "—", cap);
+        return;
+    }
+    if (opt->id == WOID_PROF_AGENT_PROMPT) {
+        const RosieSpeakerProfile *pr = active_profile(s);
+        if (!pr || !pr->agent_prompt[0]) rosie_strlcpy(buf, "Default", cap);
+        else snprintf(buf, cap, "%.18s...", pr->agent_prompt);
         return;
     }
     if (opt->id == WOID_IOT_MQTT_HOST) {
@@ -1135,6 +1147,7 @@ static void win_io_sync_cfg_snap_locked(WinSettings *s) {
     s->io_priv_incognito     = s->cfg->privacy_incognito;
     s->io_priv_auto_hush     = s->cfg->privacy_auto_hush;
     s->io_priv_quiet_hours   = s->cfg->privacy_quiet_hours;
+    s->io_vault_encrypt_default = s->cfg->vault_encrypt_default;
     s->io_priv_idle_lock_min = s->cfg->privacy_idle_lock_min;
     rosie_strlcpy(s->io_meeting_export_dir,
                   (s->cfg->meeting_export_dir && *s->cfg->meeting_export_dir) ? s->cfg->meeting_export_dir : "",
@@ -1192,6 +1205,7 @@ static DWORD WINAPI win_io_worker(LPVOID arg) {
             snap_cfg.privacy_incognito     = s->io_priv_incognito;
             snap_cfg.privacy_auto_hush     = s->io_priv_auto_hush;
             snap_cfg.privacy_quiet_hours   = s->io_priv_quiet_hours;
+            snap_cfg.vault_encrypt_default = s->io_vault_encrypt_default;
             snap_cfg.privacy_idle_lock_min = s->io_priv_idle_lock_min;
 
             char meet_dir_cfg[512];
@@ -1662,6 +1676,22 @@ static void win_exec_prof_remove(WinSettings *s) {
     }
 }
 
+static void win_exec_prof_agent_prompt(WinSettings *s) {
+    if (!s) return;
+    const RosieSpeakerProfile *pr = active_profile(s);
+    if (!pr) {
+        win_set_toast(s, "No profiles yet — enroll your voice first");
+        return;
+    }
+    char *clip = win_read_clipboard_utf8();
+    const char *txt = clip ? rosie_str_trim_inplace(clip) : "";
+    if (rosie_spk_vault_set_agent_prompt(&s->spk_vault, pr->name, txt ? txt : "")) {
+        win_io_queue_save_vault(s);
+        win_set_toast(s, (txt && *txt) ? "Saved profile agent instructions" : "Cleared profile agent instructions");
+    }
+    free(clip);
+}
+
 static void win_exec_prof_rename(WinSettings *s) {
     if (!s) return;
     const RosieSpeakerProfile *pr = active_profile(s);
@@ -1787,6 +1817,7 @@ static bool win_exec_single_action_opt(WinSettings *s, WinOptId id) {
         case WOID_PRIV_VAULT_SHARED: win_io_post(s, WIO_OPEN_VAULT_SHARED); return true;
         case WOID_PRIV_AUDIT_VERIFY: win_io_post(s, WIO_VERIFY_AUDIT);      return true;
         case WOID_PROF_RENAME:       win_exec_prof_rename(s);               return true;
+        case WOID_PROF_AGENT_PROMPT: win_exec_prof_agent_prompt(s);         return true;
         case WOID_PROF_ENROLL:       win_start_enroll(s);                   return true;
         case WOID_PROF_REMOVE:       win_exec_prof_remove(s);               return true;
         case WOID_BRIDGE_TOKEN:      win_io_post(s, WIO_COPY_BRIDGE_TOK);   return true;
@@ -2491,6 +2522,11 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             if (p) rosie_config_save_privacy(p, s->cfg);
             win_io_post(s, WIO_REFRESH_STATUS);
             break;
+        case WOID_PRIV_VAULT_ENCRYPT:
+            s->cfg->vault_encrypt_default = (raw_val > 0.5);
+            if (p) rosie_config_save_privacy(p, s->cfg);
+            win_io_post(s, WIO_REFRESH_STATUS);
+            break;
         case WOID_PRIV_IDLE_LOCK:
             s->cfg->privacy_idle_lock_min = kIdleLockVals[iclamp((int)lrint(raw_val), 0, 4)];
             if (p) rosie_config_save_privacy(p, s->cfg);
@@ -2505,6 +2541,7 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
         case WOID_PRIV_VAULT_SHARED:
         case WOID_PRIV_AUDIT_VERIFY:
         case WOID_PROF_RENAME:
+        case WOID_PROF_AGENT_PROMPT:
         case WOID_PROF_ENROLL:
         case WOID_PROF_REMOVE:
         case WOID_BRIDGE_TOKEN:

@@ -31,6 +31,9 @@ object RosieJson {
     fun int(obj: Map<String, Any?>?, key: String, fallback: Int = 0): Int =
         (obj?.get(key) as? Number)?.toInt() ?: fallback
 
+    fun long(obj: Map<String, Any?>?, key: String, fallback: Long = 0L): Long =
+        (obj?.get(key) as? Number)?.toLong() ?: fallback
+
     @Suppress("UNCHECKED_CAST")
     fun obj(obj: Map<String, Any?>?, key: String): Map<String, Any?>? =
         obj?.get(key) as? Map<String, Any?>
@@ -247,6 +250,7 @@ data class ServerSettingsSnap(
     val incognito: Boolean = false,
     val locked: Boolean = false,
     val wakeEnabled: Boolean = true,
+    val vaultEncryptDefault: Boolean = false,
 )
 
 // ==================== Real Desktop-Synced Workflows Store ====================
@@ -377,6 +381,7 @@ class VoiceProfileStore(private val backing: KeyValueBacking = InMemoryBacking()
         val voiceStyle: String = "F1",
         val enrolledSamples: Int = 0,
         val backend: String = "",
+        val agentPrompt: String = "",
     )
 
     private val profiles = ArrayList<VoiceProfile>()
@@ -483,6 +488,190 @@ data class ModelRegistrySnap(
     val bindings: Map<String, RoleBindingItem> = emptyMap(),
 )
 
+// ==================== Full Meeting Assistant & Meeting Vault Models ====================
+
+data class MeetingLiveSnap(
+    val active: Boolean = false,
+    val paused: Boolean = false,
+    val summarizing: Boolean = false,
+    val asking: Boolean = false,
+    val bookmarking: Boolean = false,
+    val captureMode: String = "dual",
+    val subtitleMode: String = "off",
+    val elapsedMs: Long = 0L,
+    val segments: Int = 0,
+    val notes: Int = 0,
+    val bookmarks: Int = 0,
+    val meetingId: String = "",
+    val title: String = "",
+    val subtitleText: String = "",
+    val subtitleSpeaker: String = "",
+    val lastTranscript: String = "",
+    val lastQuestion: String = "",
+    val lastAnswer: String = "",
+    val flashMsg: String = "",
+)
+
+data class MeetingTemplateItem(
+    val id: String,
+    val label: String,
+)
+
+data class MeetingSummaryItem(
+    val id: String,
+    val title: String,
+    val createdTs: Long,
+    val durationMs: Long,
+    val template: String,
+    val segments: Int,
+    val notes: Int,
+    val bookmarks: Int,
+    val openTasks: Int,
+    val totalTasks: Int,
+    val summaryPreview: String,
+)
+
+data class MeetingTaskItem(
+    val meetingId: String,
+    val meetingTitle: String,
+    val actionIdx: Int,
+    val owner: String,
+    val text: String,
+    val done: Boolean,
+)
+
+data class MeetingNoteItem(val offsetMs: Long, val text: String)
+data class MeetingBookmarkItem(val offsetMs: Long, val caption: String)
+data class MeetingQaItem(val offsetMs: Long, val question: String, val answer: String)
+data class MeetingSegmentItem(val offsetMs: Long, val speaker: String, val text: String)
+
+data class LinkedFileItem(
+    val fileId: String,
+    val title: String,
+    val relPath: String,
+    val mime: String,
+    val sizeBytes: Long,
+    val indexState: Int,
+)
+
+data class VaultFileItem(
+    val fileId: String,
+    val scope: String, // "private" | "shared"
+    val relPath: String,
+    val title: String,
+    val mime: String,
+    val sha256: String = "",
+    val indexError: String = "",
+    val sizeBytes: Long = 0L,
+    val encrypted: Boolean = false,
+    val indexState: Int = 0,
+    val updatedS: Long = 0L,
+    val deletedAt: Long = 0L,
+    val sectionCount: Int = 0,
+    val linkCount: Int = 0,
+) {
+    val isTrashed: Boolean get() = deletedAt > 0L
+    val isPrivate: Boolean get() = !scope.equals("shared", ignoreCase = true)
+
+    fun statusLabel(): String = when (indexState) {
+        1 -> "Indexed"
+        2 -> "Indexed · Semantic"
+        3 -> "Indexed · Contextual"
+        4 -> "Stored"
+        5 -> "Needs retry"
+        else -> "Indexing…"
+    }
+
+    fun formattedSize(): String = when {
+        sizeBytes < 1024L -> "$sizeBytes B"
+        sizeBytes < 1024L * 1024L -> String.format("%.1f KB", sizeBytes / 1024.0)
+        else -> String.format("%.1f MB", sizeBytes / (1024.0 * 1024.0))
+    }
+}
+
+data class VaultSectionItem(
+    val id: Long,
+    val parentOrd: Int,
+    val ord: Int,
+    val level: Int,
+    val page: Int,
+    val chars: Int,
+    val title: String,
+)
+
+data class VaultLinkItem(
+    val kind: String,
+    val id: String,
+    val relation: String,
+)
+
+data class VaultReaderSnap(
+    val fileId: String,
+    val title: String,
+    val relPath: String,
+    val mime: String,
+    val scope: String,
+    val sizeBytes: Long,
+    val encrypted: Boolean,
+    val indexState: Int,
+    val markdown: String,
+    val sections: List<VaultSectionItem>,
+    val links: List<VaultLinkItem>,
+)
+
+data class DbStatsSnap(
+    val schemaVersion: Int = 0,
+    val healthy: Boolean = false,
+    val vaultFiles: Int = 0,
+    val vaultTrash: Int = 0,
+    val meetings: Int = 0,
+    val openTasks: Int = 0,
+    val chatSessions: Int = 0,
+    val chatMessages: Int = 0,
+    val memoryFacts: Int = 0,
+    val kgEdges: Int = 0,
+    val historyEntries: Int = 0,
+    val speakerProfiles: Int = 0,
+    val iotDevices: Int = 0,
+    val workflowRuns: Int = 0,
+)
+
+data class MemoryFactItem(
+    val id: Long,
+    val scope: String,
+    val category: String,
+    val key: String,
+    val value: String,
+    val pinned: Boolean = false,
+    val updatedS: Long = 0L,
+) {
+    val isPrivate: Boolean get() = !scope.equals("shared", ignoreCase = true)
+}
+
+data class UnifiedSearchHit(
+    val kind: String, // "file" | "meeting" | "chat" | "memory" | "history"
+    val id: String,
+    val title: String,
+    val snippet: String,
+    val scope: String,
+    val ts: Long = 0L,
+)
+
+data class MeetingDetailSnap(
+    val id: String,
+    val title: String,
+    val createdTs: Long,
+    val durationMs: Long,
+    val template: String,
+    val summaryMd: String,
+    val tasks: List<MeetingTaskItem>,
+    val notes: List<MeetingNoteItem>,
+    val bookmarks: List<MeetingBookmarkItem>,
+    val qas: List<MeetingQaItem>,
+    val segments: List<MeetingSegmentItem>,
+    val linkedFiles: List<LinkedFileItem> = emptyList(),
+)
+
 data class CompanionSyncBundle(
     val agentSnap: VwpProtocol.AgentSnapMsg,
     val workflows: List<WorkflowStore.WorkflowItem>,
@@ -492,7 +681,15 @@ data class CompanionSyncBundle(
     val activeSpeaker: String,
     val settings: ServerSettingsSnap,
     val vaultOverview: String,
+    val vaultFiles: List<VaultFileItem> = emptyList(),
+    val vaultTrash: List<VaultFileItem> = emptyList(),
+    val dbStats: DbStatsSnap = DbStatsSnap(),
+    val memories: List<MemoryFactItem> = emptyList(),
     val modelRegistry: ModelRegistrySnap = ModelRegistrySnap(),
+    val meetingLive: MeetingLiveSnap = MeetingLiveSnap(),
+    val meetingTemplates: List<MeetingTemplateItem> = emptyList(),
+    val meetings: List<MeetingSummaryItem> = emptyList(),
+    val meetingTasks: List<MeetingTaskItem> = emptyList(),
 )
 
 object CompanionSyncParser {
@@ -581,6 +778,7 @@ object CompanionSyncParser {
                 voiceStyle = RosieJson.str(p, "voice", "F1").ifBlank { "F1" },
                 enrolledSamples = RosieJson.int(p, "samples", 0),
                 backend = RosieJson.str(p, "backend"),
+                agentPrompt = RosieJson.str(p, "agentPrompt"),
             )
         }
 
@@ -594,6 +792,7 @@ object CompanionSyncParser {
             incognito = RosieJson.bool(sObj, "incognito", false),
             locked = RosieJson.bool(sObj, "locked", false),
             wakeEnabled = RosieJson.bool(sObj, "wakeEnabled", true),
+            vaultEncryptDefault = RosieJson.bool(sObj, "vaultEncryptDefault", false),
         )
 
         val mrObj = RosieJson.obj(root, "modelRegistry")
@@ -653,6 +852,91 @@ object CompanionSyncParser {
         }
         val modelRegistry = ModelRegistrySnap(mrProviders, mrModels, mrBindings)
 
+        val mlObj = RosieJson.obj(root, "meetingLive")
+        val meetingLive = MeetingLiveSnap(
+            active = RosieJson.bool(mlObj, "active", false),
+            paused = RosieJson.bool(mlObj, "paused", false),
+            summarizing = RosieJson.bool(mlObj, "summarizing", false),
+            asking = RosieJson.bool(mlObj, "asking", false),
+            bookmarking = RosieJson.bool(mlObj, "bookmarking", false),
+            captureMode = RosieJson.str(mlObj, "captureMode", "dual"),
+            subtitleMode = RosieJson.str(mlObj, "subtitleMode", "off"),
+            elapsedMs = RosieJson.long(mlObj, "elapsedMs", 0L),
+            segments = RosieJson.int(mlObj, "segments", 0),
+            notes = RosieJson.int(mlObj, "notes", 0),
+            bookmarks = RosieJson.int(mlObj, "bookmarks", 0),
+            meetingId = RosieJson.str(mlObj, "meetingId"),
+            title = RosieJson.str(mlObj, "title"),
+            subtitleText = RosieJson.str(mlObj, "subtitleText"),
+            subtitleSpeaker = RosieJson.str(mlObj, "subtitleSpeaker"),
+            lastTranscript = RosieJson.str(mlObj, "lastTranscript"),
+            lastQuestion = RosieJson.str(mlObj, "lastQuestion"),
+            lastAnswer = RosieJson.str(mlObj, "lastAnswer"),
+            flashMsg = RosieJson.str(mlObj, "flashMsg"),
+        )
+        val meetingTemplates = RosieJson.arr(root, "meetingTemplates").map { t ->
+            MeetingTemplateItem(
+                id = RosieJson.str(t, "id"),
+                label = RosieJson.str(t, "label").ifBlank { RosieJson.str(t, "id") },
+            )
+        }.filter { it.id.isNotBlank() }
+        val meetings = RosieJson.arr(root, "meetings").map { m ->
+            MeetingSummaryItem(
+                id = RosieJson.str(m, "id"),
+                title = RosieJson.str(m, "title").ifBlank { RosieJson.str(m, "id") },
+                createdTs = RosieJson.long(m, "createdTs", 0L),
+                durationMs = RosieJson.long(m, "durationMs", 0L),
+                template = RosieJson.str(m, "template", "general"),
+                segments = RosieJson.int(m, "segments", 0),
+                notes = RosieJson.int(m, "notes", 0),
+                bookmarks = RosieJson.int(m, "bookmarks", 0),
+                openTasks = RosieJson.int(m, "openTasks", 0),
+                totalTasks = RosieJson.int(m, "totalTasks", 0),
+                summaryPreview = RosieJson.str(m, "summaryPreview"),
+            )
+        }.filter { it.id.isNotBlank() }
+        val meetingTasks = RosieJson.arr(root, "meetingTasks").map { k ->
+            MeetingTaskItem(
+                meetingId = RosieJson.str(k, "meetingId"),
+                meetingTitle = RosieJson.str(k, "meetingTitle"),
+                actionIdx = RosieJson.int(k, "actionIdx", 0),
+                owner = RosieJson.str(k, "owner"),
+                text = RosieJson.str(k, "text"),
+                done = RosieJson.bool(k, "done", false),
+            )
+        }.filter { it.text.isNotBlank() }
+
+        val vaultFiles = parseVaultFileArray(root, "vaultFiles")
+        val vaultTrash = parseVaultFileArray(root, "vaultTrash")
+        val dbObj = RosieJson.obj(root, "dbStats")
+        val dbStats = DbStatsSnap(
+            schemaVersion = RosieJson.int(dbObj, "schemaVersion", 0),
+            healthy = RosieJson.bool(dbObj, "healthy", false),
+            vaultFiles = RosieJson.int(dbObj, "vaultFiles", vaultFiles.size),
+            vaultTrash = RosieJson.int(dbObj, "vaultTrash", vaultTrash.size),
+            meetings = RosieJson.int(dbObj, "meetings", meetings.size),
+            openTasks = RosieJson.int(dbObj, "openTasks", 0),
+            chatSessions = RosieJson.int(dbObj, "chatSessions", 0),
+            chatMessages = RosieJson.int(dbObj, "chatMessages", 0),
+            memoryFacts = RosieJson.int(dbObj, "memoryFacts", 0),
+            kgEdges = RosieJson.int(dbObj, "kgEdges", 0),
+            historyEntries = RosieJson.int(dbObj, "historyEntries", 0),
+            speakerProfiles = RosieJson.int(dbObj, "speakerProfiles", profiles.size),
+            iotDevices = RosieJson.int(dbObj, "iotDevices", devices.size),
+            workflowRuns = RosieJson.int(dbObj, "workflowRuns", 0),
+        )
+        val memories = RosieJson.arr(root, "memories").map { m ->
+            MemoryFactItem(
+                id = RosieJson.long(m, "id", 0L),
+                scope = RosieJson.str(m, "scope", "private"),
+                category = RosieJson.str(m, "category", "fact"),
+                key = RosieJson.str(m, "key"),
+                value = RosieJson.str(m, "value"),
+                pinned = RosieJson.bool(m, "pinned", false),
+                updatedS = RosieJson.long(m, "updated_s", 0L),
+            )
+        }.filter { it.value.isNotBlank() }
+
         return CompanionSyncBundle(
             agentSnap = agentSnap,
             workflows = workflows,
@@ -662,7 +946,150 @@ object CompanionSyncParser {
             activeSpeaker = RosieJson.str(root, "activeSpeaker"),
             settings = settings,
             vaultOverview = RosieJson.str(root, "vaultOverview"),
+            vaultFiles = vaultFiles,
+            vaultTrash = vaultTrash,
+            dbStats = dbStats,
+            memories = memories,
             modelRegistry = modelRegistry,
+            meetingLive = meetingLive,
+            meetingTemplates = meetingTemplates,
+            meetings = meetings,
+            meetingTasks = meetingTasks,
+        )
+    }
+
+    fun parseUnifiedSearch(json: String): List<UnifiedSearchHit> {
+        val root = RosieJson.parseObject(json) ?: return emptyList()
+        return RosieJson.arr(root, "hits").map { h ->
+            UnifiedSearchHit(
+                kind = RosieJson.str(h, "kind"),
+                id = RosieJson.str(h, "id"),
+                title = RosieJson.str(h, "title"),
+                snippet = RosieJson.str(h, "snippet"),
+                scope = RosieJson.str(h, "scope", "private"),
+                ts = RosieJson.long(h, "ts", 0L),
+            )
+        }.filter { it.kind.isNotBlank() && it.id.isNotBlank() }
+    }
+
+    private fun parseVaultFileArray(root: Map<String, Any?>, key: String): List<VaultFileItem> =
+        RosieJson.arr(root, key).map { f ->
+            VaultFileItem(
+                fileId = RosieJson.str(f, "file_id"),
+                scope = RosieJson.str(f, "scope", "private"),
+                relPath = RosieJson.str(f, "rel_path"),
+                title = RosieJson.str(f, "title").ifBlank { RosieJson.str(f, "rel_path") },
+                mime = RosieJson.str(f, "mime", "application/octet-stream"),
+                sha256 = RosieJson.str(f, "sha256"),
+                indexError = RosieJson.str(f, "index_error"),
+                sizeBytes = RosieJson.long(f, "size_bytes", 0L),
+                encrypted = RosieJson.bool(f, "encrypted", false),
+                indexState = RosieJson.int(f, "index_state", 0),
+                updatedS = RosieJson.long(f, "updated_s", 0L),
+                deletedAt = RosieJson.long(f, "deleted_at", 0L),
+                sectionCount = RosieJson.int(f, "section_count", 0),
+                linkCount = RosieJson.int(f, "link_count", 0),
+            )
+        }.filter { it.fileId.isNotBlank() }
+
+    fun parseVaultReader(json: String): VaultReaderSnap? {
+        val root = RosieJson.parseObject(json) ?: return null
+        val fileId = RosieJson.str(root, "file_id")
+        if (fileId.isBlank()) return null
+        val sections = RosieJson.arr(root, "sections").map { s ->
+            VaultSectionItem(
+                id = RosieJson.long(s, "id", 0L),
+                parentOrd = RosieJson.int(s, "parent_ord", -1),
+                ord = RosieJson.int(s, "ord", 0),
+                level = RosieJson.int(s, "level", 1),
+                page = RosieJson.int(s, "page", 0),
+                chars = RosieJson.int(s, "chars", 0),
+                title = RosieJson.str(s, "title"),
+            )
+        }
+        val links = RosieJson.arr(root, "links").map { l ->
+            VaultLinkItem(
+                kind = RosieJson.str(l, "kind"),
+                id = RosieJson.str(l, "id"),
+                relation = RosieJson.str(l, "relation"),
+            )
+        }.filter { it.id.isNotBlank() }
+        return VaultReaderSnap(
+            fileId = fileId,
+            title = RosieJson.str(root, "title").ifBlank { RosieJson.str(root, "rel_path") },
+            relPath = RosieJson.str(root, "rel_path"),
+            mime = RosieJson.str(root, "mime", "application/octet-stream"),
+            scope = RosieJson.str(root, "scope", "private"),
+            sizeBytes = RosieJson.long(root, "size_bytes", 0L),
+            encrypted = RosieJson.bool(root, "encrypted", false),
+            indexState = RosieJson.int(root, "index_state", 0),
+            markdown = RosieJson.str(root, "markdown"),
+            sections = sections,
+            links = links,
+        )
+    }
+
+    fun parseVaultSectionText(json: String): String? {
+        val root = RosieJson.parseObject(json) ?: return null
+        if (!RosieJson.bool(root, "ok", false)) return null
+        return RosieJson.str(root, "text")
+    }
+
+    fun parseMeetingDetail(json: String): MeetingDetailSnap? {
+        val root = RosieJson.parseObject(json) ?: return null
+        if (!RosieJson.bool(root, "ok", false)) return null
+        val id = RosieJson.str(root, "id")
+        if (id.isBlank()) return null
+        val title = RosieJson.str(root, "title").ifBlank { id }
+        val tasks = RosieJson.arr(root, "tasks").map { k ->
+            MeetingTaskItem(
+                meetingId = id,
+                meetingTitle = title,
+                actionIdx = RosieJson.int(k, "actionIdx", 0),
+                owner = RosieJson.str(k, "owner"),
+                text = RosieJson.str(k, "text"),
+                done = RosieJson.bool(k, "done", false),
+            )
+        }
+        val notes = RosieJson.arr(root, "notes").map { n ->
+            MeetingNoteItem(RosieJson.long(n, "offsetMs", 0L), RosieJson.str(n, "text"))
+        }
+        val bookmarks = RosieJson.arr(root, "bookmarks").map { b ->
+            MeetingBookmarkItem(RosieJson.long(b, "offsetMs", 0L), RosieJson.str(b, "caption"))
+        }
+        val qas = RosieJson.arr(root, "qas").map { q ->
+            MeetingQaItem(RosieJson.long(q, "offsetMs", 0L), RosieJson.str(q, "question"), RosieJson.str(q, "answer"))
+        }
+        val segments = RosieJson.arr(root, "segments").map { s ->
+            MeetingSegmentItem(
+                offsetMs = RosieJson.long(s, "offsetMs", 0L),
+                speaker = RosieJson.str(s, "speaker", "Speaker"),
+                text = RosieJson.str(s, "text"),
+            )
+        }
+        val linkedFiles = RosieJson.arr(root, "linkedFiles").map { f ->
+            LinkedFileItem(
+                fileId = RosieJson.str(f, "file_id"),
+                title = RosieJson.str(f, "title").ifBlank { RosieJson.str(f, "rel_path") },
+                relPath = RosieJson.str(f, "rel_path"),
+                mime = RosieJson.str(f, "mime", "application/octet-stream"),
+                sizeBytes = RosieJson.long(f, "size_bytes", 0L),
+                indexState = RosieJson.int(f, "index_state", 0),
+            )
+        }.filter { it.fileId.isNotBlank() }
+        return MeetingDetailSnap(
+            id = id,
+            title = title,
+            createdTs = RosieJson.long(root, "createdTs", 0L),
+            durationMs = RosieJson.long(root, "durationMs", 0L),
+            template = RosieJson.str(root, "template", "general"),
+            summaryMd = RosieJson.str(root, "summaryMd"),
+            tasks = tasks,
+            notes = notes,
+            bookmarks = bookmarks,
+            qas = qas,
+            segments = segments,
+            linkedFiles = linkedFiles,
         )
     }
 }
