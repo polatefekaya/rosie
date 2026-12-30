@@ -8114,7 +8114,7 @@ static bool linux_stream_capture_rgba(void     *ctx,
 
     bool got = false;
     bool retina_ok = false;
-    if (la->stream_retina && rbe && rbe->acquire_tiles && rbe->read_roi_rgba) {
+    if (la->stream_retina && rbe && (rbe->acquire_rgba_fast || (rbe->acquire_tiles && rbe->read_roi_rgba))) {
         bool just_bound = false;
         if (la->stream_bound_win != win_id && rbe->bind_target) {
             if (rbe->bind_target(la->stream_retina, win_id)) {
@@ -8124,39 +8124,59 @@ static bool linux_stream_capture_rgba(void     *ctx,
                 just_bound = true;
             }
         }
-        RosieCuFrameMeta meta;
-        memset(&meta, 0, sizeof(meta));
-        static RosieCuTileHash s_tiles[16384];
-        uint32_t wait_ms = (just_bound || la->stream_last_w <= 0) ? 220u : 55u;
-        if (rbe->acquire_tiles(la->stream_retina, wait_ms, &meta, s_tiles, 16384u) &&
-            meta.width > 0 && meta.height > 0) {
-            la->stream_last_w = meta.width;
-            la->stream_last_h = meta.height;
-            RosieCuRect full = { 0, 0, meta.width, meta.height };
-            RosieCuRoiImage roi;
-            memset(&roi, 0, sizeof(roi));
-            if (rbe->read_roi_rgba(la->stream_retina, full, &roi) && roi.rgba) {
-                *rgba_out   = roi.rgba; /* transfers ownership */
-                *w_out      = roi.width;
-                *h_out      = roi.height;
-                *stride_out = roi.stride;
-                got = true;
-                retina_ok = true;
+        uint32_t wait_ms = (just_bound || la->stream_last_w <= 0) ? 220u : 28u;
+        if (rbe->acquire_rgba_fast) {
+            const uint8_t *borrowed = NULL;
+            int32_t bw = 0, bh = 0, bstride = 0;
+            bool changed = false;
+            if (rbe->acquire_rgba_fast(la->stream_retina, wait_ms,
+                                       &borrowed, &bw, &bh, &bstride, &changed) &&
+                borrowed && bw > 0 && bh > 0 && bstride > 0) {
+                la->stream_last_w = bw;
+                la->stream_last_h = bh;
+                size_t nbytes = (size_t)bstride * (size_t)bh;
+                uint8_t *copy = (uint8_t *)malloc(nbytes);
+                if (copy) {
+                    memcpy(copy, borrowed, nbytes);
+                    *rgba_out   = copy;
+                    *w_out      = bw;
+                    *h_out      = bh;
+                    *stride_out = bstride;
+                    got = true;
+                    retina_ok = true;
+                }
             }
-        } else if (la->stream_last_w > 0 && la->stream_last_h > 0) {
-            /* Static Wayland desktop (no compositor damage within wait_ms): return cached
-             * RGBA frame instantly so we NEVER spawn grim on idle screens AND still satisfy
-             * on-demand keyframe requests immediately! */
-            RosieCuRect full = { 0, 0, la->stream_last_w, la->stream_last_h };
-            RosieCuRoiImage roi;
-            memset(&roi, 0, sizeof(roi));
-            if (rbe->read_roi_rgba(la->stream_retina, full, &roi) && roi.rgba) {
-                *rgba_out   = roi.rgba;
-                *w_out      = roi.width;
-                *h_out      = roi.height;
-                *stride_out = roi.stride;
-                got = true;
-                retina_ok = true;
+        } else {
+            RosieCuFrameMeta meta;
+            memset(&meta, 0, sizeof(meta));
+            static RosieCuTileHash s_tiles[16384];
+            if (rbe->acquire_tiles(la->stream_retina, wait_ms, &meta, s_tiles, 16384u) &&
+                meta.width > 0 && meta.height > 0) {
+                la->stream_last_w = meta.width;
+                la->stream_last_h = meta.height;
+                RosieCuRect full = { 0, 0, meta.width, meta.height };
+                RosieCuRoiImage roi;
+                memset(&roi, 0, sizeof(roi));
+                if (rbe->read_roi_rgba(la->stream_retina, full, &roi) && roi.rgba) {
+                    *rgba_out   = roi.rgba;
+                    *w_out      = roi.width;
+                    *h_out      = roi.height;
+                    *stride_out = roi.stride;
+                    got = true;
+                    retina_ok = true;
+                }
+            } else if (la->stream_last_w > 0 && la->stream_last_h > 0) {
+                RosieCuRect full = { 0, 0, la->stream_last_w, la->stream_last_h };
+                RosieCuRoiImage roi;
+                memset(&roi, 0, sizeof(roi));
+                if (rbe->read_roi_rgba(la->stream_retina, full, &roi) && roi.rgba) {
+                    *rgba_out   = roi.rgba;
+                    *w_out      = roi.width;
+                    *h_out      = roi.height;
+                    *stride_out = roi.stride;
+                    got = true;
+                    retina_ok = true;
+                }
             }
         }
     }
@@ -8261,10 +8281,23 @@ bool rosie_linux_agent_remote_input(RosieLinuxAgent         *la,
 
     switch ((VwpRemoteInputKind)in->kind) {
     case VWP_RINPUT_MOVE:
+        if (src_x == 0 && src_y == 0 && inp->move_norm) {
+            return inp->move_norm(in->x_norm, in->y_norm);
+        }
         return inp->click ? inp->click(px, py, 0, false) : false;
     case VWP_RINPUT_CLICK: {
         int btn = (in->button >= 1u && in->button <= 3u) ? (int)in->button : 1;
         return inp->click ? inp->click(px, py, btn, false) : false;
+    }
+    case VWP_RINPUT_POINTER_DOWN: {
+        int btn = (in->button >= 1u && in->button <= 3u) ? (int)in->button : 1;
+        if (inp->pointer_btn) return inp->pointer_btn(px, py, btn, true);
+        return inp->click ? inp->click(px, py, 0, false) : false;
+    }
+    case VWP_RINPUT_POINTER_UP: {
+        int btn = (in->button >= 1u && in->button <= 3u) ? (int)in->button : 1;
+        if (inp->pointer_btn) return inp->pointer_btn(px, py, btn, false);
+        return true;
     }
     case VWP_RINPUT_DBLCLICK:
         return inp->click ? inp->click(px, py, 1, true) : false;

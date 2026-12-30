@@ -127,6 +127,14 @@ typedef struct {
 
     /* On-demand ROI pixel download (for Dirty-Tile Micro-OCR, DIS flow, Re-ID, or VLM crop). */
     bool (*read_roi_rgba)(RosieCuRetina *r, RosieCuRect rect, RosieCuRoiImage *out);
+
+    /* Optional fast-path live video streaming capture (Slice 5A):
+     * Skips Vulkan/CPU tile hashing, updates only compositor damage rects into internal cache,
+     * and returns a borrowed RGBA pointer (valid until next acquire call).
+     * Sets `*changed_out = false` on timeout (static desktop) while still returning cached pixels. */
+    bool (*acquire_rgba_fast)(RosieCuRetina *r, uint32_t timeout_ms,
+                              const uint8_t **rgba_out, int32_t *w_out, int32_t *h_out,
+                              int32_t *stride_out, bool *changed_out);
 } RosieCuRetinaBackend;
 
 #ifdef __cplusplus

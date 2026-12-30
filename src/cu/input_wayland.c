@@ -30,11 +30,14 @@ typedef struct {
     struct zwlr_virtual_pointer_v1         *vp;
     int32_t                                 extent_w;
     int32_t                                 extent_h;
+    int32_t                                 cur_out_x;
+    int32_t                                 cur_out_y;
+    uint32_t                                held_btn_mask;
     bool                                    init_tried;
 } WlVirtualPointer;
 
 static pthread_mutex_t  g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
-static WlVirtualPointer g_vp = { .extent_w = 2560, .extent_h = 1440 };
+static WlVirtualPointer g_vp = { .extent_w = 0, .extent_h = 0 };
 
 static uint32_t now_ms(void) {
     struct timespec ts;
@@ -58,13 +61,20 @@ static void vp_output_mode(void *data, struct wl_output *out, uint32_t flags,
     (void)out; (void)refresh;
     WlVirtualPointer *vp = (WlVirtualPointer *)data;
     if ((flags & WL_OUTPUT_MODE_CURRENT) && width > 0 && height > 0) {
-        if (width > vp->extent_w) vp->extent_w = width;
-        if (height > vp->extent_h) vp->extent_h = height;
+        int32_t right  = vp->cur_out_x + width;
+        int32_t bottom = vp->cur_out_y + height;
+        if (right > vp->extent_w)  vp->extent_w = right;
+        if (bottom > vp->extent_h) vp->extent_h = bottom;
     }
 }
 static void vp_output_geom(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph,
                            int32_t sub, const char *mk, const char *md, int32_t tr) {
-    (void)d; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)sub; (void)mk; (void)md; (void)tr;
+    (void)o; (void)pw; (void)ph; (void)sub; (void)mk; (void)md; (void)tr;
+    WlVirtualPointer *vp = (WlVirtualPointer *)d;
+    if (vp) {
+        vp->cur_out_x = x > 0 ? x : 0;
+        vp->cur_out_y = y > 0 ? y : 0;
+    }
 }
 static void vp_output_done(void *d, struct wl_output *o) { (void)d; (void)o; }
 static void vp_output_scale(void *d, struct wl_output *o, int32_t f) { (void)d; (void)o; (void)f; }
@@ -450,8 +460,85 @@ static bool wl_key_combo(const char *combo) {
     return spawn_sync_quiet(argv);
 }
 
+static bool wl_move_norm(uint16_t x_norm, uint16_t y_norm) {
+    if (vox_compositor_is_x11()) {
+        int32_t ew = g_vp.extent_w > 0 ? g_vp.extent_w : 1920;
+        int32_t eh = g_vp.extent_h > 0 ? g_vp.extent_h : 1080;
+        int32_t px = (int32_t)(((int64_t)x_norm * (int64_t)ew) / 10000LL);
+        int32_t py = (int32_t)(((int64_t)y_norm * (int64_t)eh) / 10000LL);
+        return x11_click(px, py, 0, false);
+    }
+    pthread_mutex_lock(&g_vp_mu);
+    bool has_vp = vp_ensure_locked();
+    if (has_vp && g_vp.vp) {
+        uint32_t ux = x_norm <= 10000u ? (uint32_t)x_norm : 10000u;
+        uint32_t uy = y_norm <= 10000u ? (uint32_t)y_norm : 10000u;
+        zwlr_virtual_pointer_v1_motion_absolute(g_vp.vp, now_ms(), ux, uy, 10000u, 10000u);
+        zwlr_virtual_pointer_v1_frame(g_vp.vp);
+        wl_display_flush(g_vp.dpy);
+        pthread_mutex_unlock(&g_vp_mu);
+        return true;
+    }
+    int32_t ew = g_vp.extent_w > 0 ? g_vp.extent_w : 1920;
+    int32_t eh = g_vp.extent_h > 0 ? g_vp.extent_h : 1080;
+    int32_t px = (int32_t)(((int64_t)x_norm * (int64_t)ew) / 10000LL);
+    int32_t py = (int32_t)(((int64_t)y_norm * (int64_t)eh) / 10000LL);
+    vp_move_cursor_locked(px, py);
+    pthread_mutex_unlock(&g_vp_mu);
+    return true;
+}
+
+static bool wl_pointer_btn(int32_t x, int32_t y, int button, bool pressed) {
+    if (vox_compositor_is_x11()) {
+        char sx[24], sy[24], sbtn[8];
+        snprintf(sx, sizeof(sx), "%d", x < 0 ? 0 : x);
+        snprintf(sy, sizeof(sy), "%d", y < 0 ? 0 : y);
+        int xb = (button == 2) ? 2 : (button == 3 ? 3 : 1);
+        snprintf(sbtn, sizeof(sbtn), "%d", xb);
+        const char *argv[] = { "xdotool", "mousemove", "--sync", sx, sy,
+                               pressed ? "mousedown" : "mouseup", sbtn, NULL };
+        return spawn_sync_quiet(argv);
+    }
+    pthread_mutex_lock(&g_vp_mu);
+    bool has_vp = vp_ensure_locked();
+    vp_move_cursor_locked(x, y);
+    if (!has_vp || !g_vp.vp) {
+        pthread_mutex_unlock(&g_vp_mu);
+        return false;
+    }
+    uint32_t code = BTN_LEFT;
+    uint32_t bit  = 1u << 0;
+    if (button == 2)      { code = BTN_MIDDLE; bit = 1u << 1; }
+    else if (button == 3) { code = BTN_RIGHT;  bit = 1u << 2; }
+
+    zwlr_virtual_pointer_v1_button(
+        g_vp.vp, now_ms(), code,
+        pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED
+    );
+    zwlr_virtual_pointer_v1_frame(g_vp.vp);
+    wl_display_flush(g_vp.dpy);
+    if (pressed) g_vp.held_btn_mask |= bit;
+    else         g_vp.held_btn_mask &= ~bit;
+    pthread_mutex_unlock(&g_vp_mu);
+    return true;
+}
+
 static void wl_release_all(void) {
     if (vox_compositor_is_x11()) { x11_release_all(); return; }
+    pthread_mutex_lock(&g_vp_mu);
+    if (g_vp.vp && g_vp.held_btn_mask != 0u) {
+        static const uint32_t k_codes[3] = { BTN_LEFT, BTN_MIDDLE, BTN_RIGHT };
+        for (int i = 0; i < 3; i++) {
+            if (g_vp.held_btn_mask & (1u << (unsigned)i)) {
+                zwlr_virtual_pointer_v1_button(g_vp.vp, now_ms(), k_codes[i],
+                                               WL_POINTER_BUTTON_STATE_RELEASED);
+            }
+        }
+        zwlr_virtual_pointer_v1_frame(g_vp.vp);
+        wl_display_flush(g_vp.dpy);
+        g_vp.held_btn_mask = 0u;
+    }
+    pthread_mutex_unlock(&g_vp_mu);
     const char *argv[] = { "wtype", "-m", "ctrl", "-m", "alt", "-m", "shift", "-m", "logo", NULL };
     spawn_sync_quiet(argv);
 }
@@ -465,6 +552,8 @@ static const RosieCuInputBackend k_wl_input_backend = {
     .type_utf8   = wl_type_utf8,
     .key_combo   = wl_key_combo,
     .release_all = wl_release_all,
+    .pointer_btn = wl_pointer_btn,
+    .move_norm   = wl_move_norm,
 };
 
 const RosieCuInputBackend *rosie_cu_input_backend(void) {

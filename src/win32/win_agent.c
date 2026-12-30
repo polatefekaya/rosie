@@ -1066,10 +1066,19 @@ bool rosie_win_agent_remote_input(RosieWinAgent           *wa,
 
     switch ((VwpRemoteInputKind)in->kind) {
     case VWP_RINPUT_MOVE:
+        if (src_w <= 0 && inp->move_norm) return inp->move_norm(in->x_norm, in->y_norm);
         return inp->click ? inp->click(px, py, 0, false) : false;
     case VWP_RINPUT_CLICK: {
         int btn = (in->button >= 1u && in->button <= 3u) ? (int)in->button : 1;
         return inp->click ? inp->click(px, py, btn, false) : false;
+    }
+    case VWP_RINPUT_POINTER_DOWN: {
+        int btn = (in->button >= 1u && in->button <= 3u) ? (int)in->button : 1;
+        return inp->pointer_btn ? inp->pointer_btn(px, py, btn, true) : false;
+    }
+    case VWP_RINPUT_POINTER_UP: {
+        int btn = (in->button >= 1u && in->button <= 3u) ? (int)in->button : 1;
+        return inp->pointer_btn ? inp->pointer_btn(px, py, btn, false) : true;
     }
     case VWP_RINPUT_DBLCLICK:
         return inp->click ? inp->click(px, py, 1, true) : false;

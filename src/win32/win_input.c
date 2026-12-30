@@ -197,7 +197,31 @@ static bool win_key_combo(const char *combo) {
     return true;
 }
 
+static bool win_move_norm(uint16_t x_norm, uint16_t y_norm) {
+    long long nx = ((long long)(x_norm <= 10000u ? x_norm : 10000u) * 65535LL) / 10000LL;
+    long long ny = ((long long)(y_norm <= 10000u ? y_norm : 10000u) * 65535LL) / 10000LL;
+    INPUT in;
+    memset(&in, 0, sizeof(in));
+    in.type       = INPUT_MOUSE;
+    in.mi.dx      = (LONG)nx;
+    in.mi.dy      = (LONG)ny;
+    in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    SendInput(1u, &in, (int)sizeof(INPUT));
+    return true;
+}
+
+static bool win_pointer_btn(int32_t x, int32_t y, int button, bool pressed) {
+    win_move_abs(x, y);
+    DWORD down_f = 0u, up_f = 0u;
+    button_flags(button, &down_f, &up_f);
+    win_mouse_flag(pressed ? down_f : up_f, 0u);
+    return true;
+}
+
 static void win_release_all(void) {
+    win_mouse_flag(MOUSEEVENTF_LEFTUP, 0u);
+    win_mouse_flag(MOUSEEVENTF_RIGHTUP, 0u);
+    win_mouse_flag(MOUSEEVENTF_MIDDLEUP, 0u);
     win_vk_event(VK_CONTROL, true);
     win_vk_event(VK_MENU, true);
     win_vk_event(VK_SHIFT, true);
@@ -213,6 +237,8 @@ static const RosieCuInputBackend k_win_input_backend = {
     .type_utf8   = win_type_utf8,
     .key_combo   = win_key_combo,
     .release_all = win_release_all,
+    .pointer_btn = win_pointer_btn,
+    .move_norm   = win_move_norm,
 };
 
 const RosieCuInputBackend *rosie_win_input_backend(void) {

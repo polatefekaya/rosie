@@ -328,6 +328,18 @@ void vwp_vault_resp_clear(VwpVaultRespMsg *m) {
     free(m->results); m->results = NULL;
 }
 
+void vwp_screen_audio_clear(VwpScreenAudioMsg *m) {
+    if (!m) return;
+    free(m->data);
+    memset(m, 0, sizeof(*m));
+}
+
+void vwp_clipboard_clear(VwpClipboardMsg *m) {
+    if (!m) return;
+    free(m->text);
+    memset(m, 0, sizeof(*m));
+}
+
 /* ---------- Encoders ---------- */
 
 bool vwp_encode_auth(VwpBuf *out, uint32_t seq, const char *token, const char *device_name) {
@@ -797,6 +809,41 @@ bool vwp_encode_screen_windows(VwpBuf *out, uint32_t seq, const VwpScreenWindows
         }
     }
     return true;
+}
+
+bool vwp_encode_media_setup(VwpBuf *out, uint32_t seq, const VwpMediaSetupMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_MEDIA_SETUP, 0, seq) &&
+           put_u8(out, m->codec_mask) &&
+           put_u8(out, m->codec_pref) &&
+           put_u8(out, m->flags) &&
+           put_u8(out, m->audio_codec) &&
+           put_u16(out, m->udp_port) &&
+           put_u32(out, m->udp_session_id) &&
+           put_bytes(out, m->udp_key, 32u);
+}
+
+bool vwp_encode_screen_audio(VwpBuf *out, uint32_t seq, const VwpScreenAudioMsg *m) {
+    if (!m) return false;
+    if (m->data_len > 0u && !m->data) return false;
+    if (m->data_len > 65536u) return false;
+    return put_header(out, VWP_MSG_SCREEN_AUDIO, 0, seq) &&
+           put_u32(out, m->audio_seq) &&
+           put_u16(out, m->sample_rate) &&
+           put_u8(out, m->channels) &&
+           put_u8(out, m->codec) &&
+           put_u32(out, m->data_len) &&
+           (m->data_len == 0u || put_bytes(out, m->data, m->data_len));
+}
+
+bool vwp_encode_clipboard(VwpBuf *out, uint32_t seq, const VwpClipboardMsg *m) {
+    if (!m) return false;
+    if (m->text_len > 0u && !m->text) return false;
+    if (m->text_len > 65536u) return false;
+    return put_header(out, VWP_MSG_CLIPBOARD, 0, seq) &&
+           put_u8(out, m->op) &&
+           put_u32(out, m->text_len) &&
+           (m->text_len == 0u || put_bytes(out, (const uint8_t *)m->text, m->text_len));
 }
 
 /* ---------- Decoders ---------- */
@@ -1404,5 +1451,73 @@ bool vwp_decode_screen_windows(const uint8_t *payload, size_t len, VwpScreenWind
         it->x = (int16_t)xu;
         it->y = (int16_t)yu;
     }
+    return true;
+}
+
+bool vwp_decode_media_setup(const uint8_t *payload, size_t len, VwpMediaSetupMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    if (!get_u8(&r, &out->codec_mask) ||
+        !get_u8(&r, &out->codec_pref) ||
+        !get_u8(&r, &out->flags) ||
+        !get_u8(&r, &out->audio_codec) ||
+        !get_u16(&r, &out->udp_port) ||
+        !get_u32(&r, &out->udp_session_id) ||
+        r.pos + 32u > r.len) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    memcpy(out->udp_key, r.p + r.pos, 32u);
+    return true;
+}
+
+bool vwp_decode_screen_audio(const uint8_t *payload, size_t len, VwpScreenAudioMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint32_t dlen = 0u;
+    if (!get_u32(&r, &out->audio_seq) ||
+        !get_u16(&r, &out->sample_rate) ||
+        !get_u8(&r, &out->channels) ||
+        !get_u8(&r, &out->codec) ||
+        !get_u32(&r, &dlen) ||
+        dlen > 65536u ||
+        r.pos + (size_t)dlen > r.len) {
+        vwp_screen_audio_clear(out);
+        return false;
+    }
+    if (dlen > 0u) {
+        out->data = (uint8_t *)malloc(dlen);
+        if (!out->data) {
+            vwp_screen_audio_clear(out);
+            return false;
+        }
+        memcpy(out->data, r.p + r.pos, dlen);
+        out->data_len = dlen;
+    }
+    return true;
+}
+
+bool vwp_decode_clipboard(const uint8_t *payload, size_t len, VwpClipboardMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint32_t tlen = 0u;
+    if (!get_u8(&r, &out->op) ||
+        !get_u32(&r, &tlen) ||
+        tlen > 65536u ||
+        r.pos + (size_t)tlen > r.len) {
+        vwp_clipboard_clear(out);
+        return false;
+    }
+    out->text = (char *)malloc((size_t)tlen + 1u);
+    if (!out->text) {
+        vwp_clipboard_clear(out);
+        return false;
+    }
+    if (tlen > 0u) memcpy(out->text, r.p + r.pos, tlen);
+    out->text[tlen] = '\0';
+    out->text_len = tlen;
     return true;
 }

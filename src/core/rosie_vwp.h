@@ -50,8 +50,14 @@ typedef enum {
 #define VWP_CAP_CHAT  (1u << 7)
 
 /* Extended capability bitmask in HELLO.ext_caps (byte 3, backward-compatible with VWP1.2) */
-#define VWP_EXT_CAP_SCREEN       (1u << 0) /* Low-latency live desktop screen streaming */
-#define VWP_EXT_CAP_REMOTE_INPUT (1u << 1) /* Direct normalized remote pointer/keyboard control */
+#define VWP_EXT_CAP_SCREEN        (1u << 0) /* Low-latency live desktop screen streaming */
+#define VWP_EXT_CAP_REMOTE_INPUT  (1u << 1) /* Direct normalized remote pointer/keyboard control */
+#define VWP_EXT_CAP_H264          (1u << 2) /* Hardware/low-latency H.264 (AVC) video streaming */
+#define VWP_EXT_CAP_HEVC          (1u << 3) /* Hardware H.265 (HEVC) video streaming */
+#define VWP_EXT_CAP_AV1           (1u << 4) /* Hardware AV1 video streaming */
+#define VWP_EXT_CAP_UDP_MEDIA     (1u << 5) /* Authenticated AEAD-UDP fast media/pointer lane */
+#define VWP_EXT_CAP_DESKTOP_AUDIO (1u << 6) /* Live desktop Opus audio streaming */
+#define VWP_EXT_CAP_CLIPBOARD     (1u << 7) /* Bidirectional clipboard sync */
 
 /* Milestone 66: VWP1.2 Hybrid PQ-E2EE wire sizes (matches rosie_pqc.h) */
 #define VWP_PQ_PK_BYTES      1216u /* X25519 (32) + ML-KEM-768 ek (1184) */
@@ -122,6 +128,10 @@ typedef enum {
     VWP_MSG_SCREEN_ACK      = 0x27,
     VWP_MSG_REMOTE_INPUT    = 0x28,
     VWP_MSG_SCREEN_WINDOWS  = 0x29,
+    /* Slice 5: Hardware Codec Negotiation (AV1/HEVC/H.264), AEAD-UDP Lane, Audio & Clipboard (VWP1.4) */
+    VWP_MSG_MEDIA_SETUP     = 0x2A,
+    VWP_MSG_SCREEN_AUDIO    = 0x2B,
+    VWP_MSG_CLIPBOARD       = 0x2C,
 } VwpMsgType;
 
 typedef enum {
@@ -133,26 +143,52 @@ typedef enum {
     VWP_SCTRL_SELECT_WINDOW = 6,
 } VwpScreenCtrlOp;
 
+#define VWP_SCTRL_FLAG_AUTO_QUALITY (1u << 0)
+#define VWP_SCTRL_FLAG_WANT_AUDIO   (1u << 1)
+#define VWP_SCTRL_FLAG_WANT_UDP     (1u << 2)
+
 #define VWP_SFRAME_FLAG_KEYFRAME     (1u << 0)
 #define VWP_SFRAME_FLAG_DELTA        (1u << 1)
 #define VWP_SFRAME_FLAG_HAS_CURSOR   (1u << 2)
 #define VWP_SFRAME_FLAG_PRIVACY_MASK (1u << 3)
 
 typedef enum {
+    VWP_SCODEC_AUTO = 0,
     VWP_SCODEC_JPEG = 1,
+    VWP_SCODEC_H264 = 2,
+    VWP_SCODEC_HEVC = 3,
+    VWP_SCODEC_AV1  = 4,
 } VwpScreenCodec;
 
+/* Bitmask helpers for VwpMediaSetupMsg.codec_mask */
+#define VWP_SCODEC_BIT_JPEG (1u << 0)
+#define VWP_SCODEC_BIT_H264 (1u << 1)
+#define VWP_SCODEC_BIT_HEVC (1u << 2)
+#define VWP_SCODEC_BIT_AV1  (1u << 3)
+
+#define VWP_MSETUP_FLAG_WANT_UDP   (1u << 0)
+#define VWP_MSETUP_FLAG_WANT_AUDIO (1u << 1)
+#define VWP_MSETUP_FLAG_IS_REPLY   (1u << 7)
+
 typedef enum {
-    VWP_RINPUT_MOVE        = 1,
-    VWP_RINPUT_CLICK       = 2,
-    VWP_RINPUT_DBLCLICK    = 3,
-    VWP_RINPUT_RIGHTCLICK  = 4,
-    VWP_RINPUT_DRAG        = 5,
-    VWP_RINPUT_SCROLL      = 6,
-    VWP_RINPUT_TYPE_UTF8   = 7,
-    VWP_RINPUT_KEY_COMBO   = 8,
-    VWP_RINPUT_FOCUS_WIN   = 9,
-    VWP_RINPUT_RELEASE_ALL = 10,
+    VWP_CLIP_SET_HOST  = 1, /* Client -> Server: write text to desktop clipboard */
+    VWP_CLIP_GET_HOST  = 2, /* Client -> Server: read desktop clipboard */
+    VWP_CLIP_HOST_TEXT = 3, /* Server -> Client: desktop clipboard contents */
+} VwpClipboardOp;
+
+typedef enum {
+    VWP_RINPUT_MOVE         = 1,
+    VWP_RINPUT_CLICK        = 2,
+    VWP_RINPUT_DBLCLICK     = 3,
+    VWP_RINPUT_RIGHTCLICK   = 4,
+    VWP_RINPUT_DRAG         = 5,
+    VWP_RINPUT_SCROLL       = 6,
+    VWP_RINPUT_TYPE_UTF8    = 7,
+    VWP_RINPUT_KEY_COMBO    = 8,
+    VWP_RINPUT_FOCUS_WIN    = 9,
+    VWP_RINPUT_RELEASE_ALL  = 10,
+    VWP_RINPUT_POINTER_DOWN = 11,
+    VWP_RINPUT_POINTER_UP   = 12,
 } VwpRemoteInputKind;
 
 #define VWP_SCREEN_MAX_WINDOWS 32u
@@ -544,8 +580,38 @@ typedef struct {
     VwpScreenWindowItem items[VWP_SCREEN_MAX_WINDOWS];
 } VwpScreenWindowsMsg;
 
+/* VWP_MSG_MEDIA_SETUP (0x2A): codec negotiation + AEAD-UDP session handshake over TLS 1.3 */
+typedef struct {
+    uint8_t  codec_mask;     /* Client: hw decoders | Server reply: available encoders */
+    uint8_t  codec_pref;     /* Client: VWP_SCODEC_AUTO/JPEG/H264/HEVC/AV1 | Server: selected codec */
+    uint8_t  flags;          /* VWP_MSETUP_FLAG_* */
+    uint8_t  audio_codec;    /* 1 = Opus 48 kHz stereo */
+    uint16_t udp_port;       /* Server reply: listening UDP port (0 if UDP disabled) */
+    uint32_t udp_session_id; /* Server reply: non-zero session identifier in UDP header */
+    uint8_t  udp_key[32];    /* Server reply: 256-bit AEAD key (ChaCha20-Poly1305 / AES-256-GCM) */
+} VwpMediaSetupMsg;
+
+/* VWP_MSG_SCREEN_AUDIO (0x2B): live desktop Opus audio packet (TCP fallback or mirrored) */
+typedef struct {
+    uint32_t audio_seq;
+    uint16_t sample_rate;    /* e.g. 48000 */
+    uint8_t  channels;       /* 1 or 2 */
+    uint8_t  codec;          /* 1 = Opus, 2 = PCM16 */
+    uint8_t *data;           /* Heap owned; clear via vwp_screen_audio_clear() */
+    uint32_t data_len;
+} VwpScreenAudioMsg;
+
+/* VWP_MSG_CLIPBOARD (0x2C): bidirectional desktop <-> mobile clipboard sync */
+typedef struct {
+    uint8_t  op;             /* VwpClipboardOp */
+    char    *text;           /* Heap owned UTF-8; clear via vwp_clipboard_clear() */
+    uint32_t text_len;
+} VwpClipboardMsg;
+
 /* Clear heap fields of decoded messages */
 void vwp_screen_frame_clear(VwpScreenFrameMsg *m);
+void vwp_screen_audio_clear(VwpScreenAudioMsg *m);
+void vwp_clipboard_clear(VwpClipboardMsg *m);
 void vwp_start_clear(VwpStartMsg *m);
 void vwp_preview_clear(VwpPreviewMsg *m);
 void vwp_final_clear(VwpFinalMsg *m);
@@ -611,6 +677,9 @@ bool vwp_encode_screen_frame(VwpBuf *out, uint32_t seq, const VwpScreenFrameMsg 
 bool vwp_encode_screen_ack(VwpBuf *out, uint32_t seq, const VwpScreenAckMsg *m);
 bool vwp_encode_remote_input(VwpBuf *out, uint32_t seq, const VwpRemoteInputMsg *m);
 bool vwp_encode_screen_windows(VwpBuf *out, uint32_t seq, const VwpScreenWindowsMsg *m);
+bool vwp_encode_media_setup(VwpBuf *out, uint32_t seq, const VwpMediaSetupMsg *m);
+bool vwp_encode_screen_audio(VwpBuf *out, uint32_t seq, const VwpScreenAudioMsg *m);
+bool vwp_encode_clipboard(VwpBuf *out, uint32_t seq, const VwpClipboardMsg *m);
 
 /* ---------- Decoders (accept payload after 8-byte header, or full frame for FINAL) ---------- */
 bool vwp_decode_auth(const uint8_t *payload, size_t len, VwpAuthMsg *out);
@@ -650,6 +719,9 @@ bool vwp_decode_screen_frame(const uint8_t *payload, size_t len, VwpScreenFrameM
 bool vwp_decode_screen_ack(const uint8_t *payload, size_t len, VwpScreenAckMsg *out);
 bool vwp_decode_remote_input(const uint8_t *payload, size_t len, VwpRemoteInputMsg *out);
 bool vwp_decode_screen_windows(const uint8_t *payload, size_t len, VwpScreenWindowsMsg *out);
+bool vwp_decode_media_setup(const uint8_t *payload, size_t len, VwpMediaSetupMsg *out);
+bool vwp_decode_screen_audio(const uint8_t *payload, size_t len, VwpScreenAudioMsg *out);
+bool vwp_decode_clipboard(const uint8_t *payload, size_t len, VwpClipboardMsg *out);
 
 #ifdef __cplusplus
 }

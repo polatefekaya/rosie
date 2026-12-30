@@ -647,6 +647,92 @@ static bool wl_retina_read_roi_rgba(RosieCuRetina *r, RosieCuRect rect, RosieCuR
     return true;
 }
 
+/* Slice 5A fast-path streaming capture: skips Vulkan/CPU tile hashing completely, copies ONLY
+ * compositor-reported damage rects into `rgba_cache`, and borrows `rgba_cache` with zero 8MB malloc! */
+static bool wl_retina_acquire_rgba_fast(RosieCuRetina *r, uint32_t timeout_ms,
+                                        const uint8_t **rgba_out, int32_t *w_out, int32_t *h_out,
+                                        int32_t *stride_out, bool *changed_out) {
+    if (!r || !r->session || r->session_stopped || !rgba_out || !w_out || !h_out || !stride_out) {
+        return false;
+    }
+    if (!ensure_shm_buffer(r)) return false;
+
+    r->frame_done = false;
+    r->frame_ok = false;
+    r->frame_n_damage = 0u;
+    r->frame_pts_us = 0u;
+
+    struct ext_image_copy_capture_frame_v1 *frame =
+        ext_image_copy_capture_session_v1_create_frame(r->session);
+    if (!frame) return false;
+    ext_image_copy_capture_frame_v1_add_listener(frame, &k_frame_listener, r);
+    ext_image_copy_capture_frame_v1_attach_buffer(frame, r->wl_buf);
+    if (r->frame_seq == 0u) {
+        ext_image_copy_capture_frame_v1_damage_buffer(frame, 0, 0, (int32_t)r->buf_w, (int32_t)r->buf_h);
+    }
+    ext_image_copy_capture_frame_v1_capture(frame);
+    wl_display_flush(r->display);
+
+    uint64_t deadline_us = rosie_cu_monotonic_us() + (uint64_t)timeout_ms * 1000ULL;
+    int wl_fd = wl_display_get_fd(r->display);
+    while (!r->frame_done && !r->session_stopped) {
+        while (wl_display_prepare_read(r->display) != 0) {
+            if (wl_display_dispatch_pending(r->display) < 0) break;
+        }
+        wl_display_flush(r->display);
+        if (r->frame_done || r->session_stopped) {
+            wl_display_cancel_read(r->display);
+            break;
+        }
+        uint64_t now = rosie_cu_monotonic_us();
+        if (now >= deadline_us) {
+            wl_display_cancel_read(r->display);
+            break;
+        }
+        int rem_ms = (int)((deadline_us - now) / 1000ULL);
+        if (rem_ms < 1) rem_ms = 1;
+        struct pollfd pfd = { .fd = wl_fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, rem_ms);
+        if (pr > 0) {
+            wl_display_read_events(r->display);
+            wl_display_dispatch_pending(r->display);
+        } else {
+            wl_display_cancel_read(r->display);
+            if (pr == 0) break;
+        }
+    }
+    ext_image_copy_capture_frame_v1_destroy(frame);
+
+    if (r->frame_ok) {
+        int32_t w = (int32_t)r->buf_w;
+        int32_t h = (int32_t)r->buf_h;
+        if (r->frame_seq == 0u || r->frame_n_damage == 0u) {
+            copy_shm_to_rgba_region(r, (RosieCuRect){ 0, 0, w, h });
+        } else {
+            for (uint32_t i = 0u; i < r->frame_n_damage; i++) {
+                copy_shm_to_rgba_region(r, r->frame_damage[i]);
+            }
+        }
+        r->frame_seq++;
+        *rgba_out   = r->rgba_cache;
+        *w_out      = r->rgba_w;
+        *h_out      = r->rgba_h;
+        *stride_out = r->rgba_w * 4;
+        if (changed_out) *changed_out = true;
+        return true;
+    }
+
+    if (r->frame_seq > 0u && r->rgba_cache && r->rgba_w > 0 && r->rgba_h > 0) {
+        *rgba_out   = r->rgba_cache;
+        *w_out      = r->rgba_w;
+        *h_out      = r->rgba_h;
+        *stride_out = r->rgba_w * 4;
+        if (changed_out) *changed_out = false;
+        return true;
+    }
+    return false;
+}
+
 static const RosieCuRetinaBackend k_wl_retina_backend = {
     .name = "wayland-ext-copy-capture",
     .create = wl_retina_create,
@@ -655,6 +741,7 @@ static const RosieCuRetinaBackend k_wl_retina_backend = {
     .bind_target = wl_retina_bind_target,
     .acquire_tiles = wl_retina_acquire_tiles,
     .read_roi_rgba = wl_retina_read_roi_rgba,
+    .acquire_rgba_fast = wl_retina_acquire_rgba_fast,
 };
 
 const RosieCuRetinaBackend *rosie_cu_retina_backend(void) {

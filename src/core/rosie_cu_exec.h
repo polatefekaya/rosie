@@ -72,6 +72,9 @@ typedef struct {
     bool (*type_utf8)(const char *text);
     bool (*key_combo)(const char *combo);
     void (*release_all)(void);
+    /* Optional fast-path live remote control hooks (Slice 5A) */
+    bool (*pointer_btn)(int32_t x, int32_t y, int button, bool pressed);
+    bool (*move_norm)(uint16_t x_norm, uint16_t y_norm);
 } RosieCuInputBackend;
 
 typedef struct {
