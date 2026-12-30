@@ -344,6 +344,9 @@ if(UNIX AND NOT APPLE)
             src/wake/wake_${ROSIE_WAKE_BACKEND}.c
             src/screen/screen_wayland.c
             src/cu/retina_vk.c
+            src/cu/capture_portal_pw.c
+            src/cu/capture_x11.c
+            src/cu/capture_linux.c
             src/cu/cu_onnx_reid.c
             src/cu/a11y_atspi.c
             src/cu/ocr_onnx.c
@@ -458,6 +461,7 @@ if(UNIX AND NOT APPLE)
         if(ROSIE_AUDIO_BACKEND STREQUAL "pipewire")
             pkg_check_modules(PW REQUIRED IMPORTED_TARGET libpipewire-0.3)
             list(APPEND ROSIE_LINK_LIBS PkgConfig::PW)
+            list(APPEND ROSIE_EXTRA_DEFS ROSIE_HAS_PIPEWIRE=1)
         elseif(ROSIE_AUDIO_BACKEND STREQUAL "pulse")
             pkg_check_modules(PA REQUIRED IMPORTED_TARGET libpulse-simple)
             list(APPEND ROSIE_LINK_LIBS PkgConfig::PA)

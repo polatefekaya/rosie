@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #endif
 #include "cu/agent_linux.h"
+#include "cu/capture_linux.h"
 
 #include "compositor/compositor.h"
 #include "core/rosie_action_bus.h"
@@ -118,13 +119,9 @@ struct RosieLinuxAgent {
     const RosieCuRetinaBackend *retina_be;
     RosieCuRetina              *retina;
     bool                        retina_tried;
-    /* Dedicated on-demand live screen-stream capture context (never contends with agent retina!) */
+    /* Universal on-demand Linux live screen capture probe chain (Portal+PW -> Wayland -> X11 SHM) */
     pthread_mutex_t             stream_cap_mu;
-    RosieCuRetina              *stream_retina;
-    bool                        stream_retina_tried;
-    uint64_t                    stream_bound_win;
-    int32_t                     stream_last_w;
-    int32_t                     stream_last_h;
+    RosieLinuxCapture          *universal_cap;
     RosieScreenCaptureBackend   stream_cap_be;
     RosieCuTileEngine           tiles;
     bool                        tiles_inited;
@@ -4084,10 +4081,9 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
         la->retina = NULL;
     }
     pthread_mutex_lock(&la->stream_cap_mu);
-    if (la->stream_retina) {
-        const RosieCuRetinaBackend *rbe = rosie_cu_retina_backend();
-        if (rbe && rbe->destroy) rbe->destroy(la->stream_retina);
-        la->stream_retina = NULL;
+    if (la->universal_cap) {
+        rosie_linux_capture_destroy(la->universal_cap);
+        la->universal_cap = NULL;
     }
     pthread_mutex_unlock(&la->stream_cap_mu);
     pthread_mutex_destroy(&la->stream_cap_mu);
@@ -8096,120 +8092,22 @@ static bool linux_stream_capture_rgba(void     *ctx,
                                       uint16_t *cursor_y_norm_out) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!la || !rgba_out || !w_out || !h_out || !stride_out) return false;
-    *rgba_out = NULL;
-    *w_out = *h_out = *stride_out = 0;
-    if (origin_x_out) *origin_x_out = 0;
-    if (origin_y_out) *origin_y_out = 0;
-    if (has_cursor_out) *has_cursor_out = false;
-    if (cursor_x_norm_out) *cursor_x_norm_out = 0u;
-    if (cursor_y_norm_out) *cursor_y_norm_out = 0u;
 
     pthread_mutex_lock(&la->stream_cap_mu);
-    const RosieCuRetinaBackend *rbe = rosie_cu_retina_backend();
-    if (!la->stream_retina_tried && rbe && rbe->create) {
-        la->stream_retina_tried = true;
-        la->stream_retina = rbe->create();
-        la->stream_bound_win = UINT64_MAX;
-    }
-
-    bool got = false;
-    bool retina_ok = false;
-    if (la->stream_retina && rbe && (rbe->acquire_rgba_fast || (rbe->acquire_tiles && rbe->read_roi_rgba))) {
-        bool just_bound = false;
-        if (la->stream_bound_win != win_id && rbe->bind_target) {
-            if (rbe->bind_target(la->stream_retina, win_id)) {
-                la->stream_bound_win = win_id;
-                la->stream_last_w = 0;
-                la->stream_last_h = 0;
-                just_bound = true;
-            }
-        }
-        uint32_t wait_ms = (just_bound || la->stream_last_w <= 0) ? 220u : 28u;
-        if (rbe->acquire_rgba_fast) {
-            const uint8_t *borrowed = NULL;
-            int32_t bw = 0, bh = 0, bstride = 0;
-            bool changed = false;
-            if (rbe->acquire_rgba_fast(la->stream_retina, wait_ms,
-                                       &borrowed, &bw, &bh, &bstride, &changed) &&
-                borrowed && bw > 0 && bh > 0 && bstride > 0) {
-                la->stream_last_w = bw;
-                la->stream_last_h = bh;
-                size_t nbytes = (size_t)bstride * (size_t)bh;
-                uint8_t *copy = (uint8_t *)malloc(nbytes);
-                if (copy) {
-                    memcpy(copy, borrowed, nbytes);
-                    *rgba_out   = copy;
-                    *w_out      = bw;
-                    *h_out      = bh;
-                    *stride_out = bstride;
-                    got = true;
-                    retina_ok = true;
-                }
-            }
-        } else {
-            RosieCuFrameMeta meta;
-            memset(&meta, 0, sizeof(meta));
-            static RosieCuTileHash s_tiles[16384];
-            if (rbe->acquire_tiles(la->stream_retina, wait_ms, &meta, s_tiles, 16384u) &&
-                meta.width > 0 && meta.height > 0) {
-                la->stream_last_w = meta.width;
-                la->stream_last_h = meta.height;
-                RosieCuRect full = { 0, 0, meta.width, meta.height };
-                RosieCuRoiImage roi;
-                memset(&roi, 0, sizeof(roi));
-                if (rbe->read_roi_rgba(la->stream_retina, full, &roi) && roi.rgba) {
-                    *rgba_out   = roi.rgba;
-                    *w_out      = roi.width;
-                    *h_out      = roi.height;
-                    *stride_out = roi.stride;
-                    got = true;
-                    retina_ok = true;
-                }
-            } else if (la->stream_last_w > 0 && la->stream_last_h > 0) {
-                RosieCuRect full = { 0, 0, la->stream_last_w, la->stream_last_h };
-                RosieCuRoiImage roi;
-                memset(&roi, 0, sizeof(roi));
-                if (rbe->read_roi_rgba(la->stream_retina, full, &roi) && roi.rgba) {
-                    *rgba_out   = roi.rgba;
-                    *w_out      = roi.width;
-                    *h_out      = roi.height;
-                    *stride_out = roi.stride;
-                    got = true;
-                    retina_ok = true;
-                }
-            }
-        }
-    }
+    if (!la->universal_cap) la->universal_cap = rosie_linux_capture_create();
+    RosieLinuxCapture *ucap = la->universal_cap;
     pthread_mutex_unlock(&la->stream_cap_mu);
 
-    /* Fallback ONLY for X11 or Wayland compositors without ext-image-copy-capture-v1 */
-    if (!got && !retina_ok) {
-        const RosieScreenBackend *sbe = rosie_screen_backend();
-        if (sbe && sbe->capture_active_window) {
-            RosieScreenImage simg;
-            memset(&simg, 0, sizeof(simg));
-            if (sbe->capture_active_window(1280, &simg) && simg.rgb && simg.width > 0 && simg.height > 0) {
-                size_t npix = (size_t)simg.width * (size_t)simg.height;
-                uint8_t *rgba = (uint8_t *)malloc(npix * 4u);
-                if (rgba) {
-                    for (size_t i = 0u; i < npix; i++) {
-                        rgba[i * 4u + 0u] = simg.rgb[i * 3u + 0u];
-                        rgba[i * 4u + 1u] = simg.rgb[i * 3u + 1u];
-                        rgba[i * 4u + 2u] = simg.rgb[i * 3u + 2u];
-                        rgba[i * 4u + 3u] = 255u;
-                    }
-                    *rgba_out   = rgba;
-                    *w_out      = simg.width;
-                    *h_out      = simg.height;
-                    *stride_out = simg.width * 4;
-                    got = true;
-                }
-                free(simg.rgb);
-            }
-        }
-    }
+    const RosieScreenCaptureBackend *be = rosie_linux_capture_backend(ucap);
+    if (!be || !be->capture_rgba) return false;
 
-    if (got && win_id == 0u && has_cursor_out && cursor_x_norm_out && cursor_y_norm_out) {
+    bool got = be->capture_rgba(be->ctx, win_id, rgba_out, w_out, h_out, stride_out,
+                                origin_x_out, origin_y_out, has_cursor_out,
+                                cursor_x_norm_out, cursor_y_norm_out);
+
+    /* Enrich cursor position on Wayland compositors when backend didn't populate it */
+    if (got && win_id == 0u && has_cursor_out && !(*has_cursor_out) &&
+        cursor_x_norm_out && cursor_y_norm_out && *w_out > 0 && *h_out > 0) {
         int32_t cx = 0, cy = 0;
         if (linux_query_cursor_fast(&cx, &cy)) {
             *has_cursor_out    = true;
@@ -8223,39 +8121,18 @@ static bool linux_stream_capture_rgba(void     *ctx,
 static bool linux_stream_list_windows(void *ctx, VwpScreenWindowsMsg *out) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!la || !out) return false;
-    memset(out, 0, sizeof(*out));
-
     pthread_mutex_lock(&la->stream_cap_mu);
-    const RosieCuRetinaBackend *rbe = rosie_cu_retina_backend();
-    if (!la->stream_retina_tried && rbe && rbe->create) {
-        la->stream_retina_tried = true;
-        la->stream_retina = rbe->create();
-        la->stream_bound_win = UINT64_MAX;
-    }
-    if (la->stream_retina && rbe && rbe->list_windows) {
-        RosieCuWindowInfo wbuf[VWP_SCREEN_MAX_WINDOWS];
-        size_t n = rbe->list_windows(la->stream_retina, wbuf, VWP_SCREEN_MAX_WINDOWS);
-        if (n > VWP_SCREEN_MAX_WINDOWS) n = VWP_SCREEN_MAX_WINDOWS;
-        out->count = (uint16_t)n;
-        for (size_t i = 0u; i < n; i++) {
-            VwpScreenWindowItem *it = &out->items[i];
-            it->win_id  = wbuf[i].win_id;
-            it->focused = wbuf[i].focused;
-            it->x       = (int16_t)wbuf[i].bounds.x;
-            it->y       = (int16_t)wbuf[i].bounds.y;
-            it->w       = (uint16_t)(wbuf[i].bounds.w > 0 ? wbuf[i].bounds.w : 0);
-            it->h       = (uint16_t)(wbuf[i].bounds.h > 0 ? wbuf[i].bounds.h : 0);
-            rosie_strlcpy(it->app_id, wbuf[i].app_id, sizeof(it->app_id));
-            rosie_strlcpy(it->title,  wbuf[i].title,  sizeof(it->title));
-        }
-    }
+    if (!la->universal_cap) la->universal_cap = rosie_linux_capture_create();
+    RosieLinuxCapture *ucap = la->universal_cap;
     pthread_mutex_unlock(&la->stream_cap_mu);
-    return true;
+
+    const RosieScreenCaptureBackend *be = rosie_linux_capture_backend(ucap);
+    return (be && be->list_windows) ? be->list_windows(be->ctx, out) : false;
 }
 
 const RosieScreenCaptureBackend *rosie_linux_agent_screen_capture_backend(RosieLinuxAgent *la) {
     if (!la) return NULL;
-    la->stream_cap_be.name         = "linux-wayland-retina-stream";
+    la->stream_cap_be.name         = "linux-universal-stream";
     la->stream_cap_be.capture_rgba = linux_stream_capture_rgba;
     la->stream_cap_be.list_windows = linux_stream_list_windows;
     la->stream_cap_be.ctx          = la;

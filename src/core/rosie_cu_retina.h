@@ -137,6 +137,8 @@ typedef struct {
                               int32_t *stride_out, bool *changed_out);
 } RosieCuRetinaBackend;
 
+const RosieCuRetinaBackend *rosie_cu_retina_backend(void);
+
 #ifdef __cplusplus
 }
 #endif

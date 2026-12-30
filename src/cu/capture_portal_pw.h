@@ -1,0 +1,42 @@
+/* Universal XDG Desktop Portal ScreenCast + PipeWire Push Video Capture (Linux).
+ *
+ * Works across GNOME Wayland, KDE Plasma 6 Wayland, Hyprland, Sway, Niri, COSMIC, and LXQt:
+ *   - Negotiates `org.freedesktop.portal.ScreenCast` via GDBus with `persist_mode = 2`
+ *     and persists `restore_token` (0600) so the OS consent dialog appears at most once.
+ *   - Streams damage-pushed video frames from PipeWire (`SPA_VIDEO_FORMAT_BGRx/BGRA/RGBx/RGBA`)
+ *     on a dedicated `pw_thread_loop` with zero polling overhead.
+ */
+#ifndef ROSIE_CU_CAPTURE_PORTAL_PW_H
+#define ROSIE_CU_CAPTURE_PORTAL_PW_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct RosiePortalPwCapture RosiePortalPwCapture;
+
+/* Fast (<200 ms) D-Bus probe for `org.freedesktop.portal.ScreenCast` availability. */
+bool rosie_portal_pw_available(void);
+
+/* Create and start a Portal + PipeWire capture session. Returns NULL if unavailable or cancelled. */
+RosiePortalPwCapture *rosie_portal_pw_capture_create(void);
+
+/* Copy the latest compositor-pushed RGBA8 frame (blocks up to `timeout_ms` only for the very first
+ * frame). Caller frees `*rgba_out` with `free()`. Returns false if the portal stream closed. */
+bool rosie_portal_pw_capture_grab(RosiePortalPwCapture *c,
+                                  uint32_t              timeout_ms,
+                                  uint8_t             **rgba_out,
+                                  int32_t              *w_out,
+                                  int32_t              *h_out,
+                                  int32_t              *stride_out);
+
+void rosie_portal_pw_capture_destroy(RosiePortalPwCapture *c);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ROSIE_CU_CAPTURE_PORTAL_PW_H */

@@ -83,7 +83,8 @@ ifeq ($(NEED_MTMD),1)
 endif
 
 ifeq ($(AUDIO_BACKEND),pipewire)
-  PKGS += libpipewire-0.3
+  PKGS         += libpipewire-0.3
+  EXTRA_CFLAGS += -DROSIE_HAS_PIPEWIRE=1
 endif
 ifeq ($(AUDIO_BACKEND),pulse)
   PKGS += libpulse-simple
@@ -313,6 +314,9 @@ SRCS := $(CORE_SRCS) \
         src/screen/screen_wayland.c \
         src/cu/retina_vk.c \
         src/cu/retina_wayland.c \
+        src/cu/capture_portal_pw.c \
+        src/cu/capture_x11.c \
+        src/cu/capture_linux.c \
         src/cu/cu_onnx_reid.c \
         src/cu/a11y_atspi.c \
         src/cu/ocr_onnx.c \
