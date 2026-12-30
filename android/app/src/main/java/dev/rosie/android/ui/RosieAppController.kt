@@ -5,10 +5,12 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.rosie.android.core.AgentStepEntry
 import dev.rosie.android.core.ComposerMode
 import dev.rosie.android.core.DesktopTab
 import dev.rosie.android.core.RosieNavStack
 import dev.rosie.android.core.RosieRoute
+import dev.rosie.android.core.ScreenPreset
 import dev.rosie.android.data.ChatSessionStore
 import dev.rosie.android.data.DbStatsSnap
 import dev.rosie.android.data.KgEdgeItem
@@ -80,6 +82,13 @@ data class RosieUiState(
     val composerMode: ComposerMode = ComposerMode.CHAT,
     val attachedVaultDoc: VaultCacheStore.VaultDoc? = null,
     val agentSnap: VwpProtocol.AgentSnapMsg = VwpProtocol.AgentSnapMsg(),
+    val agentStepLog: List<AgentStepEntry> = emptyList(),
+    val screenWindows: List<VwpProtocol.ScreenWindowItem> = emptyList(),
+    val activeScreenWinId: Long = 0L,
+    val isScreenStreaming: Boolean = false,
+    val screenPreset: ScreenPreset = ScreenPreset.AUTO,
+    val supportsLiveScreen: Boolean = false,
+    val supportsRemoteInput: Boolean = false,
     val pendingApproval: VwpProtocol.ApprovalReqMsg? = null,
     val lastRemoteDictation: String = "",
     val workflows: List<WorkflowStore.WorkflowItem> = emptyList(),
@@ -276,6 +285,8 @@ class RosieAppController(val hub: RosieSessionHub) {
             refresh()
         }
 
+        override fun onScreenStreamChanged() = refresh()
+
         override fun onToast(message: String) {
             showToast(message)
         }
@@ -316,6 +327,13 @@ class RosieAppController(val hub: RosieSessionHub) {
         composerMode = composerMode,
         attachedVaultDoc = attachedVaultDoc,
         agentSnap = hub.agentSnap,
+        agentStepLog = hub.agentStepLog,
+        screenWindows = hub.screenWindows,
+        activeScreenWinId = hub.activeScreenWinId,
+        isScreenStreaming = hub.isScreenStreaming,
+        screenPreset = hub.screenPreset,
+        supportsLiveScreen = hub.supportsLiveScreen,
+        supportsRemoteInput = hub.supportsRemoteInput,
         pendingApproval = hub.pendingApproval,
         lastRemoteDictation = hub.lastRemoteDictationText,
         workflows = hub.workflowStore.list(),

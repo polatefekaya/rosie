@@ -27,6 +27,10 @@ object VwpProtocol {
     const val CAP_AGENT: Int = 1 shl 6
     const val CAP_CHAT: Int = 1 shl 7
 
+    // Extended capability bitmask in HELLO.extCaps (byte 3, backward-compatible with VWP1.2)
+    const val EXT_CAP_SCREEN: Int = 1 shl 0
+    const val EXT_CAP_REMOTE_INPUT: Int = 1 shl 1
+
     // Satellite hardware capabilities (SAT_HELLO)
     const val SAT_CAP_MIC: Int = 1 shl 0
     const val SAT_CAP_SPEAKER: Int = 1 shl 1
@@ -80,6 +84,40 @@ object VwpProtocol {
     const val MSG_VAULT_RESP: Int = 0x22
     const val MSG_VAULT_BLOB_REQ: Int = 0x23
     const val MSG_VAULT_BLOB_RESP: Int = 0x24
+    const val MSG_SCREEN_CTRL: Int = 0x25
+    const val MSG_SCREEN_FRAME: Int = 0x26
+    const val MSG_SCREEN_ACK: Int = 0x27
+    const val MSG_REMOTE_INPUT: Int = 0x28
+    const val MSG_SCREEN_WINDOWS: Int = 0x29
+
+    // Screen control ops (mirrors VwpScreenCtrlOp)
+    const val SCTRL_START: Int = 1
+    const val SCTRL_STOP: Int = 2
+    const val SCTRL_KEYFRAME: Int = 3
+    const val SCTRL_CONFIG: Int = 4
+    const val SCTRL_LIST_WINDOWS: Int = 5
+    const val SCTRL_SELECT_WINDOW: Int = 6
+
+    // Screen frame flags & codecs
+    const val SFRAME_FLAG_KEYFRAME: Int = 1 shl 0
+    const val SFRAME_FLAG_DELTA: Int = 1 shl 1
+    const val SFRAME_FLAG_HAS_CURSOR: Int = 1 shl 2
+    const val SFRAME_FLAG_PRIVACY_MASK: Int = 1 shl 3
+    const val SCODEC_JPEG: Int = 1
+
+    // Direct remote input kinds (mirrors VwpRemoteInputKind)
+    const val RINPUT_MOVE: Int = 1
+    const val RINPUT_CLICK: Int = 2
+    const val RINPUT_DBLCLICK: Int = 3
+    const val RINPUT_RIGHTCLICK: Int = 4
+    const val RINPUT_DRAG: Int = 5
+    const val RINPUT_SCROLL: Int = 6
+    const val RINPUT_TYPE_UTF8: Int = 7
+    const val RINPUT_KEY_COMBO: Int = 8
+    const val RINPUT_FOCUS_WIN: Int = 9
+    const val RINPUT_RELEASE_ALL: Int = 10
+
+    const val SCREEN_MAX_WINDOWS: Int = 32
 
     // Vault binary blob ops (mirrors VwpVaultBlobOp in rosie_vwp.h)
     const val VBLOB_PUT_INIT: Int = 1
@@ -212,8 +250,10 @@ object VwpProtocol {
         val primaryLang: String,
         val secondaryLang: String,
         val activeLang: String,
+        val extCaps: Int = 0,
     ) {
         fun hasCap(cap: Int): Boolean = (caps and cap) != 0
+        fun hasExtCap(cap: Int): Boolean = (extCaps and cap) != 0
     }
 
     data class StartParams(
@@ -391,6 +431,70 @@ object VwpProtocol {
         val totalSize: Long = 0L,
         val metaJson: String = "",
         val data: ByteArray = ByteArray(0),
+    )
+
+    data class ScreenCtrlMsg(
+        val op: Int,
+        val targetFps: Int = 24,
+        val quality: Int = 72,
+        val flags: Int = 1,
+        val maxDim: Int = 1280,
+        val winId: Long = 0L,
+    )
+
+    data class ScreenFrameMsg(
+        val frameSeq: Int,
+        val flags: Int,
+        val codec: Int,
+        val srcW: Int,
+        val srcH: Int,
+        val streamW: Int,
+        val streamH: Int,
+        val rectX: Int,
+        val rectY: Int,
+        val rectW: Int,
+        val rectH: Int,
+        val cursorX: Int,
+        val cursorY: Int,
+        val captureTsUs: Long,
+        val encodeUs: Int,
+        val data: ByteArray,
+    ) {
+        val isKeyframe: Boolean get() = (flags and SFRAME_FLAG_KEYFRAME) != 0
+        val isDelta: Boolean get() = (flags and SFRAME_FLAG_DELTA) != 0
+        val hasCursor: Boolean get() = (flags and SFRAME_FLAG_HAS_CURSOR) != 0
+    }
+
+    data class ScreenAckMsg(
+        val ackedSeq: Int,
+        val decodeUs: Int,
+        val suggestedFps: Int = 0,
+        val flags: Int = 0,
+    )
+
+    data class RemoteInputMsg(
+        val reqId: Int,
+        val kind: Int,
+        val button: Int = 1,
+        val xNorm: Int = 0,
+        val yNorm: Int = 0,
+        val x2Norm: Int = 0,
+        val y2Norm: Int = 0,
+        val dx: Int = 0,
+        val dy: Int = 0,
+        val winId: Long = 0L,
+        val text: String = "",
+    )
+
+    data class ScreenWindowItem(
+        val winId: Long,
+        val focused: Boolean,
+        val x: Int,
+        val y: Int,
+        val w: Int,
+        val h: Int,
+        val appId: String,
+        val title: String,
     )
 
     private fun utf8(s: String?): ByteArray = (s ?: "").toByteArray(StandardCharsets.UTF_8)
@@ -727,6 +831,90 @@ object VwpProtocol {
         return bb.array()
     }
 
+    fun encodeScreenCtrl(seq: Int, m: ScreenCtrlMsg): ByteArray {
+        val bb = alloc(MSG_SCREEN_CTRL, 0, seq, 14)
+        bb.put(m.op.toByte())
+        bb.put(m.targetFps.toByte())
+        bb.put(m.quality.toByte())
+        bb.put(m.flags.toByte())
+        bb.putShort(m.maxDim.toShort())
+        bb.putLong(m.winId)
+        return bb.array()
+    }
+
+    fun encodeScreenFrame(seq: Int, m: ScreenFrameMsg): ByteArray {
+        val db = m.data
+        val bb = alloc(MSG_SCREEN_FRAME, 0, seq, 42 + db.size)
+        bb.putInt(m.frameSeq)
+        bb.put(m.flags.toByte())
+        bb.put(m.codec.toByte())
+        bb.putShort(m.srcW.toShort())
+        bb.putShort(m.srcH.toShort())
+        bb.putShort(m.streamW.toShort())
+        bb.putShort(m.streamH.toShort())
+        bb.putShort(m.rectX.toShort())
+        bb.putShort(m.rectY.toShort())
+        bb.putShort(m.rectW.toShort())
+        bb.putShort(m.rectH.toShort())
+        bb.putShort(m.cursorX.toShort())
+        bb.putShort(m.cursorY.toShort())
+        bb.putLong(m.captureTsUs)
+        bb.putInt(m.encodeUs)
+        bb.putInt(db.size)
+        if (db.isNotEmpty()) bb.put(db)
+        return bb.array()
+    }
+
+    fun encodeScreenAck(seq: Int, m: ScreenAckMsg): ByteArray {
+        val bb = alloc(MSG_SCREEN_ACK, 0, seq, 10)
+        bb.putInt(m.ackedSeq)
+        bb.putInt(m.decodeUs)
+        bb.put(m.suggestedFps.toByte())
+        bb.put(m.flags.toByte())
+        return bb.array()
+    }
+
+    fun encodeRemoteInput(seq: Int, m: RemoteInputMsg): ByteArray {
+        val tb = utf8Max(m.text, 255)
+        val bb = alloc(MSG_REMOTE_INPUT, 0, seq, 28 + tb.size)
+        bb.putInt(m.reqId)
+        bb.put(m.kind.toByte())
+        bb.put(m.button.toByte())
+        bb.putShort(m.xNorm.coerceIn(0, 10000).toShort())
+        bb.putShort(m.yNorm.coerceIn(0, 10000).toShort())
+        bb.putShort(m.x2Norm.coerceIn(0, 10000).toShort())
+        bb.putShort(m.y2Norm.coerceIn(0, 10000).toShort())
+        bb.putShort(m.dx.coerceIn(-32768, 32767).toShort())
+        bb.putShort(m.dy.coerceIn(-32768, 32767).toShort())
+        bb.putLong(m.winId)
+        bb.putShort(tb.size.toShort()).put(tb)
+        return bb.array()
+    }
+
+    fun encodeScreenWindows(seq: Int, items: List<ScreenWindowItem>): ByteArray {
+        val list = items.take(SCREEN_MAX_WINDOWS)
+        val encoded = list.map { Pair(utf8Max(it.appId, 63), utf8Max(it.title, 127)) }
+        var total = 2
+        for (i in list.indices) {
+            total += 8 + 1 + 2 + 2 + 2 + 2 + 1 + encoded[i].first.size + 1 + encoded[i].second.size
+        }
+        val bb = alloc(MSG_SCREEN_WINDOWS, 0, seq, total)
+        bb.putShort(list.size.toShort())
+        for (i in list.indices) {
+            val it = list[i]
+            val (ab, tb) = encoded[i]
+            bb.putLong(it.winId)
+            bb.put((if (it.focused) 1 else 0).toByte())
+            bb.putShort(it.x.toShort())
+            bb.putShort(it.y.toShort())
+            bb.putShort(it.w.toShort())
+            bb.putShort(it.h.toShort())
+            bb.put(ab.size.toByte()).put(ab)
+            bb.put(tb.size.toByte()).put(tb)
+        }
+        return bb.array()
+    }
+
     // ---------- Decoders (bounds-checked, never throw on malformed frames) ----------
 
     fun decodeHeader(frame: ByteArray): Header? {
@@ -787,12 +975,12 @@ object VwpProtocol {
         val status = bb.get().toInt() and 0xFF
         val caps = bb.get().toInt() and 0xFF
         val cleanup = bb.get().toInt() and 0xFF
-        bb.get() // reserved
+        val extCaps = bb.get().toInt() and 0xFF
         val model = readStrU16(bb) ?: return null
         val prim = readStrU8(bb) ?: return null
         val sec = readStrU8(bb) ?: return null
         val active = readStrU8(bb) ?: return null
-        return HelloMsg(status, caps, cleanup, model, prim, sec, active)
+        return HelloMsg(status, caps, cleanup, model, prim, sec, active, extCaps)
     }
 
     fun decodePreview(frame: ByteArray): PreviewMsg? {
@@ -1084,5 +1272,104 @@ object VwpProtocol {
         val meta = readStrU16(bb) ?: return null
         val data = readBytesU32(bb) ?: return null
         return VaultBlobRespMsg(reqId, op, ok, offset, totalSize, meta, data)
+    }
+
+    fun decodeScreenCtrl(frame: ByteArray): ScreenCtrlMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 14) return null
+        val op = bb.get().toInt() and 0xFF
+        val fps = bb.get().toInt() and 0xFF
+        val qual = bb.get().toInt() and 0xFF
+        val flags = bb.get().toInt() and 0xFF
+        val maxDim = bb.short.toInt() and 0xFFFF
+        val winId = bb.long
+        return ScreenCtrlMsg(op, fps, qual, flags, maxDim, winId)
+    }
+
+    fun decodeScreenFrame(frame: ByteArray): ScreenFrameMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 42) return null
+        val fseq = bb.int
+        val flags = bb.get().toInt() and 0xFF
+        val codec = bb.get().toInt() and 0xFF
+        val srcW = bb.short.toInt() and 0xFFFF
+        val srcH = bb.short.toInt() and 0xFFFF
+        val streamW = bb.short.toInt() and 0xFFFF
+        val streamH = bb.short.toInt() and 0xFFFF
+        val rectX = bb.short.toInt() and 0xFFFF
+        val rectY = bb.short.toInt() and 0xFFFF
+        val rectW = bb.short.toInt() and 0xFFFF
+        val rectH = bb.short.toInt() and 0xFFFF
+        val cursorX = bb.short.toInt() and 0xFFFF
+        val cursorY = bb.short.toInt() and 0xFFFF
+        val capTs = bb.long
+        val encUs = bb.int
+        val data = readBytesU32(bb) ?: return null
+        return ScreenFrameMsg(
+            frameSeq = fseq,
+            flags = flags,
+            codec = codec,
+            srcW = srcW,
+            srcH = srcH,
+            streamW = streamW,
+            streamH = streamH,
+            rectX = rectX,
+            rectY = rectY,
+            rectW = rectW,
+            rectH = rectH,
+            cursorX = cursorX,
+            cursorY = cursorY,
+            captureTsUs = capTs,
+            encodeUs = encUs,
+            data = data,
+        )
+    }
+
+    fun decodeScreenAck(frame: ByteArray): ScreenAckMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 10) return null
+        val ackSeq = bb.int
+        val decUs = bb.int
+        val fps = bb.get().toInt() and 0xFF
+        val flags = bb.get().toInt() and 0xFF
+        return ScreenAckMsg(ackSeq, decUs, fps, flags)
+    }
+
+    fun decodeRemoteInput(frame: ByteArray): RemoteInputMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 28) return null
+        val reqId = bb.int
+        val kind = bb.get().toInt() and 0xFF
+        val button = bb.get().toInt() and 0xFF
+        val xNorm = bb.short.toInt() and 0xFFFF
+        val yNorm = bb.short.toInt() and 0xFFFF
+        val x2Norm = bb.short.toInt() and 0xFFFF
+        val y2Norm = bb.short.toInt() and 0xFFFF
+        val dx = bb.short.toInt()
+        val dy = bb.short.toInt()
+        val winId = bb.long
+        val text = readStrU16(bb) ?: return null
+        return RemoteInputMsg(reqId, kind, button, xNorm, yNorm, x2Norm, y2Norm, dx, dy, winId, text)
+    }
+
+    fun decodeScreenWindows(frame: ByteArray): List<ScreenWindowItem>? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 2) return null
+        val count = bb.short.toInt() and 0xFFFF
+        if (count > SCREEN_MAX_WINDOWS) return null
+        val list = ArrayList<ScreenWindowItem>(count)
+        for (i in 0 until count) {
+            if (bb.remaining() < 17) return null
+            val winId = bb.long
+            val focused = (bb.get().toInt() and 0xFF) != 0
+            val x = bb.short.toInt()
+            val y = bb.short.toInt()
+            val w = bb.short.toInt() and 0xFFFF
+            val h = bb.short.toInt() and 0xFFFF
+            val appId = readStrU8(bb) ?: return null
+            val title = readStrU8(bb) ?: return null
+            list.add(ScreenWindowItem(winId, focused, x, y, w, h, appId, title))
+        }
+        return list
     }
 }

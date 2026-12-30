@@ -5,6 +5,9 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import dev.rosie.android.core.AgentStepEntry
+import dev.rosie.android.core.RemoteInputMath
+import dev.rosie.android.core.ScreenPreset
 import dev.rosie.android.data.ChatSessionStore
 import dev.rosie.android.data.CompanionSyncParser
 import dev.rosie.android.data.DbStatsSnap
@@ -18,6 +21,7 @@ import dev.rosie.android.data.MemoryEpisodeItem
 import dev.rosie.android.data.MemoryFactItem
 import dev.rosie.android.data.ModelRegistrySnap
 import dev.rosie.android.data.PrefsBacking
+import dev.rosie.android.data.ScreenStreamCompositor
 import dev.rosie.android.data.ServerSettingsSnap
 import dev.rosie.android.data.SmartHomeStore
 import dev.rosie.android.data.UnifiedSearchHit
@@ -82,6 +86,7 @@ class RosieSessionHub(context: Context) {
         fun onPendingUploadsChanged() {}
         fun onVaultDownloadReady(file: File, mime: String, title: String) {}
         fun onUnifiedSearchResults(hits: List<UnifiedSearchHit>) {}
+        fun onScreenStreamChanged() {}
         fun onToast(message: String) {}
     }
 
@@ -162,6 +167,16 @@ class RosieSessionHub(context: Context) {
 
     var agentSnap: VwpProtocol.AgentSnapMsg = VwpProtocol.AgentSnapMsg()
         private set
+    var agentStepLog: List<AgentStepEntry> = emptyList()
+        private set
+    var screenWindows: List<VwpProtocol.ScreenWindowItem> = emptyList()
+        private set
+    var activeScreenWinId: Long = 0L
+        private set
+    var isScreenStreaming: Boolean = false
+        private set
+    var screenPreset: ScreenPreset = ScreenPreset.AUTO
+        private set
     var chatSnap: VwpProtocol.ChatSnapMsg = VwpProtocol.ChatSnapMsg()
         private set
     var pendingApproval: VwpProtocol.ApprovalReqMsg? = null
@@ -207,6 +222,19 @@ class RosieSessionHub(context: Context) {
             for (o in observers) o.onAudioFrame(target)
         }
     }
+
+    val screenCompositor = ScreenStreamCompositor(
+        onAck = { frameSeq, decodeUs, requestKeyframe ->
+            if (connected) {
+                client.sendScreenAck(
+                    ackedSeq = frameSeq,
+                    decodeUs = decodeUs,
+                    suggestedFps = screenPreset.targetFps,
+                    requestKeyframe = requestKeyframe,
+                )
+            }
+        },
+    )
 
     val ttsPlayer = RosieTtsPlayer(
         onSpeakingChanged = { speaking ->
@@ -256,6 +284,11 @@ class RosieSessionHub(context: Context) {
                     chatInFlight = false
                     clearStreamingReply()
                     clearLivePreview()
+                    if (isScreenStreaming) {
+                        isScreenStreaming = false
+                        screenCompositor.setActive(false)
+                        for (o in observers) o.onScreenStreamChanged()
+                    }
                     vaultTransfer.onDisconnected()
                     if (gameModePaused) setMascot(MascotState.PAUSED, "Game mode")
                     else if (cfg.isConfigured) setMascot(MascotState.IDLE, "Offline")
@@ -407,6 +440,18 @@ class RosieSessionHub(context: Context) {
         override fun onAgentSnap(msg: VwpProtocol.AgentSnapMsg) {
             mainHandler.post {
                 agentSnap = msg
+                val line = msg.statusLine.ifBlank { msg.promptText.ifBlank { msg.lastNotice } }
+                if (line.isNotBlank() && msg.state != VwpProtocol.AGENT_IDLE) {
+                    agentStepLog = RemoteInputMath.appendStepLog(
+                        existing = agentStepLog,
+                        state = msg.state,
+                        step = msg.step,
+                        maxSteps = msg.maxSteps,
+                        channel = msg.channel,
+                        statusLine = line,
+                        nowMs = System.currentTimeMillis(),
+                    )
+                }
                 for (o in observers) o.onAgentSnapChanged(msg)
             }
         }
@@ -521,6 +566,17 @@ class RosieSessionHub(context: Context) {
 
         override fun onVaultBlobResp(msg: VwpProtocol.VaultBlobRespMsg) {
             vaultTransfer.handleBlobResp(msg)
+        }
+
+        override fun onScreenFrame(msg: VwpProtocol.ScreenFrameMsg) {
+            screenCompositor.onIncomingFrame(msg)
+        }
+
+        override fun onScreenWindows(items: List<VwpProtocol.ScreenWindowItem>) {
+            mainHandler.post {
+                screenWindows = items
+                for (o in observers) o.onScreenStreamChanged()
+            }
         }
 
         override fun onError(code: Int, message: String) {
@@ -1103,6 +1159,170 @@ class RosieSessionHub(context: Context) {
         }
     }
 
+    // ---------- Live Screen Sharing & Direct Remote Input (VWP1.3) ----------
+
+    val supportsLiveScreen: Boolean
+        get() = lastHello?.hasExtCap(VwpProtocol.EXT_CAP_SCREEN) == true
+
+    val supportsRemoteInput: Boolean
+        get() = lastHello?.hasExtCap(VwpProtocol.EXT_CAP_REMOTE_INPUT) == true
+
+    fun startScreenStream(preset: ScreenPreset = screenPreset, winId: Long = activeScreenWinId): Boolean {
+        screenPreset = preset
+        activeScreenWinId = winId
+        if (!connected) {
+            isScreenStreaming = false
+            screenCompositor.setActive(false)
+            for (o in observers) o.onScreenStreamChanged()
+            return false
+        }
+        screenCompositor.setActive(true)
+        isScreenStreaming = true
+        val ok = client.sendScreenCtrl(
+            op = VwpProtocol.SCTRL_START,
+            targetFps = preset.targetFps,
+            quality = preset.quality,
+            flags = if (preset.autoQuality) 1 else 0,
+            maxDim = preset.maxDim,
+            winId = winId,
+        )
+        if (ok) {
+            client.sendScreenCtrl(op = VwpProtocol.SCTRL_LIST_WINDOWS)
+        } else {
+            isScreenStreaming = false
+            screenCompositor.setActive(false)
+        }
+        for (o in observers) o.onScreenStreamChanged()
+        return ok
+    }
+
+    fun stopScreenStream() {
+        val wasStreaming = isScreenStreaming
+        isScreenStreaming = false
+        screenCompositor.setActive(false)
+        if (connected && wasStreaming) {
+            client.sendScreenCtrl(op = VwpProtocol.SCTRL_STOP)
+            client.sendRemoteInput(kind = VwpProtocol.RINPUT_RELEASE_ALL)
+        }
+        for (o in observers) o.onScreenStreamChanged()
+    }
+
+    fun updateScreenPreset(preset: ScreenPreset) {
+        screenPreset = preset
+        if (connected && isScreenStreaming) {
+            client.sendScreenCtrl(
+                op = VwpProtocol.SCTRL_CONFIG,
+                targetFps = preset.targetFps,
+                quality = preset.quality,
+                flags = if (preset.autoQuality) 1 else 0,
+                maxDim = preset.maxDim,
+                winId = activeScreenWinId,
+            )
+            client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
+        }
+        for (o in observers) o.onScreenStreamChanged()
+    }
+
+    fun selectScreenWindow(winId: Long) {
+        activeScreenWinId = winId
+        if (connected && isScreenStreaming) {
+            client.sendScreenCtrl(
+                op = VwpProtocol.SCTRL_SELECT_WINDOW,
+                targetFps = screenPreset.targetFps,
+                quality = screenPreset.quality,
+                flags = if (screenPreset.autoQuality) 1 else 0,
+                maxDim = screenPreset.maxDim,
+                winId = winId,
+            )
+        }
+        for (o in observers) o.onScreenStreamChanged()
+    }
+
+    fun requestScreenWindows(): Boolean {
+        if (!connected) return false
+        return client.sendScreenCtrl(op = VwpProtocol.SCTRL_LIST_WINDOWS)
+    }
+
+    fun requestScreenKeyframe(): Boolean {
+        if (!connected || !isScreenStreaming) return false
+        return client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
+    }
+
+    fun sendRemoteMove(xNorm: Int, yNorm: Int): Boolean =
+        connected && client.sendRemoteInput(
+            kind = VwpProtocol.RINPUT_MOVE,
+            xNorm = xNorm.coerceIn(0, 10000),
+            yNorm = yNorm.coerceIn(0, 10000),
+        ) > 0
+
+    fun sendRemoteClick(xNorm: Int, yNorm: Int, button: Int = 1): Boolean =
+        connected && client.sendRemoteInput(
+            kind = VwpProtocol.RINPUT_CLICK,
+            button = button,
+            xNorm = xNorm.coerceIn(0, 10000),
+            yNorm = yNorm.coerceIn(0, 10000),
+        ) > 0
+
+    fun sendRemoteDoubleClick(xNorm: Int, yNorm: Int): Boolean =
+        connected && client.sendRemoteInput(
+            kind = VwpProtocol.RINPUT_DBLCLICK,
+            button = 1,
+            xNorm = xNorm.coerceIn(0, 10000),
+            yNorm = yNorm.coerceIn(0, 10000),
+        ) > 0
+
+    fun sendRemoteRightClick(xNorm: Int, yNorm: Int): Boolean =
+        connected && client.sendRemoteInput(
+            kind = VwpProtocol.RINPUT_RIGHTCLICK,
+            button = 3,
+            xNorm = xNorm.coerceIn(0, 10000),
+            yNorm = yNorm.coerceIn(0, 10000),
+        ) > 0
+
+    fun sendRemoteDrag(x1Norm: Int, y1Norm: Int, x2Norm: Int, y2Norm: Int, button: Int = 1): Boolean =
+        connected && client.sendRemoteInput(
+            kind = VwpProtocol.RINPUT_DRAG,
+            button = button,
+            xNorm = x1Norm.coerceIn(0, 10000),
+            yNorm = y1Norm.coerceIn(0, 10000),
+            x2Norm = x2Norm.coerceIn(0, 10000),
+            y2Norm = y2Norm.coerceIn(0, 10000),
+        ) > 0
+
+    fun sendRemoteScroll(xNorm: Int, yNorm: Int, dx: Int, dy: Int): Boolean =
+        connected && client.sendRemoteInput(
+            kind = VwpProtocol.RINPUT_SCROLL,
+            xNorm = xNorm.coerceIn(0, 10000),
+            yNorm = yNorm.coerceIn(0, 10000),
+            dx = dx,
+            dy = dy,
+        ) > 0
+
+    fun sendRemoteTypeText(text: String): Boolean {
+        if (!connected || text.isEmpty()) return false
+        return client.sendRemoteInput(kind = VwpProtocol.RINPUT_TYPE_UTF8, text = text) > 0
+    }
+
+    fun sendRemoteKeyCombo(combo: String): Boolean {
+        val c = combo.trim()
+        if (!connected || c.isEmpty()) return false
+        return client.sendRemoteInput(kind = VwpProtocol.RINPUT_KEY_COMBO, text = c) > 0
+    }
+
+    fun focusDesktopWindow(winId: Long, titleHint: String = ""): Boolean {
+        if (!connected) return false
+        return client.sendRemoteInput(
+            kind = VwpProtocol.RINPUT_FOCUS_WIN,
+            winId = winId,
+            text = titleHint,
+        ) > 0
+    }
+
+    fun clearAgentStepLog() {
+        agentStepLog = emptyList()
+        for (o in observers) o.onAgentSnapChanged(agentSnap)
+    }
+
     // ---------- Agent, Approval, Vault, Server Controls ----------
 
     fun sendAgentCommand(cmd: String, arg: String = ""): Boolean =
@@ -1296,6 +1516,8 @@ class RosieSessionHub(context: Context) {
     }
 
     fun shutdown() {
+        stopScreenStream()
+        screenCompositor.close()
         stopMicCapture(cancel = true)
         ttsPlayer.release()
         vaultTransfer.shutdown()

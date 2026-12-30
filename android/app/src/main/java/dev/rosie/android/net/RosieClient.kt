@@ -43,6 +43,8 @@ class RosieClient(
         fun onApprovalReq(msg: VwpProtocol.ApprovalReqMsg) {}
         fun onVaultResp(msg: VwpProtocol.VaultRespMsg) {}
         fun onVaultBlobResp(msg: VwpProtocol.VaultBlobRespMsg) {}
+        fun onScreenFrame(msg: VwpProtocol.ScreenFrameMsg) {}
+        fun onScreenWindows(items: List<VwpProtocol.ScreenWindowItem>) {}
     }
 
     data class ProbeResult(
@@ -318,6 +320,14 @@ class RosieClient(
             VwpProtocol.MSG_VAULT_BLOB_RESP -> {
                 VwpProtocol.decodeVaultBlobResp(frame)?.let { msg -> for (l in listeners) l.onVaultBlobResp(msg) }
             }
+
+            VwpProtocol.MSG_SCREEN_FRAME -> {
+                VwpProtocol.decodeScreenFrame(frame)?.let { msg -> for (l in listeners) l.onScreenFrame(msg) }
+            }
+
+            VwpProtocol.MSG_SCREEN_WINDOWS -> {
+                VwpProtocol.decodeScreenWindows(frame)?.let { items -> for (l in listeners) l.onScreenWindows(items) }
+            }
         }
     }
 
@@ -512,6 +522,78 @@ class RosieClient(
                 totalSize = totalSize,
                 metaJson = metaJson,
                 data = data,
+            ),
+        )
+        return if (sendRaw(frame)) id else 0
+    }
+
+    fun sendScreenCtrl(
+        op: Int,
+        targetFps: Int = 24,
+        quality: Int = 72,
+        flags: Int = 1,
+        maxDim: Int = 1280,
+        winId: Long = 0L,
+    ): Boolean {
+        val frame = VwpProtocol.encodeScreenCtrl(
+            seqGen.incrementAndGet(),
+            VwpProtocol.ScreenCtrlMsg(
+                op = op,
+                targetFps = targetFps,
+                quality = quality,
+                flags = flags,
+                maxDim = maxDim,
+                winId = winId,
+            ),
+        )
+        return sendRaw(frame)
+    }
+
+    fun sendScreenAck(
+        ackedSeq: Int,
+        decodeUs: Int,
+        suggestedFps: Int = 0,
+        requestKeyframe: Boolean = false,
+    ): Boolean {
+        val frame = VwpProtocol.encodeScreenAck(
+            seqGen.incrementAndGet(),
+            VwpProtocol.ScreenAckMsg(
+                ackedSeq = ackedSeq,
+                decodeUs = decodeUs,
+                suggestedFps = suggestedFps,
+                flags = if (requestKeyframe) 1 else 0,
+            ),
+        )
+        return sendRaw(frame)
+    }
+
+    fun sendRemoteInput(
+        kind: Int,
+        button: Int = 1,
+        xNorm: Int = 0,
+        yNorm: Int = 0,
+        x2Norm: Int = 0,
+        y2Norm: Int = 0,
+        dx: Int = 0,
+        dy: Int = 0,
+        winId: Long = 0L,
+        text: String = "",
+    ): Int {
+        val id = reqIdGen.incrementAndGet()
+        val frame = VwpProtocol.encodeRemoteInput(
+            seqGen.incrementAndGet(),
+            VwpProtocol.RemoteInputMsg(
+                reqId = id,
+                kind = kind,
+                button = button,
+                xNorm = xNorm,
+                yNorm = yNorm,
+                x2Norm = x2Norm,
+                y2Norm = y2Norm,
+                dx = dx,
+                dy = dy,
+                winId = winId,
+                text = text,
             ),
         )
         return if (sendRaw(frame)) id else 0
