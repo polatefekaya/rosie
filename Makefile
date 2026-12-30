@@ -244,6 +244,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_workflow.c \
              src/core/rosie_workflow_builder.c \
              src/core/rosie_platform_parse.c \
+             src/core/rosie_keymap.c \
              src/core/rosie_pqc.c \
              src/core/rosie_pq_session.c \
              src/core/rosie_authz.c \
@@ -321,6 +322,8 @@ SRCS := $(CORE_SRCS) \
         src/cu/a11y_atspi.c \
         src/cu/ocr_onnx.c \
         src/cu/input_wayland.c \
+        src/cu/input_portal.c \
+        src/cu/input_x11.c \
         src/cu/cortex_llm.c \
         src/cu/cu_tools_linux.c \
         src/cu/vision_specialist.c \

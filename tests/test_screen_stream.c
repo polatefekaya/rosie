@@ -7,6 +7,7 @@
  */
 #include "core/rosie_base.h"
 #include "core/rosie_jpeg.h"
+#include "core/rosie_keymap.h"
 #include "core/rosie_screen_stream.h"
 #include "core/rosie_server.h"
 #include "core/rosie_tls.h"
@@ -868,8 +869,42 @@ static void test_udp_aead_crypto_replay_and_frag(void) {
     rosie_screen_stream_clear(&ust);
 }
 
+static void test_universal_keymap(void) {
+    ASSERT_EQ_INT(rosie_keymap_name_to_keysym("Return"), 0xFF0D);
+    ASSERT_EQ_INT(rosie_keymap_name_to_keysym("enter"), 0xFF0D);
+    ASSERT_EQ_INT(rosie_keymap_name_to_keysym("Escape"), 0xFF1B);
+    ASSERT_EQ_INT(rosie_keymap_name_to_keysym("BackSpace"), 0xFF08);
+    ASSERT_EQ_INT(rosie_keymap_name_to_keysym("Tab"), 0xFF09);
+    ASSERT_EQ_INT(rosie_keymap_name_to_keysym("Super"), ROSIE_KEYSYM_SUPER_L);
+    ASSERT_EQ_INT(rosie_keymap_name_to_keysym("F12"), 0xFFC9);
+    ASSERT_EQ_INT(rosie_keymap_name_to_keysym("a"), 'a');
+    ASSERT_EQ_INT(rosie_keymap_name_to_keysym("Z"), 'Z');
+    ASSERT_EQ_INT(rosie_keymap_name_to_keysym(""), 0);
+
+    /* UTF-8 decoding + X11 Unicode KeySym mapping (Turkish ğ = U+011F, emoji 🚀 = U+1F680) */
+    const char *utf = "A\xC4\x9F\xF0\x9F\x9A\x80\n";
+    uint32_t cp0 = rosie_keymap_next_utf8(&utf);
+    uint32_t cp1 = rosie_keymap_next_utf8(&utf);
+    uint32_t cp2 = rosie_keymap_next_utf8(&utf);
+    uint32_t cp3 = rosie_keymap_next_utf8(&utf);
+    ASSERT_EQ_INT(cp0, 'A');
+    ASSERT_EQ_INT(cp1, 0x011F);
+    ASSERT_EQ_INT(cp2, 0x1F680);
+    ASSERT_EQ_INT(cp3, '\n');
+    ASSERT_EQ_INT(rosie_keymap_next_utf8(&utf), 0);
+    ASSERT_EQ_INT(rosie_keymap_codepoint_to_keysym(cp0), 'A');
+    ASSERT_TRUE(rosie_keymap_codepoint_to_keysym(cp1) == (0x01000000u | 0x011Fu));
+    ASSERT_TRUE(rosie_keymap_codepoint_to_keysym(cp2) == (0x01000000u | 0x1F680u));
+    ASSERT_EQ_INT(rosie_keymap_codepoint_to_keysym(cp3), 0xFF0D);
+
+    ASSERT_EQ_INT(rosie_keymap_button_to_evdev(1), ROSIE_EVDEV_BTN_LEFT);
+    ASSERT_EQ_INT(rosie_keymap_button_to_evdev(2), ROSIE_EVDEV_BTN_MIDDLE);
+    ASSERT_EQ_INT(rosie_keymap_button_to_evdev(3), ROSIE_EVDEV_BTN_RIGHT);
+}
+
 int main(void) {
-    printf("=== Rosie Slice 4/5 Screen Codec, VWP1.4, Hardware AV1/HEVC/H.264 & TLS 1.3 E2E Suite ===\n");
+    printf("=== Rosie Slice 4/5/6 Screen Codec, Keymap, VWP1.4, Hardware AV1/HEVC/H.264 & TLS 1.3 E2E Suite ===\n");
+    test_universal_keymap();
     test_jpeg_codec_and_downscaler();
     test_vwp13_wire_and_fuzz();
     test_vwp14_frames_and_negotiation();

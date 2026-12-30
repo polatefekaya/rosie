@@ -11,6 +11,8 @@
 #include "core/rosie_cu_exec.h"
 #include "core/rosie_base.h"
 #include "core/rosie_platform_parse.h"
+#include "cu/input_portal.h"
+#include "cu/input_x11.h"
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 
 #include <glib.h>
@@ -275,21 +277,51 @@ static void x11_release_all(void) {
     (void)spawn_sync_quiet(argv);
 }
 
+static bool input_force_portal(void) {
+    const char *env = getenv("ROSIE_INPUT_BACKEND");
+    return env && strcmp(env, "portal") == 0;
+}
+
 static bool wl_click(int32_t x, int32_t y, int button, bool double_click) {
-    if (vox_compositor_is_x11()) return x11_click(x, y, button, double_click);
+    if (vox_compositor_is_x11()) {
+        if (rosie_input_x11_click(x, y, button, double_click)) return true;
+        return x11_click(x, y, button, double_click);
+    }
+    if (input_force_portal()) {
+        if (!rosie_input_portal_move_abs((double)x, (double)y)) return false;
+        if (button == 0) return true;
+        int n = double_click ? 2 : 1;
+        for (int i = 0; i < n; i++) {
+            (void)rosie_input_portal_button(button, true);
+            rosie_sleep_ms(16);
+            (void)rosie_input_portal_button(button, false);
+            if (i + 1 < n) rosie_sleep_ms(40);
+        }
+        return true;
+    }
     pthread_mutex_lock(&g_vp_mu);
     bool has_vp = vp_ensure_locked();
     vp_move_cursor_locked(x, y);
 
     /* button == 0 means hover-only (used by Toolbelt's `hover_probe`!) */
     if (button == 0) {
+        bool ok_hover = has_vp;
         pthread_mutex_unlock(&g_vp_mu);
-        return true;
+        return ok_hover ? true : rosie_input_portal_move_abs((double)x, (double)y);
     }
 
     if (!has_vp || !g_vp.vp) {
         pthread_mutex_unlock(&g_vp_mu);
-        return false;
+        /* GNOME / KDE Plasma 6 Wayland fallback: universal XDG RemoteDesktop Portal! */
+        if (!rosie_input_portal_move_abs((double)x, (double)y)) return false;
+        int n = double_click ? 2 : 1;
+        for (int i = 0; i < n; i++) {
+            (void)rosie_input_portal_button(button, true);
+            rosie_sleep_ms(16);
+            (void)rosie_input_portal_button(button, false);
+            if (i + 1 < n) rosie_sleep_ms(40);
+        }
+        return true;
     }
 
     uint32_t code = BTN_LEFT;
@@ -378,13 +410,21 @@ static bool wl_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, uint32_t dur
 }
 
 static bool wl_scroll(int32_t x, int32_t y, int32_t dx, int32_t dy) {
-    if (vox_compositor_is_x11()) return x11_scroll(x, y, dx, dy);
+    if (vox_compositor_is_x11()) {
+        if (rosie_input_x11_scroll(x, y, dx, dy)) return true;
+        return x11_scroll(x, y, dx, dy);
+    }
+    if (input_force_portal()) {
+        (void)rosie_input_portal_move_abs((double)x, (double)y);
+        return rosie_input_portal_scroll(dx, dy);
+    }
     pthread_mutex_lock(&g_vp_mu);
     bool has_vp = vp_ensure_locked();
     vp_move_cursor_locked(x, y);
     if (!has_vp || !g_vp.vp) {
         pthread_mutex_unlock(&g_vp_mu);
-        return false;
+        (void)rosie_input_portal_move_abs((double)x, (double)y);
+        return rosie_input_portal_scroll(dx, dy);
     }
 
     rosie_sleep_ms(10);
@@ -419,16 +459,25 @@ static bool wl_scroll(int32_t x, int32_t y, int32_t dx, int32_t dy) {
 
 static bool wl_type_utf8(const char *text) {
     if (!text || !*text) return true;
-    if (vox_compositor_is_x11()) return x11_type_utf8(text);
+    if (vox_compositor_is_x11()) {
+        if (rosie_input_x11_type_utf8(text)) return true;
+        return x11_type_utf8(text);
+    }
+    if (input_force_portal()) return rosie_input_portal_type_utf8(text);
     const char *argv[] = { "wtype", "--", text, NULL };
     if (spawn_sync_quiet(argv)) return true;
+    if (rosie_input_portal_type_utf8(text)) return true;
     const char *yd[] = { "ydotool", "type", "--", text, NULL };
     return spawn_sync_quiet(yd);
 }
 
 static bool wl_key_combo(const char *combo) {
     if (!combo || !*combo) return false;
-    if (vox_compositor_is_x11()) return x11_key_combo(combo);
+    if (vox_compositor_is_x11()) {
+        if (rosie_input_x11_key_combo(combo)) return true;
+        return x11_key_combo(combo);
+    }
+    if (input_force_portal()) return rosie_input_portal_key_combo(combo);
 
     /* Split combos like "Ctrl+Shift+T", "Alt+Tab", "Return", "Super+1" via unified core parser. */
     RosiePlatformKeyCombo kc;
@@ -457,17 +506,20 @@ static bool wl_key_combo(const char *combo) {
         argv[argc++] = mods[i];
     }
     argv[argc] = NULL;
-    return spawn_sync_quiet(argv);
+    if (spawn_sync_quiet(argv)) return true;
+    return rosie_input_portal_key_combo(combo);
 }
 
 static bool wl_move_norm(uint16_t x_norm, uint16_t y_norm) {
     if (vox_compositor_is_x11()) {
+        if (rosie_input_x11_move_norm(x_norm, y_norm)) return true;
         int32_t ew = g_vp.extent_w > 0 ? g_vp.extent_w : 1920;
         int32_t eh = g_vp.extent_h > 0 ? g_vp.extent_h : 1080;
         int32_t px = (int32_t)(((int64_t)x_norm * (int64_t)ew) / 10000LL);
         int32_t py = (int32_t)(((int64_t)y_norm * (int64_t)eh) / 10000LL);
         return x11_click(px, py, 0, false);
     }
+    if (input_force_portal()) return rosie_input_portal_move_norm(x_norm, y_norm);
     pthread_mutex_lock(&g_vp_mu);
     bool has_vp = vp_ensure_locked();
     if (has_vp && g_vp.vp) {
@@ -479,17 +531,13 @@ static bool wl_move_norm(uint16_t x_norm, uint16_t y_norm) {
         pthread_mutex_unlock(&g_vp_mu);
         return true;
     }
-    int32_t ew = g_vp.extent_w > 0 ? g_vp.extent_w : 1920;
-    int32_t eh = g_vp.extent_h > 0 ? g_vp.extent_h : 1080;
-    int32_t px = (int32_t)(((int64_t)x_norm * (int64_t)ew) / 10000LL);
-    int32_t py = (int32_t)(((int64_t)y_norm * (int64_t)eh) / 10000LL);
-    vp_move_cursor_locked(px, py);
     pthread_mutex_unlock(&g_vp_mu);
-    return true;
+    return rosie_input_portal_move_norm(x_norm, y_norm);
 }
 
 static bool wl_pointer_btn(int32_t x, int32_t y, int button, bool pressed) {
     if (vox_compositor_is_x11()) {
+        if (rosie_input_x11_button(x, y, button, pressed)) return true;
         char sx[24], sy[24], sbtn[8];
         snprintf(sx, sizeof(sx), "%d", x < 0 ? 0 : x);
         snprintf(sy, sizeof(sy), "%d", y < 0 ? 0 : y);
@@ -499,12 +547,17 @@ static bool wl_pointer_btn(int32_t x, int32_t y, int button, bool pressed) {
                                pressed ? "mousedown" : "mouseup", sbtn, NULL };
         return spawn_sync_quiet(argv);
     }
+    if (input_force_portal()) {
+        (void)rosie_input_portal_move_abs((double)x, (double)y);
+        return rosie_input_portal_button(button, pressed);
+    }
     pthread_mutex_lock(&g_vp_mu);
     bool has_vp = vp_ensure_locked();
     vp_move_cursor_locked(x, y);
     if (!has_vp || !g_vp.vp) {
         pthread_mutex_unlock(&g_vp_mu);
-        return false;
+        (void)rosie_input_portal_move_abs((double)x, (double)y);
+        return rosie_input_portal_button(button, pressed);
     }
     uint32_t code = BTN_LEFT;
     uint32_t bit  = 1u << 0;
@@ -524,7 +577,12 @@ static bool wl_pointer_btn(int32_t x, int32_t y, int button, bool pressed) {
 }
 
 static void wl_release_all(void) {
-    if (vox_compositor_is_x11()) { x11_release_all(); return; }
+    if (vox_compositor_is_x11()) {
+        rosie_input_x11_release_all();
+        x11_release_all();
+        return;
+    }
+    rosie_input_portal_release_all();
     pthread_mutex_lock(&g_vp_mu);
     if (g_vp.vp && g_vp.held_btn_mask != 0u) {
         static const uint32_t k_codes[3] = { BTN_LEFT, BTN_MIDDLE, BTN_RIGHT };
