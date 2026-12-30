@@ -431,6 +431,35 @@ class RosieScreenStreamTest {
     }
 
     @Test
+    fun `ReplayWindow 512-packet bitmap tolerates deep IDR reordering across word boundaries`() {
+        val replay = RosieUdpCrypto.ReplayWindow()
+        assertFalse(replay.checkAndAccept(0L))
+        assertTrue(replay.checkAndAccept(1000L))
+        assertFalse(replay.checkAndAccept(1000L)) // exact duplicate
+
+        // Out-of-order arrivals spanning multiple 64-bit bitmap words (ages 63, 64, 128, 255, 323, 511)
+        val deepAges = longArrayOf(1L, 63L, 64L, 65L, 127L, 128L, 255L, 256L, 323L, 511L)
+        for (age in deepAges) {
+            val seq = 1000L - age
+            assertTrue("age $age should be accepted once", replay.checkAndAccept(seq))
+            assertFalse("age $age duplicate must be rejected", replay.checkAndAccept(seq))
+        }
+        // Age 512 is strictly outside the 512-packet window
+        assertFalse(replay.checkAndAccept(1000L - 512L))
+
+        // Shifting forward by 70 preserves older bits still within 512 (e.g. 1000 - 323 = 677 has age 393)
+        assertTrue(replay.checkAndAccept(1070L))
+        assertFalse("seq 677 was already accepted before shift", replay.checkAndAccept(677L))
+        assertTrue("seq 678 was unseen and still inside 512 window", replay.checkAndAccept(678L))
+        assertFalse("seq 558 now has age 512 and must be rejected", replay.checkAndAccept(558L))
+
+        // Large jump >= 512 clears prior window cleanly
+        assertTrue(replay.checkAndAccept(2000L))
+        assertTrue(replay.checkAndAccept(1489L)) // age 511 accepted
+        assertFalse(replay.checkAndAccept(1488L)) // age 512 rejected
+    }
+
+    @Test
     fun `UdpVideoReassembler reassembles out-of-order fragments and triggers loss callback on stale drop`() {
         val completed = mutableListOf<VwpProtocol.ScreenFrameMsg>()
         val losses = mutableListOf<Int>()

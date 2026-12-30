@@ -232,20 +232,20 @@ static bool try_open_encoder(RosieVideoEnc *e,
         }
         ctx->pix_fmt        = AV_PIX_FMT_VAAPI;
         ctx->hw_frames_ctx  = av_buffer_ref(hw_frames);
-        /* True hardware VBR with STRICT bounded HRD VBV (~1.5 frames, capped <= 3.2 Mbit = 400 KB)
-         * so high bitrate caps (100-500 Mbps) NEVER emit 1+ MB single-frame Wi-Fi bombs! */
+        /* True hardware VBR with STRICT bounded HRD VBV (~1.5 frames, capped <= 1.6 Mbit = 200 KB)
+         * so high bitrate caps NEVER emit 350+ KB single-frame Wi-Fi bombs (260+ UDP packets)! */
         int64_t br_bps      = (int64_t)bitrate_kbps * 1000LL;
         int64_t max_bps     = (br_bps * 115LL) / 100LL;
         int64_t frame_bits  = br_bps / (int64_t)(fps > 0 ? fps : 60);
         int64_t vbv_bits    = (frame_bits * 3LL) / 2LL;
         if (vbv_bits < 300000LL)  vbv_bits = 300000LL;  /* >= 37 KB */
-        if (vbv_bits > 3200000LL) vbv_bits = 3200000LL; /* <= 400 KB hard single-frame VBV cap! */
+        if (vbv_bits > 1600000LL) vbv_bits = 1600000LL; /* <= 200 KB hard single-frame VBV cap! */
         ctx->bit_rate       = br_bps;
         ctx->rc_max_rate    = max_bps;
         ctx->rc_buffer_size = (int)vbv_bits;
-        int64_t max_frame_b = (frame_bits / 8LL) * 4LL;
-        if (max_frame_b < 120000LL) max_frame_b = 120000LL;
-        if (max_frame_b > 360000LL) max_frame_b = 360000LL;
+        int64_t max_frame_b = (frame_bits / 8LL) * 3LL;
+        if (max_frame_b < 96000LL)  max_frame_b = 96000LL;
+        if (max_frame_b > 180000LL) max_frame_b = 180000LL;
         (void)av_opt_set(ctx->priv_data, "rc_mode", "VBR", 0);
         (void)av_opt_set_int(ctx->priv_data, "max_frame_size", max_frame_b, 0);
         (void)av_opt_set_int(ctx->priv_data, "idr_interval", 0, 0);

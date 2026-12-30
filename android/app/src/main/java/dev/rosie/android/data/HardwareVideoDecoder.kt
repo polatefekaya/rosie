@@ -437,19 +437,14 @@ class HardwareVideoDecoder(
             } else {
                 MediaCodec.createDecoderByType(mime)
             }
-            // Probe the decoder's true ceiling frame rate (e.g. 240..480 fps) so MediaTek/Qualcomm DVFS
-            // locks onto turbo VPU clocks rather than rejecting Short.MAX_VALUE and falling back to 30fps!
-            val opRate = runCatching {
-                val caps = mc.codecInfo.getCapabilitiesForType(mime)?.videoCapabilities
-                val upper = caps?.getSupportedFrameRatesFor(w, h)?.upper?.toInt() ?: 240
-                upper.coerceIn(120, 480)
-            }.getOrDefault(240)
+            // Keep KEY_OPERATING_RATE at Short.MAX_VALUE and OMIT KEY_FRAME_RATE!
+            // On MediaTek Dimensity/Helio VPUs, passing KEY_FRAME_RATE=60 or clamping operating rate
+            // to 120 tells the DVFS governor to downclock the VPU (regressing 1440p decode from 9ms -> 12.4ms!).
             val fmt = MediaFormat.createVideoFormat(mime, w, h).apply {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
-                setInteger(MediaFormat.KEY_FRAME_RATE, targetFps.toInt().coerceIn(30, 144))
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
                 if (Build.VERSION.SDK_INT >= 23) {
-                    setInteger(MediaFormat.KEY_OPERATING_RATE, opRate)
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
                 }
                 if (Build.VERSION.SDK_INT >= 29) {
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)

@@ -471,8 +471,8 @@ uint32_t rosie_udp_compute_xor_fec(const uint8_t *data,
 /* Smooth cumulative-deadline micro-burst UDP sender:
  *  - Small frames (<= 4 packets): sent instantaneously in 1 `sendmmsg()` (0 us pacing delay).
  *  - Larger frames (workspace switches, high motion, IDRs): paced in 2-packet micro-batches
- *    at Wi-Fi-friendly wire rate (~220 Mbps LAN / ~80 Mbps WAN, max 3.8 ms spread) using
- *    monotonic cumulative deadlines so home router TX rings NEVER tail-drop bursts!
+ *    at Wi-Fi-friendly wire rate (~120 Mbps LAN / ~60 Mbps WAN, up to 11 ms IDR / 4.2 ms P-frame)
+ *    using monotonic cumulative deadlines so home router TX rings NEVER tail-drop bursts!
  *  - Reuses a single hardware-accelerated `RosieAeadCtx` across the whole frame! */
 #define UDP_BATCH_MAX 4u
 
@@ -628,13 +628,17 @@ uint32_t rosie_udp_send_video_frame_ex(RosieSocket              fd,
     batch.batch_limit = (total_pkts <= 4u) ? UDP_BATCH_MAX : 2u;
 
     if (total_pkts > 4u) {
-        /* Compute smooth Wi-Fi-friendly 2-packet pacing interval, capped to <= 3.6 ms total spread! */
+        /* Smooth Wi-Fi-friendly 2-packet pacing (~120 Mbps LAN / ~60 Mbps WAN) so router &
+         * tablet Wi-Fi TX/RX rings NEVER tail-drop large IDRs or motion bursts!
+         * Previously squeezing 300-pkt IDRs into 3.6ms = 1 Gbps blast -> instant Wi-Fi packet loss. */
         uint32_t batches = (total_pkts + 1u) / 2u;
-        uint64_t wire_bps = is_lan ? 220000000ULL : 80000000ULL;
-        if (is_lan && target_kbps >= 150000u) wire_bps = 320000000ULL;
+        uint64_t wire_bps = is_lan ? 120000000ULL : 60000000ULL;
+        if (is_lan && target_kbps >= 150000u) wire_bps = 180000000ULL;
         uint64_t bytes_per_batch = (uint64_t)(csz + 96u) * 2ULL;
         uint64_t gap_ns = (bytes_per_batch * 8ULL * 1000000000ULL) / wire_bps;
-        uint64_t max_spread_ns = is_lan ? 3600000ULL : 4800000ULL;
+        uint64_t max_spread_ns = is_idr
+            ? (is_lan ? 11000000ULL : 14000000ULL)
+            : (is_lan ?  4200000ULL :  5600000ULL);
         if (batches > 1u && gap_ns * (uint64_t)batches > max_spread_ns) {
             gap_ns = max_spread_ns / (uint64_t)batches;
         }

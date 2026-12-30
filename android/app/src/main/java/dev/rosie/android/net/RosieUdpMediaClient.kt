@@ -93,15 +93,33 @@ object RosieUdpCrypto {
         val payloadLen: Int = payload.size,
     )
 
+    /** 512-packet sliding anti-replay window (zero-alloc 8×64-bit bitmap). */
     class ReplayWindow {
         private var maxSeq: Long = 0L
-        private var mask: Long = 0L
+        private val words = LongArray(8)
         private var initialized: Boolean = false
 
         fun reset() {
             maxSeq = 0L
-            mask = 0L
+            words.fill(0L)
             initialized = false
+        }
+
+        private fun shiftLeft(shift: Int) {
+            if (shift >= 512) {
+                words.fill(0L)
+                return
+            }
+            val wordShift = shift ushr 6
+            val bitShift = shift and 63
+            for (i in 7 downTo 0) {
+                val src = i - wordShift
+                var v = if (src >= 0) words[src] shl bitShift else 0L
+                if (bitShift != 0 && src - 1 >= 0) {
+                    v = v or (words[src - 1] ushr (64 - bitShift))
+                }
+                words[i] = v
+            }
         }
 
         fun checkAndAccept(seq: Long): Boolean {
@@ -109,20 +127,28 @@ object RosieUdpCrypto {
             if (!initialized) {
                 initialized = true
                 maxSeq = seq
-                mask = 1L
+                words.fill(0L)
+                words[0] = 1L
                 return true
             }
             if (seq > maxSeq) {
                 val diff = seq - maxSeq
-                mask = if (diff >= 64L) 1L else (mask shl diff.toInt()) or 1L
+                if (diff >= 512L) {
+                    words.fill(0L)
+                    words[0] = 1L
+                } else {
+                    shiftLeft(diff.toInt())
+                    words[0] = words[0] or 1L
+                }
                 maxSeq = seq
                 return true
             }
             val age = maxSeq - seq
-            if (age >= 64L) return false
-            val bit = 1L shl age.toInt()
-            if ((mask and bit) != 0L) return false
-            mask = mask or bit
+            if (age >= 512L) return false
+            val wIdx = (age ushr 6).toInt()
+            val bit = 1L shl (age and 63L).toInt()
+            if ((words[wIdx] and bit) != 0L) return false
+            words[wIdx] = words[wIdx] or bit
             return true
         }
     }
@@ -881,6 +907,9 @@ class RosieUdpMediaClient(
     fun start() {
         if (!running.compareAndSet(false, true)) return
         rxThread = Thread({
+            runCatching {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            }
             try {
                 val pAddr = InetAddress.getByName(host)
                 val lAddr = if (lanHost.isNotBlank() && lanHost != host && lanHost != "127.0.0.1") {
