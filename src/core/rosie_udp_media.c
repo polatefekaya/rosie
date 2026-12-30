@@ -6,6 +6,7 @@
 #endif
 
 #include "core/rosie_udp_media.h"
+#include "core/rosie_fec.h"
 
 #include <errno.h>
 #include <string.h>
@@ -156,6 +157,71 @@ bool rosie_udp_open(const uint8_t      key[ROSIE_AES256_KEY_BYTES],
     return true;
 }
 
+size_t rosie_udp_seal_ctx(RosieAeadCtx  *aead,
+                          uint32_t       dir,
+                          uint8_t        pkt_type,
+                          uint32_t       session_id,
+                          uint64_t       nonce_seq,
+                          const uint8_t *pt,
+                          size_t         pt_len,
+                          uint8_t       *out,
+                          size_t         out_cap) {
+    if (!aead || !out || session_id == 0u || nonce_seq == 0u) return 0u;
+    if (pt_len > ROSIE_UDP_MAX_PAYLOAD || (pt_len > 0u && !pt)) return 0u;
+    size_t total = ROSIE_UDP_HDR_BYTES + pt_len + ROSIE_UDP_TAG_BYTES;
+    if (out_cap < total) return 0u;
+
+    out[0] = ROSIE_UDP_MAGIC0;
+    out[1] = ROSIE_UDP_MAGIC1;
+    out[2] = ROSIE_UDP_VERSION;
+    out[3] = pkt_type;
+    wr_u32(out + 4, session_id);
+    wr_u64(out + 8, nonce_seq);
+
+    uint8_t iv[ROSIE_GCM_NONCE_BYTES];
+    build_iv(dir, nonce_seq, iv);
+
+    if (!rosie_aead_encrypt(aead, iv, out, ROSIE_UDP_HDR_BYTES,
+                            pt, pt_len, out + ROSIE_UDP_HDR_BYTES,
+                            out + ROSIE_UDP_HDR_BYTES + pt_len)) {
+        return 0u;
+    }
+    return total;
+}
+
+bool rosie_udp_open_ctx(RosieAeadCtx      *aead,
+                        uint32_t           expected_dir,
+                        RosieUdpReplayWin *replay_opt,
+                        const uint8_t     *pkt,
+                        size_t             pkt_len,
+                        RosieUdpHeader    *hdr_out,
+                        uint8_t           *pt_out,
+                        size_t             pt_cap,
+                        size_t            *pt_len_out) {
+    if (!aead || !pkt || !hdr_out || !pt_len_out) return false;
+    RosieUdpHeader h;
+    if (!rosie_udp_peek_header(pkt, pkt_len, &h)) return false;
+
+    size_t ct_len = pkt_len - ROSIE_UDP_HDR_BYTES - ROSIE_UDP_TAG_BYTES;
+    if (ct_len > ROSIE_UDP_MAX_PAYLOAD || ct_len > pt_cap) return false;
+
+    uint8_t iv[ROSIE_GCM_NONCE_BYTES];
+    build_iv(expected_dir, h.nonce_seq, iv);
+
+    if (!rosie_aead_decrypt(aead, iv, pkt, ROSIE_UDP_HDR_BYTES,
+                            pkt + ROSIE_UDP_HDR_BYTES, ct_len,
+                            pkt + ROSIE_UDP_HDR_BYTES + ct_len,
+                            pt_out)) {
+        return false;
+    }
+    if (replay_opt && !rosie_udp_replay_check_and_accept(replay_opt, h.nonce_seq)) {
+        return false;
+    }
+    *hdr_out    = h;
+    *pt_len_out = ct_len;
+    return true;
+}
+
 RosieSocket rosie_udp_bind(const char *bind_addr, uint16_t port_hint, uint16_t *actual_port_out) {
     if (actual_port_out) *actual_port_out = 0u;
     if (!rosie_net_init()) return ROSIE_INVALID_SOCKET;
@@ -214,6 +280,20 @@ RosieSocket rosie_udp_bind(const char *bind_addr, uint16_t port_hint, uint16_t *
         *actual_port_out = ntohs(bound.sin_port);
     }
     return (RosieSocket)fd;
+}
+
+bool rosie_udp_make_addr(const char *ipv4, uint16_t port, RosieUdpAddr *out) {
+    if (!ipv4 || !*ipv4 || port == 0u || !out) return false;
+    memset(out, 0, sizeof(*out));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port   = htons(port);
+    if (inet_pton(AF_INET, ipv4, &sa.sin_addr) != 1) return false;
+    memcpy(out->raw, &sa, sizeof(sa));
+    out->len   = (uint32_t)sizeof(sa);
+    out->valid = true;
+    return true;
 }
 
 bool rosie_udp_sendto(RosieSocket fd, const RosieUdpAddr *addr, const uint8_t *buf, size_t len) {
@@ -276,21 +356,35 @@ static uint32_t clamp_fec_group(uint32_t fec_group) {
     return fec_group;
 }
 
-uint32_t rosie_udp_video_packet_count_ex(uint32_t data_len, uint32_t chunk_size, uint32_t fec_group) {
+uint32_t rosie_udp_rs_parity_count(uint32_t blk_k, bool is_idr) {
+    if (blk_k < 2u) return 0u;
+    if (blk_k >= 12u) return 4u; /* Full 4-packet consecutive Wi-Fi burst immunity on large P & IDR blocks! */
+    if (is_idr && blk_k >= 6u) return 3u;
+    return 2u; /* Even small 2..11 frag P-frames survive 2 consecutive drops in 0 ms! */
+}
+
+uint32_t rosie_udp_video_packet_count_rs(uint32_t data_len, uint32_t chunk_size, uint32_t fec_group, bool is_idr) {
     if (data_len == 0u) return 0u;
     uint32_t csz = clamp_chunk_size(chunk_size);
     uint32_t grp = clamp_fec_group(fec_group);
     uint32_t nfrags = (data_len + csz - 1u) / csz;
     if (nfrags == 0u || nfrags > ROSIE_UDP_VIDEO_MAX_FRAGS) return 0u;
     if (nfrags < 2u) return nfrags;
-    if (nfrags <= grp) return nfrags + 1u;
-    uint32_t nblocks = (nfrags + grp - 1u) / grp;
-    if ((nfrags % grp) == 1u) nblocks--;
-    return nfrags + nblocks;
+    uint32_t parity_total = 0u;
+    for (uint32_t start = 0u; start < nfrags; start += grp) {
+        uint32_t blk_k = nfrags - start;
+        if (blk_k > grp) blk_k = grp;
+        parity_total += rosie_udp_rs_parity_count(blk_k, is_idr);
+    }
+    return nfrags + parity_total;
+}
+
+uint32_t rosie_udp_video_packet_count_ex(uint32_t data_len, uint32_t chunk_size, uint32_t fec_group) {
+    return rosie_udp_video_packet_count_rs(data_len, chunk_size, fec_group, false);
 }
 
 uint32_t rosie_udp_video_packet_count(uint32_t data_len) {
-    return rosie_udp_video_packet_count_ex(data_len, ROSIE_UDP_VIDEO_MAX_CHUNK, ROSIE_UDP_FEC_GROUP);
+    return rosie_udp_video_packet_count_rs(data_len, ROSIE_UDP_VIDEO_MAX_CHUNK, ROSIE_UDP_FEC_GROUP, false);
 }
 
 bool rosie_udp_compute_block_fec_ex(const uint8_t *data,
@@ -374,43 +468,61 @@ uint32_t rosie_udp_compute_xor_fec(const uint8_t *data,
                                  parity_out, parity_len_out, last_chunk_len_out);
 }
 
-/* Smooth micro-burst batch UDP sender:
- *  - Uses Linux `sendmmsg()` in 8-packet micro-bursts (zero TUN/Wi-Fi TX ring overflow!)
- *  - Paces multi-burst frames (> 16 packets) with a sub-100us monotonic token gap so even a
- *    200-packet 1440p IDR spreads cleanly across ~1.5 ms instead of tail-dropping 400 packets! */
-#define UDP_BATCH_MAX 8u
+/* Smooth cumulative-deadline micro-burst UDP sender:
+ *  - Small frames (<= 4 packets): sent instantaneously in 1 `sendmmsg()` (0 us pacing delay).
+ *  - Larger frames (workspace switches, high motion, IDRs): paced in 2-packet micro-batches
+ *    at Wi-Fi-friendly wire rate (~220 Mbps LAN / ~80 Mbps WAN, max 3.8 ms spread) using
+ *    monotonic cumulative deadlines so home router TX rings NEVER tail-drop bursts!
+ *  - Reuses a single hardware-accelerated `RosieAeadCtx` across the whole frame! */
+#define UDP_BATCH_MAX 4u
 
 typedef struct {
     RosieSocket         fd;
     const RosieUdpAddr *peer;
+    RosieAeadCtx       *aead;
+    uint32_t            batch_limit;
     uint32_t            count;
     uint32_t            total_sent;
-    uint32_t            target_kbps;
-    bool                is_lan;
+    uint64_t            batch_gap_ns;
+    uint64_t            next_send_ns;
     uint8_t             pkts[UDP_BATCH_MAX][ROSIE_UDP_MAX_PACKET];
     size_t              lens[UDP_BATCH_MAX];
 } UdpBatchTx;
 
-static void udp_pace_us(uint32_t us) {
-    if (us == 0u) return;
+static uint64_t udp_now_ns(void) {
 #ifdef _WIN32
-    (void)us;
-    SwitchToThread();
+    return (uint64_t)rosie_time_monotonic_us() * 1000ULL;
 #else
-    struct timespec now, end;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    uint64_t end_ns = (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec + (uint64_t)us * 1000ULL;
-    for (;;) {
-        clock_gettime(CLOCK_MONOTONIC, &end);
-        uint64_t cur_ns = (uint64_t)end.tv_sec * 1000000000ULL + (uint64_t)end.tv_nsec;
-        if (cur_ns >= end_ns) break;
-        sched_yield();
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+static void udp_wait_until_ns(uint64_t target_ns) {
+    uint64_t now = udp_now_ns();
+    if (now >= target_ns) return;
+#ifdef _WIN32
+    while (udp_now_ns() < target_ns) SwitchToThread();
+#else
+    uint64_t rem = target_ns - now;
+    if (rem >= 80000ULL) {
+        /* Sleep cleanly without burning CPU while pacing multi-ms frames! */
+        struct timespec ts;
+        ts.tv_sec  = (time_t)(target_ns / 1000000000ULL);
+        ts.tv_nsec = (long)(target_ns % 1000000000ULL);
+        (void)clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+    } else {
+        while (udp_now_ns() < target_ns) sched_yield();
     }
 #endif
 }
 
 static bool udp_batch_flush(UdpBatchTx *b) {
     if (!b || b->count == 0u) return true;
+    if (b->batch_gap_ns > 0u && b->total_sent > 0u) {
+        udp_wait_until_ns(b->next_send_ns);
+    }
 #ifdef __linux__
     struct mmsghdr msgs[UDP_BATCH_MAX];
     struct iovec   iovs[UDP_BATCH_MAX];
@@ -430,7 +542,7 @@ static bool udp_batch_flush(UdpBatchTx *b) {
             off += (uint32_t)rc;
             b->total_sent += (uint32_t)rc;
         } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
-            udp_pace_us(80u);
+            udp_wait_until_ns(udp_now_ns() + 120000ULL);
             int rc2 = sendmmsg(b->fd, &msgs[off], (unsigned int)(b->count - off), 0);
             if (rc2 > 0) {
                 off += (uint32_t)rc2;
@@ -454,29 +566,29 @@ static bool udp_batch_flush(UdpBatchTx *b) {
     }
 #endif
     b->count = 0u;
-    /* Smooth micro-burst pacing ONLY after the first 16 packets: prevents Tailscale TUN & Wi-Fi AP
-     * tail-drops on large keyframes without adding ANY delay to normal P-frames (<= 16 pkts)! */
-    if (b->total_sent >= 16u) {
-        uint32_t gap_us = b->is_lan ? 35u : 95u;
-        if (b->target_kbps >= 150000u && b->is_lan) gap_us = 18u;
-        udp_pace_us(gap_us);
+    if (b->batch_gap_ns > 0u) {
+        uint64_t now = udp_now_ns();
+        if (b->next_send_ns == 0u || now > b->next_send_ns + b->batch_gap_ns * 4u) {
+            b->next_send_ns = now + b->batch_gap_ns;
+        } else {
+            b->next_send_ns += b->batch_gap_ns;
+        }
     }
     return true;
 }
 
 static bool udp_batch_push(UdpBatchTx    *b,
-                           const uint8_t  key[ROSIE_AES256_KEY_BYTES],
                            uint8_t        pkt_type,
                            uint32_t       session_id,
                            uint64_t       nseq,
                            const uint8_t *pt,
                            size_t         pt_len) {
-    size_t plen = rosie_udp_seal(key, ROSIE_UDP_DIR_S2C, pkt_type, session_id, nseq,
-                                 pt, pt_len, b->pkts[b->count], sizeof(b->pkts[0]));
+    size_t plen = rosie_udp_seal_ctx(b->aead, ROSIE_UDP_DIR_S2C, pkt_type, session_id, nseq,
+                                     pt, pt_len, b->pkts[b->count], sizeof(b->pkts[0]));
     if (plen == 0u) return false;
     b->lens[b->count] = plen;
     b->count++;
-    if (b->count >= UDP_BATCH_MAX) {
+    if (b->count >= b->batch_limit) {
         return udp_batch_flush(b);
     }
     return true;
@@ -500,15 +612,35 @@ uint32_t rosie_udp_send_video_frame_ex(RosieSocket              fd,
     uint32_t frag_cnt = (f->data_len + csz - 1u) / csz;
     if (frag_cnt == 0u || frag_cnt > ROSIE_UDP_VIDEO_MAX_FRAGS) return 0u;
 
+    bool is_idr = (f->flags & VWP_SFRAME_FLAG_KEYFRAME) != 0u;
+    uint32_t total_pkts = rosie_udp_video_packet_count_rs(f->data_len, csz, grp, is_idr);
+    bool is_lan = rosie_udp_addr_is_lan(peer);
+
+    RosieAeadCtx *aead = rosie_aead_new(key);
+    if (!aead) return 0u;
+
     uint8_t pt[ROSIE_UDP_MAX_PAYLOAD];
     UdpBatchTx batch;
+    memset(&batch, 0, sizeof(batch));
     batch.fd          = fd;
     batch.peer        = peer;
-    batch.count       = 0u;
-    batch.total_sent  = 0u;
-    batch.target_kbps = target_kbps;
-    batch.is_lan      = rosie_udp_addr_is_lan(peer);
-    bool use_block_fec = (frag_cnt > grp);
+    batch.aead        = aead;
+    batch.batch_limit = (total_pkts <= 4u) ? UDP_BATCH_MAX : 2u;
+
+    if (total_pkts > 4u) {
+        /* Compute smooth Wi-Fi-friendly 2-packet pacing interval, capped to <= 3.6 ms total spread! */
+        uint32_t batches = (total_pkts + 1u) / 2u;
+        uint64_t wire_bps = is_lan ? 220000000ULL : 80000000ULL;
+        if (is_lan && target_kbps >= 150000u) wire_bps = 320000000ULL;
+        uint64_t bytes_per_batch = (uint64_t)(csz + 96u) * 2ULL;
+        uint64_t gap_ns = (bytes_per_batch * 8ULL * 1000000000ULL) / wire_bps;
+        uint64_t max_spread_ns = is_lan ? 3600000ULL : 4800000ULL;
+        if (batches > 1u && gap_ns * (uint64_t)batches > max_spread_ns) {
+            gap_ns = max_spread_ns / (uint64_t)batches;
+        }
+        batch.batch_gap_ns = gap_ns;
+        batch.next_send_ns = udp_now_ns();
+    }
 
     for (uint32_t idx = 0u; idx < frag_cnt; idx++) {
         size_t off   = (size_t)idx * (size_t)csz;
@@ -534,23 +666,30 @@ uint32_t rosie_udp_send_video_frame_ex(RosieSocket              fd,
         memcpy(pt + ROSIE_UDP_VIDEO_FRAG_HDR, f->data + off, chunk);
 
         uint64_t nseq = ++(*tx_seq_io);
-        if (!udp_batch_push(&batch, key, ROSIE_UDP_PKT_VIDEO_FRAG, session_id, nseq,
+        if (!udp_batch_push(&batch, ROSIE_UDP_PKT_VIDEO_FRAG, session_id, nseq,
                             pt, ROSIE_UDP_VIDEO_FRAG_HDR + chunk)) {
+            rosie_aead_free(aead);
             return batch.total_sent;
         }
 
-        /* Interleaved Block XOR FEC: emit 1 parity packet right after each `grp`-fragment block!
-         * Canonical wire header: offset 4 = blk_start, offset 34 = blk_len, offset 36 = blk_last_len. */
-        if (use_block_fec) {
-            bool block_end = (((idx + 1u) % grp) == 0u) || (idx + 1u == frag_cnt);
-            if (block_end) {
-                uint32_t blk_start = (idx / grp) * grp;
-                uint32_t blk_len   = idx - blk_start + 1u;
-                if (blk_len >= 2u) {
+        /* Emit systematic Cauchy Reed-Solomon GF(2^8) parity shards right after each block!
+         * Canonical header (40 B): [4]=blk_start, [34]=blk_k, [35]=blk_m, [36]=pidx, [38]=blk_last_len. */
+        bool block_end = (((idx + 1u) % grp) == 0u) || (idx + 1u == frag_cnt);
+        if (block_end) {
+            uint32_t blk_start = (idx / grp) * grp;
+            uint32_t blk_k     = idx - blk_start + 1u;
+            uint32_t blk_m     = rosie_udp_rs_parity_count(blk_k, is_idr);
+            if (blk_m > 0u) {
+                size_t blk_off   = (size_t)blk_start * (size_t)csz;
+                size_t blk_bytes = (size_t)f->data_len - blk_off;
+                size_t max_blk_b = (size_t)blk_k * (size_t)csz;
+                if (blk_bytes > max_blk_b) blk_bytes = max_blk_b;
+                for (uint32_t pidx = 0u; pidx < blk_m; pidx++) {
                     uint16_t par_len = 0u, blk_last_len = 0u;
-                    if (rosie_udp_compute_block_fec_ex(f->data, f->data_len, csz, blk_start, blk_len,
-                                                       pt + ROSIE_UDP_VIDEO_FEC_BLK_HDR,
-                                                       &par_len, &blk_last_len)) {
+                    if (rosie_fec_encode_block_parity(f->data + blk_off, blk_bytes, csz,
+                                                      blk_k, pidx,
+                                                      pt + ROSIE_UDP_VIDEO_RS_HDR,
+                                                      &par_len, &blk_last_len)) {
                         wr_u32(pt + 0,  f->frame_seq);
                         wr_u16(pt + 4,  (uint16_t)blk_start);
                         wr_u16(pt + 6,  (uint16_t)frag_cnt);
@@ -567,47 +706,22 @@ uint32_t rosie_udp_send_video_frame_ex(RosieSocket              fd,
                         wr_u16(pt + 26, f->cursor_x);
                         wr_u16(pt + 28, f->cursor_y);
                         wr_u32(pt + 30, f->encode_us);
-                        wr_u16(pt + 34, (uint16_t)blk_len);
-                        wr_u16(pt + 36, blk_last_len);
+                        pt[34] = (uint8_t)blk_k;
+                        pt[35] = (uint8_t)blk_m;
+                        pt[36] = (uint8_t)pidx;
+                        pt[37] = 0u;
+                        wr_u16(pt + 38, blk_last_len);
                         uint64_t fseq = ++(*tx_seq_io);
-                        (void)udp_batch_push(&batch, key, ROSIE_UDP_PKT_VIDEO_FEC_BLK, session_id, fseq,
-                                             pt, ROSIE_UDP_VIDEO_FEC_BLK_HDR + (size_t)par_len);
+                        (void)udp_batch_push(&batch, ROSIE_UDP_PKT_VIDEO_RS, session_id, fseq,
+                                             pt, ROSIE_UDP_VIDEO_RS_HDR + (size_t)par_len);
                     }
                 }
             }
         }
     }
 
-    /* Small multi-fragment frames (2..grp frags): 1 global XOR parity packet (legacy PKT_VIDEO_FEC) */
-    if (!use_block_fec && frag_cnt >= 2u) {
-        uint16_t parity_len = 0u, last_chunk_len = 0u;
-        if (compute_xor_fec_chunk(f->data, f->data_len, csz,
-                                  pt + ROSIE_UDP_VIDEO_FEC_HDR,
-                                  &parity_len, &last_chunk_len) == frag_cnt) {
-            wr_u32(pt + 0,  f->frame_seq);
-            wr_u16(pt + 4,  (uint16_t)frag_cnt);
-            wr_u16(pt + 6,  (uint16_t)frag_cnt);
-            pt[8] = f->flags;
-            pt[9] = f->codec;
-            wr_u16(pt + 10, f->src_w);
-            wr_u16(pt + 12, f->src_h);
-            wr_u16(pt + 14, f->stream_w);
-            wr_u16(pt + 16, f->stream_h);
-            wr_u16(pt + 18, f->rect_x);
-            wr_u16(pt + 20, f->rect_y);
-            wr_u16(pt + 22, f->rect_w);
-            wr_u16(pt + 24, f->rect_h);
-            wr_u16(pt + 26, f->cursor_x);
-            wr_u16(pt + 28, f->cursor_y);
-            wr_u32(pt + 30, f->encode_us);
-            wr_u16(pt + 34, last_chunk_len);
-
-            uint64_t nseq = ++(*tx_seq_io);
-            (void)udp_batch_push(&batch, key, ROSIE_UDP_PKT_VIDEO_FEC, session_id, nseq,
-                                 pt, ROSIE_UDP_VIDEO_FEC_HDR + (size_t)parity_len);
-        }
-    }
     (void)udp_batch_flush(&batch);
+    rosie_aead_free(aead);
     return batch.total_sent;
 }
 

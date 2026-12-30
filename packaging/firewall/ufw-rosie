@@ -1,0 +1,4 @@
+[Rosie]
+title=Rosie Companion (TLS + Direct LAN-UDP)
+description=Local voice assistant and ultra-low-latency desktop streaming companion
+ports=7878/tcp|7878/udp

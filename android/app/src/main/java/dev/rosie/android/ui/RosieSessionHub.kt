@@ -1293,6 +1293,8 @@ class RosieSessionHub(context: Context) {
     val supportsClipboard: Boolean
         get() = lastHello?.hasExtCap(VwpProtocol.EXT_CAP_CLIPBOARD) == true
 
+    private var pendingUdpSocket: java.net.DatagramSocket? = null
+
     private fun startUdpClient(
         host: String,
         udpPort: Int,
@@ -1300,14 +1302,20 @@ class RosieSessionHub(context: Context) {
         key: ByteArray,
         lanIp: String = "",
     ) {
+        val preBound = pendingUdpSocket
+        pendingUdpSocket = null
         closeUdpClient()
-        if (host.isBlank() || udpPort <= 0 || sessionId == 0) return
+        if (host.isBlank() || udpPort <= 0 || sessionId == 0) {
+            runCatching { preBound?.close() }
+            return
+        }
         val next = RosieUdpMediaClient(
             host = host,
             udpPort = udpPort,
             sessionId = sessionId,
             key = key,
             lanHost = lanIp,
+            preBoundSocket = preBound,
             onVideoFrame = { msg -> routeIncomingScreenFrame(msg) },
             onAudioPacket = { msg -> routeIncomingScreenAudio(msg) },
             onUdpStateChanged = { ready ->
@@ -1324,8 +1332,11 @@ class RosieSessionHub(context: Context) {
                 }
             },
             onUnrecoverableVideoLoss = { droppedSeq ->
-                hwVideoDecoder.notifyPacketLoss(droppedSeq)
-                if (connected) client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
+                // UDP client already fired immediate PKT_IDR_NACK — mark continuity without double-NACKing!
+                hwVideoDecoder.notifyPacketLoss(droppedSeq, sendNack = false)
+                if (connected && !isUdpMediaActive) {
+                    client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
+                }
             },
         )
         udpClient = next
@@ -1336,17 +1347,37 @@ class RosieSessionHub(context: Context) {
         val prev = udpClient
         udpClient = null
         prev?.close()
+        val pb = pendingUdpSocket
+        pendingUdpSocket = null
+        runCatching { pb?.close() }
         isUdpMediaActive = false
         isDirectLanUdp = false
     }
 
     private fun sendMediaSetupLocked() {
         if (!connected) return
+        var localPort = 0
+        var localLanIp = ""
+        if (supportsUdpMedia) {
+            runCatching { pendingUdpSocket?.close() }
+            pendingUdpSocket = null
+            try {
+                val ds = java.net.DatagramSocket()
+                localPort = ds.localPort
+                localLanIp = dev.rosie.android.net.RosieUdpCrypto.detectLocalLanIpv4()
+                pendingUdpSocket = ds
+            } catch (_: Throwable) {
+                localPort = 0
+                localLanIp = ""
+            }
+        }
         client.sendMediaSetup(
             codecMask = clientHwCodecMask,
             codecPref = screenCodecChoice.wireCodec,
             wantUdp = supportsUdpMedia,
             wantAudio = desktopAudioEnabled && supportsDesktopAudio,
+            localUdpPort = localPort,
+            localLanIp = localLanIp,
         )
     }
 

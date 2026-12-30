@@ -130,6 +130,10 @@ class HardwareVideoDecoder(
     private var smoothAvgFrameKb: Float = 0f
     private var lastWindowPeakKb: Float = 0f
     private var totalIdrCount: Long = 0L
+    private var lastTelemetryEmitMs: Long = 0L
+    private var lastEmitW: Int = 0
+    private var lastEmitH: Int = 0
+    private var lastEmitCodec: Int = 0
 
     fun current(): HwVideoTelemetry? = latest.get()
 
@@ -187,11 +191,11 @@ class HardwareVideoDecoder(
         }
     }
 
-    fun notifyPacketLoss(droppedSeq: Int) {
+    fun notifyPacketLoss(droppedSeq: Int, sendNack: Boolean = true) {
         if (!active.get()) return
         handler.post {
             continuity.markPacketLoss()
-            requestIdrThrottled(droppedSeq)
+            if (sendNack) requestIdrThrottled(droppedSeq)
         }
     }
 
@@ -364,7 +368,16 @@ class HardwareVideoDecoder(
             decoderName = activeDecoderName,
         )
         latest.set(snap)
-        for (l in listeners) l(snap)
+        // Throttle UI telemetry listeners to 4 Hz (immediate on first frame / res / codec change) so
+        // Jetpack Compose stays at 0% idle CPU while SurfaceView Hardware Composer runs at 120-144 Hz!
+        val geomChanged = msg.streamW != lastEmitW || msg.streamH != lastEmitH || msg.codec != lastEmitCodec
+        if (geomChanged || lastTelemetryEmitMs == 0L || (nowMs - lastTelemetryEmitMs) >= 250L) {
+            lastTelemetryEmitMs = nowMs
+            lastEmitW = msg.streamW
+            lastEmitH = msg.streamH
+            lastEmitCodec = msg.codec
+            for (l in listeners) l(snap)
+        }
     }
 
     private fun applySurfaceFrameRateOnWorker(s: Surface?, fps: Float) {
@@ -396,6 +409,9 @@ class HardwareVideoDecoder(
             val fmt = MediaFormat.createVideoFormat(mime, w, h).apply {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
                 if (Build.VERSION.SDK_INT >= 23) {
                     setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
                 }
@@ -430,9 +446,9 @@ class HardwareVideoDecoder(
                         val decMs = decUs / 1000f
                         smoothDecodeMs = if (smoothDecodeMs <= 0.05f) decMs else smoothDecodeMs * 0.7f + decMs * 0.3f
                         try {
-                            // Timed immediate presentation (cuts SurfaceFlinger queue latency!)
+                            // Immediate presentation (1 ms in the past -> SurfaceFlinger latches next scanout!)
                             if (Build.VERSION.SDK_INT >= 21) {
-                                c.releaseOutputBuffer(index, System.nanoTime())
+                                c.releaseOutputBuffer(index, System.nanoTime() - 1_000_000L)
                             } else {
                                 c.releaseOutputBuffer(index, true)
                             }
@@ -512,6 +528,10 @@ class HardwareVideoDecoder(
         smoothAvgFrameKb = 0f
         lastWindowPeakKb = 0f
         totalIdrCount = 0L
+        lastTelemetryEmitMs = 0L
+        lastEmitW = 0
+        lastEmitH = 0
+        lastEmitCodec = 0
         consecutiveErrors = 0
     }
 

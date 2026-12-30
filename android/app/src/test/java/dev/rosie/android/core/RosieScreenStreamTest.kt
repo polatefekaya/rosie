@@ -434,17 +434,20 @@ class RosieScreenStreamTest {
     fun `UdpVideoReassembler reassembles out-of-order fragments and triggers loss callback on stale drop`() {
         val completed = mutableListOf<VwpProtocol.ScreenFrameMsg>()
         val losses = mutableListOf<Int>()
+        var fakeNowMs = 1000L
         val reasm = UdpVideoReassembler(
             onFrameComplete = { completed.add(it) },
             onPacketLoss = { losses.add(it) },
+            clockMs = { fakeNowMs },
+            outOfOrderGraceMs = 14L,
         )
 
-        fun makeFrag(seq: Int, idx: Int, cnt: Int, codec: Int, chunk: ByteArray): ByteArray {
+        fun makeFrag(seq: Int, idx: Int, cnt: Int, codec: Int, chunk: ByteArray, isKey: Boolean = true): ByteArray {
             val bb = ByteBuffer.allocate(RosieUdpCrypto.VIDEO_FRAG_HDR + chunk.size).order(ByteOrder.LITTLE_ENDIAN)
             bb.putInt(seq)
             bb.putShort(idx.toShort())
             bb.putShort(cnt.toShort())
-            bb.put(VwpProtocol.SFRAME_FLAG_KEYFRAME.toByte())
+            bb.put((if (isKey) VwpProtocol.SFRAME_FLAG_KEYFRAME else VwpProtocol.SFRAME_FLAG_DELTA).toByte())
             bb.put(codec.toByte())
             bb.putShort(1920); bb.putShort(1080)
             bb.putShort(1280); bb.putShort(720)
@@ -469,9 +472,15 @@ class RosieScreenStreamTest {
         assertArrayEquals(byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 9), completed[0].data)
         assertTrue(losses.isEmpty())
 
-        // Frame 11 loses frag 1; frame 12 arrives complete -> triggers instant packet loss callback for 11
-        reasm.feedFragment(makeFrag(11, 0, 2, VwpProtocol.SCODEC_HEVC, c0))
-        reasm.feedFragment(makeFrag(12, 0, 1, VwpProtocol.SCODEC_HEVC, c1))
+        // Frame 11 (delta) loses frag 1; frame 12 (delta) arrives complete:
+        // Within 14 ms grace window, frame 11 is NOT prematurely murdered (allows late FEC/packets!).
+        reasm.feedFragment(makeFrag(11, 0, 2, VwpProtocol.SCODEC_HEVC, c0, isKey = false))
+        reasm.feedFragment(makeFrag(12, 0, 1, VwpProtocol.SCODEC_HEVC, c1, isKey = false))
+        assertTrue("Grace window must hold frame 11 briefly", losses.isEmpty())
+
+        // Once 14 ms grace expires, frame 11 fires loss callback and completed frame 12 flushes cleanly!
+        fakeNowMs += 20L
+        reasm.expireStaleSlots()
         assertEquals(listOf(11), losses)
         assertEquals(2, completed.size)
         assertEquals(12, completed[1].frameSeq)
@@ -808,5 +817,89 @@ class RosieScreenStreamTest {
         assertEquals("qti.av1.ll", dev.rosie.android.data.HardwareVideoDecoder.shortDecoderLabel("c2.qti.av1.decoder.lowlatency"))
         assertEquals("sw.av1-dav1d", dev.rosie.android.data.HardwareVideoDecoder.shortDecoderLabel("c2.android.av1-dav1d.decoder"))
         assertEquals("hw", dev.rosie.android.data.HardwareVideoDecoder.shortDecoderLabel(""))
+    }
+
+    @Test
+    fun `Cauchy RS-FEC and 4-slot reassembler survive 4 consecutive burst drops plus out-of-order next frame`() {
+        val maxChunk = RosieUdpCrypto.VIDEO_MAX_CHUNK // 1360 B
+        val total = 18 * maxChunk + 513 // 19 frags -> blk0(0..15, k=16, m=4) + blk1(16..18, k=3, m=2)
+        val orig100 = ByteArray(total) { i -> ((i * 109 + 23) and 0xFF).toByte() }
+        val orig101 = ByteArray(2400) { i -> ((i * 37 + 91) and 0xFF).toByte() }
+
+        val completed = mutableListOf<VwpProtocol.ScreenFrameMsg>()
+        val losses = mutableListOf<Int>()
+        var fecRecoveries = 0
+        var fakeMs = 5000L
+        val reasm = UdpVideoReassembler(
+            onFrameComplete = { completed.add(it) },
+            onPacketLoss = { losses.add(it) },
+            onFecRecovered = { fecRecoveries++ },
+            clockMs = { fakeMs },
+            outOfOrderGraceMs = 14L,
+        )
+
+        fun makeFrag(seq: Int, idx: Int, fcnt: Int, chunk: ByteArray, isKey: Boolean): ByteArray {
+            val bb = ByteBuffer.allocate(RosieUdpCrypto.VIDEO_FRAG_HDR + chunk.size).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(seq); bb.putShort(idx.toShort()); bb.putShort(fcnt.toShort())
+            bb.put((if (isKey) VwpProtocol.SFRAME_FLAG_KEYFRAME else VwpProtocol.SFRAME_FLAG_DELTA).toByte())
+            bb.put(VwpProtocol.SCODEC_HEVC.toByte())
+            bb.putShort(2560); bb.putShort(1440); bb.putShort(2560); bb.putShort(1440)
+            bb.putShort(0); bb.putShort(0); bb.putShort(2560); bb.putShort(1440)
+            bb.putShort(5000); bb.putShort(5000); bb.putInt(2100)
+            bb.put(chunk)
+            return bb.array()
+        }
+
+        fun makeRs(seq: Int, blkStart: Int, fcnt: Int, k: Int, m: Int, pidx: Int, lastLen: Int, par: ByteArray, isKey: Boolean): ByteArray {
+            val bb = ByteBuffer.allocate(RosieUdpCrypto.VIDEO_RS_HDR + par.size).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(seq); bb.putShort(blkStart.toShort()); bb.putShort(fcnt.toShort())
+            bb.put((if (isKey) VwpProtocol.SFRAME_FLAG_KEYFRAME else VwpProtocol.SFRAME_FLAG_DELTA).toByte())
+            bb.put(VwpProtocol.SCODEC_HEVC.toByte())
+            bb.putShort(2560); bb.putShort(1440); bb.putShort(2560); bb.putShort(1440)
+            bb.putShort(0); bb.putShort(0); bb.putShort(2560); bb.putShort(1440)
+            bb.putShort(5000); bb.putShort(5000); bb.putInt(2100)
+            bb.put(k.toByte()); bb.put(m.toByte()); bb.put(pidx.toByte()); bb.put(0.toByte())
+            bb.putShort(lastLen.toShort())
+            bb.put(par)
+            return bb.array()
+        }
+
+        val frags100 = Array(19) { idx ->
+            val off = idx * maxChunk
+            val len = minOf(maxChunk, orig100.size - off)
+            orig100.copyOfRange(off, off + len)
+        }
+        val blk0Data = Array(16) { i -> frags100[i] }
+        val blk1Data = Array(3) { i -> frags100[16 + i] }
+
+        // Feed frame 100 dropping 4 CONSECUTIVE Wi-Fi burst fragments [4, 5, 6, 7] + tail frag 18!
+        for (i in 0 until 19) {
+            if (i in 4..7 || i == 18) continue
+            reasm.feedFragment(makeFrag(100, i, 19, frags100[i], isKey = true))
+        }
+
+        // Frame 101 arrives completely EARLY (2 ms later) BEFORE frame 100's RS shards arrive!
+        fakeMs += 2L
+        reasm.feedFragment(makeFrag(101, 0, 2, orig101.copyOfRange(0, maxChunk), isKey = false))
+        reasm.feedFragment(makeFrag(101, 1, 2, orig101.copyOfRange(maxChunk, orig101.size), isKey = false))
+        assertTrue("Frame 100 must NOT be murdered by early frame 101!", losses.isEmpty())
+        assertEquals("Frame 101 must wait briefly so frames emit strictly in-order!", 0, completed.size)
+
+        // Now frame 100's Cauchy RS parity shards arrive 1 ms later -> recovers all 5 drops & flushes 100 then 101!
+        fakeMs += 1L
+        for (p in 0 until 4) {
+            val par = dev.rosie.android.net.RosieFec.encodeParity(blk0Data, 16, p, maxChunk)!!
+            reasm.feedRsParity(makeRs(100, 0, 19, 16, 4, p, maxChunk, par, isKey = true))
+        }
+        val parTail = dev.rosie.android.net.RosieFec.encodeParity(blk1Data, 3, 0, maxChunk)!!
+        reasm.feedRsParity(makeRs(100, 16, 19, 3, 2, 0, 513, parTail, isKey = true))
+
+        assertTrue("Zero packet losses expected!", losses.isEmpty())
+        assertEquals("Exact 5 RS-FEC fragment recoveries expected!", 5, fecRecoveries)
+        assertEquals("Both frame 100 and frame 101 must complete strictly in order!", 2, completed.size)
+        assertEquals(100, completed[0].frameSeq)
+        assertEquals(101, completed[1].frameSeq)
+        assertArrayEquals(orig100, completed[0].data)
+        assertArrayEquals(orig101, completed[1].data)
     }
 }

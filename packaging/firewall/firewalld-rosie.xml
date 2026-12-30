@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<service>
+  <short>Rosie Companion</short>
+  <description>Rosie local voice assistant and ultra-low-latency desktop streaming companion (TLS 1.3 + AEAD-UDP).</description>
+  <port protocol="tcp" port="7878"/>
+  <port protocol="udp" port="7878"/>
+</service>

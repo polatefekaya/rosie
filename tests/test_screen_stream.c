@@ -6,6 +6,7 @@
  *     Stale-ACK Recovery, EWMA Adaptive Quality, and Coordinate Normalization
  */
 #include "core/rosie_base.h"
+#include "core/rosie_fec.h"
 #include "core/rosie_jpeg.h"
 #include "core/rosie_keymap.h"
 #include "core/rosie_screen_stream.h"
@@ -845,7 +846,7 @@ static void test_udp_aead_crypto_replay_and_frag(void) {
     /* XOR FEC single-drop recovery test across every fragment position (including uneven last chunk!) */
     uint8_t orig[4508];
     for (size_t i = 0; i < sizeof(orig); i++) orig[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
-    ASSERT_EQ_INT(rosie_udp_video_packet_count(sizeof(orig)), 5); /* 4 data frags + 1 XOR FEC */
+    ASSERT_EQ_INT(rosie_udp_video_packet_count(sizeof(orig)), 6); /* 4 data frags + 2 RS-FEC shards */
     ASSERT_EQ_INT(rosie_udp_video_packet_count(500u), 1);         /* 1 data frag -> no FEC needed */
 
     uint8_t parity[ROSIE_UDP_VIDEO_MAX_CHUNK];
@@ -1172,8 +1173,9 @@ static void test_slice8_block_fec_and_vwp15_lan_opus(void) {
     ASSERT_EQ_INT((int)nfrags, 151); /* ceil(204467 / 1360) = 151 */
     uint32_t nblocks = (nfrags + ROSIE_UDP_FEC_GROUP_IDR - 1u) / ROSIE_UDP_FEC_GROUP_IDR;
     ASSERT_EQ_INT((int)nblocks, 19); /* ceil(151 / 8) = 19 */
-    ASSERT_EQ_INT((int)rosie_udp_video_packet_count_ex(total, ROSIE_UDP_VIDEO_MAX_CHUNK, ROSIE_UDP_FEC_GROUP_IDR),
-                  (int)(nfrags + nblocks));
+    /* RS-FEC packet count for 151 frags @ group 16: 9 full blocks x 4 parity + 1 tail block (7 frags) x 3 parity = 190 */
+    ASSERT_EQ_INT((int)rosie_udp_video_packet_count_rs(total, ROSIE_UDP_VIDEO_MAX_CHUNK, ROSIE_UDP_FEC_GROUP, true),
+                  151 + 9 * 4 + 3);
 
     for (uint32_t b = 0u; b < nblocks; b++) {
         uint32_t gstart = b * ROSIE_UDP_FEC_GROUP_IDR;
@@ -1205,30 +1207,25 @@ static void test_slice8_block_fec_and_vwp15_lan_opus(void) {
         ASSERT_TRUE(memcmp(rec, orig + drop_off, expected_len) == 0);
     }
 
-    /* 1b. Live loopback UDP socket wire verification of PKT_VIDEO_FEC_BLK header byte offsets
-     * (offset 4 = blk_start, offset 34 = blk_len, offset 36 = blk_last_len -> prevents swap bugs!) */
+    /* 1b. Live loopback UDP socket wire verification of PKT_VIDEO_RS (Cauchy Reed-Solomon) +
+     * rosie_udp_make_addr() RFC 1918 LAN hole-punch guard! */
     uint16_t rx_port = 0u, tx_port = 0u;
     RosieSocket rx_fd = rosie_udp_bind("127.0.0.1", 0u, &rx_port);
     RosieSocket tx_fd = rosie_udp_bind("127.0.0.1", 0u, &tx_port);
     ASSERT_TRUE(rx_fd != ROSIE_INVALID_SOCKET && tx_fd != ROSIE_INVALID_SOCKET && rx_port > 0u);
     RosieUdpAddr peer;
-    memset(&peer, 0, sizeof(peer));
+    ASSERT_TRUE(rosie_udp_make_addr("127.0.0.1", rx_port, &peer));
+    ASSERT_TRUE(rosie_udp_addr_is_lan(&peer));
     {
-        struct sockaddr_in sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sin_family = AF_INET;
-        sa.sin_port   = htons(rx_port);
-        sa.sin_addr.s_addr = htonl(0x7F000001u); /* 127.0.0.1 */
-        memcpy(peer.raw, &sa, sizeof(sa));
-        peer.len   = (uint32_t)sizeof(sa);
-        peer.valid = true;
-        ASSERT_TRUE(rosie_udp_addr_is_lan(&peer));
-        /* Verify Tailscale 100.77.198.115 is NOT classified as LAN */
-        RosieUdpAddr ts_peer = peer;
-        struct sockaddr_in tsa = sa;
-        tsa.sin_addr.s_addr = htonl((100u << 24) | (77u << 16) | (198u << 8) | 115u);
-        memcpy(ts_peer.raw, &tsa, sizeof(tsa));
-        ASSERT_TRUE(!rosie_udp_addr_is_lan(&ts_peer));
+        RosieUdpAddr lan_a, lan_b, ts_a, pub_a;
+        ASSERT_TRUE(rosie_udp_make_addr("192.168.1.146", 51234u, &lan_a));
+        ASSERT_TRUE(rosie_udp_addr_is_lan(&lan_a));
+        ASSERT_TRUE(rosie_udp_make_addr("10.0.0.7", 51234u, &lan_b));
+        ASSERT_TRUE(rosie_udp_addr_is_lan(&lan_b));
+        ASSERT_TRUE(rosie_udp_make_addr("100.77.198.115", 51234u, &ts_a));
+        ASSERT_TRUE(!rosie_udp_addr_is_lan(&ts_a));
+        ASSERT_TRUE(rosie_udp_make_addr("8.8.8.8", 51234u, &pub_a));
+        ASSERT_TRUE(!rosie_udp_addr_is_lan(&pub_a));
     }
     uint8_t ukey[ROSIE_AES256_KEY_BYTES];
     for (size_t i = 0u; i < sizeof(ukey); i++) ukey[i] = (uint8_t)(0xA0u + i);
@@ -1239,32 +1236,46 @@ static void test_slice8_block_fec_and_vwp15_lan_opus(void) {
     uf.codec     = (uint8_t)VWP_SCODEC_AV1;
     uf.src_w = 2560u; uf.src_h = 1440u; uf.stream_w = 2560u; uf.stream_h = 1440u;
     uf.data      = orig;
-    uf.data_len  = 25000u; /* 19 frags @ 1360B -> 3 blocks (0..7, 8..15, 16..18) */
+    uf.data_len  = 25000u; /* 19 frags @ 1360B -> blk0(0..15, k=16, m=4) + blk1(16..18, k=3, m=2) = 25 pkts */
     uint64_t tx_seq = 0u;
     uint32_t sent_n = rosie_udp_send_video_frame_ex(tx_fd, &peer, ukey, 0x1234u, &tx_seq, &uf,
-                                                    ROSIE_UDP_VIDEO_MAX_CHUNK, ROSIE_UDP_FEC_GROUP_IDR, 250000u);
-    ASSERT_EQ_INT((int)sent_n, 22); /* 19 frags + 3 block FEC packets */
+                                                    ROSIE_UDP_VIDEO_MAX_CHUNK, ROSIE_UDP_FEC_GROUP, 250000u);
+    ASSERT_EQ_INT((int)sent_n, 25); /* 19 frags + 4 RS parity (blk0) + 2 RS parity (blk1) */
+    RosieAeadCtx *rx_aead = rosie_aead_new(ukey);
+    ASSERT_TRUE(rx_aead != NULL);
     RosieUdpReplayWin rx_rep;
     rosie_udp_replay_reset(&rx_rep);
-    int fec_blk_seen = 0;
+    int rs_seen = 0;
     for (int iter = 0; iter < 64; iter++) {
         uint8_t rbuf[ROSIE_UDP_MAX_PACKET], pt[ROSIE_UDP_MAX_PAYLOAD];
         int rn = rosie_udp_recvfrom(rx_fd, rbuf, sizeof(rbuf), NULL);
         if (rn <= 0) break;
         RosieUdpHeader uh;
         size_t pt_len = 0u;
-        ASSERT_TRUE(rosie_udp_open(ukey, ROSIE_UDP_DIR_S2C, &rx_rep, rbuf, (size_t)rn, &uh, pt, sizeof(pt), &pt_len));
-        if (uh.pkt_type == ROSIE_UDP_PKT_VIDEO_FEC_BLK) {
+        ASSERT_TRUE(rosie_udp_open_ctx(rx_aead, ROSIE_UDP_DIR_S2C, &rx_rep, rbuf, (size_t)rn, &uh, pt, sizeof(pt), &pt_len));
+        if (uh.pkt_type == ROSIE_UDP_PKT_VIDEO_RS) {
             uint16_t blk_start = (uint16_t)((uint16_t)pt[4] | ((uint16_t)pt[5] << 8));
             uint16_t frag_cnt  = (uint16_t)((uint16_t)pt[6] | ((uint16_t)pt[7] << 8));
-            uint16_t blk_len   = (uint16_t)((uint16_t)pt[34] | ((uint16_t)pt[35] << 8));
+            uint8_t  blk_k     = pt[34];
+            uint8_t  blk_m     = pt[35];
+            uint8_t  pidx      = pt[36];
             ASSERT_EQ_INT((int)frag_cnt, 19);
-            ASSERT_EQ_INT((int)blk_start, fec_blk_seen * 8);
-            ASSERT_EQ_INT((int)blk_len, (fec_blk_seen == 2) ? 3 : 8);
-            fec_blk_seen++;
+            if (rs_seen < 4) {
+                ASSERT_EQ_INT((int)blk_start, 0);
+                ASSERT_EQ_INT((int)blk_k, 16);
+                ASSERT_EQ_INT((int)blk_m, 4);
+                ASSERT_EQ_INT((int)pidx, rs_seen);
+            } else {
+                ASSERT_EQ_INT((int)blk_start, 16);
+                ASSERT_EQ_INT((int)blk_k, 3);
+                ASSERT_EQ_INT((int)blk_m, 2);
+                ASSERT_EQ_INT((int)pidx, rs_seen - 4);
+            }
+            rs_seen++;
         }
     }
-    ASSERT_EQ_INT(fec_blk_seen, 3);
+    ASSERT_EQ_INT(rs_seen, 6);
+    rosie_aead_free(rx_aead);
     rosie_sock_close(rx_fd);
     rosie_sock_close(tx_fd);
     free(orig);
@@ -1360,8 +1371,109 @@ static void test_slice8_block_fec_and_vwp15_lan_opus(void) {
     vwp_buf_clear(&buf);
 }
 
+static void test_slice9_hw_aead_and_cauchy_rs_fec(void) {
+    /* 1. Hardware AES-NI RosieAeadCtx parity vs one-shot GCM + 150 KB frame speed benchmark! */
+    uint8_t key[ROSIE_AES256_KEY_BYTES];
+    for (size_t i = 0u; i < sizeof(key); i++) key[i] = (uint8_t)(0x33u + i * 7u);
+    RosieAeadCtx *ctx = rosie_aead_new(key);
+    ASSERT_TRUE(ctx != NULL);
+
+    uint8_t pt[1360], ct1[1360], ct2[1360], dec[1360];
+    uint8_t tag1[16], tag2[16];
+    uint8_t aad[16] = { 'R', 'U', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };
+    uint8_t iv[12]  = { 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 };
+    for (size_t i = 0u; i < sizeof(pt); i++) pt[i] = (uint8_t)((i * 29u + 11u) & 0xFFu);
+
+    ASSERT_TRUE(rosie_aead_encrypt(ctx, iv, aad, sizeof(aad), pt, sizeof(pt), ct1, tag1));
+    ASSERT_TRUE(rosie_aes256_gcm_encrypt(key, iv, aad, sizeof(aad), pt, sizeof(pt), ct2, tag2));
+    ASSERT_TRUE(memcmp(ct1, ct2, sizeof(pt)) == 0);
+    ASSERT_TRUE(memcmp(tag1, tag2, 16u) == 0);
+    ASSERT_TRUE(rosie_aead_decrypt(ctx, iv, aad, sizeof(aad), ct1, sizeof(ct1), tag1, dec));
+    ASSERT_TRUE(memcmp(dec, pt, sizeof(pt)) == 0);
+    /* Tamper rejection */
+    ct1[100] ^= 0x01u;
+    ASSERT_TRUE(!rosie_aead_decrypt(ctx, iv, aad, sizeof(aad), ct1, sizeof(ct1), tag1, dec));
+
+    /* Benchmark sealing a full 150 KB workspace-switch frame (110 x 1360 B packets!) */
+    int64_t t0 = rosie_time_monotonic_us();
+    for (uint32_t p = 0u; p < 110u; p++) {
+        iv[4] = (uint8_t)(p + 1u);
+        ASSERT_TRUE(rosie_aead_encrypt(ctx, iv, aad, sizeof(aad), pt, sizeof(pt), ct1, tag1));
+    }
+    int64_t aead_us = rosie_time_monotonic_us() - t0;
+    printf("  [HW-AEAD] 150 KB frame (110 x 1360B AES-256-GCM): %lld us\n", (long long)aead_us);
+    rosie_aead_free(ctx);
+    rosie_aead_free(NULL); /* safe no-op */
+
+    /* 2. Systematic Cauchy Reed-Solomon GF(2^8) RS(16, 4) — recover 4 CONSECUTIVE Wi-Fi burst drops! */
+    const uint32_t k = 16u, m = 4u;
+    const size_t   csz = 1360u;
+    const size_t   total = 15u * csz + 417u; /* uneven tail fragment! */
+    uint8_t *blk = (uint8_t *)malloc(total);
+    ASSERT_TRUE(blk != NULL);
+    for (size_t i = 0u; i < total; i++) blk[i] = (uint8_t)((i * 97u + 53u) & 0xFFu);
+
+    uint8_t parity[4][1360];
+    uint16_t plen = 0u, last_len = 0u;
+    int64_t ft0 = rosie_time_monotonic_us();
+    for (uint32_t r = 0u; r < m; r++) {
+        ASSERT_TRUE(rosie_fec_encode_block_parity(blk, total, (uint32_t)csz, k, r, parity[r], &plen, &last_len));
+        ASSERT_EQ_INT((int)plen, (int)csz);
+        ASSERT_EQ_INT((int)last_len, 417);
+    }
+    int64_t fec_enc_us = rosie_time_monotonic_us() - ft0;
+
+    /* Test 3 nasty drop patterns: burst [0..3], burst [5..8], tail burst [12..15], + scattered [1,6,11,15] */
+    static const uint32_t k_drops[4][4] = {
+        { 0u, 1u, 2u, 3u },
+        { 5u, 6u, 7u, 8u },
+        { 12u, 13u, 14u, 15u },
+        { 1u, 6u, 11u, 15u },
+    };
+    for (int pat = 0; pat < 4; pat++) {
+        const uint8_t *shards[20];
+        size_t         slens[20];
+        uint8_t        rec_bufs[16][1360];
+        uint8_t       *rec_ptrs[16];
+        for (uint32_t i = 0u; i < k; i++) {
+            bool dropped = (i == k_drops[pat][0] || i == k_drops[pat][1] ||
+                            i == k_drops[pat][2] || i == k_drops[pat][3]);
+            shards[i]   = dropped ? NULL : (blk + (size_t)i * csz);
+            slens[i]    = (i == k - 1u) ? 417u : csz;
+            rec_ptrs[i] = rec_bufs[i];
+        }
+        for (uint32_t r = 0u; r < m; r++) {
+            shards[k + r] = parity[r];
+            slens[k + r]  = csz;
+        }
+        ASSERT_TRUE(rosie_fec_decode_missing(shards, slens, k, m, csz, rec_ptrs));
+        for (int j = 0; j < 4; j++) {
+            uint32_t d = k_drops[pat][j];
+            size_t want_len = (d == k - 1u) ? 417u : csz;
+            ASSERT_TRUE(memcmp(rec_bufs[d], blk + (size_t)d * csz, want_len) == 0);
+        }
+    }
+    /* Dropping 5 shards when m=4 MUST fail closed! */
+    {
+        const uint8_t *shards[20];
+        size_t         slens[20];
+        uint8_t        rec_bufs[16][1360];
+        uint8_t       *rec_ptrs[16];
+        for (uint32_t i = 0u; i < k; i++) {
+            shards[i] = (i < 5u) ? NULL : (blk + (size_t)i * csz);
+            slens[i]  = (i == k - 1u) ? 417u : csz;
+            rec_ptrs[i] = rec_bufs[i];
+        }
+        for (uint32_t r = 0u; r < m; r++) { shards[k + r] = parity[r]; slens[k + r] = csz; }
+        ASSERT_TRUE(!rosie_fec_decode_missing(shards, slens, k, m, csz, rec_ptrs));
+    }
+    printf("  [RS-FEC] Cauchy RS(16,4) encode 4 shards (21 KB): %lld us | 4-consecutive-drop recovery PASS\n",
+           (long long)fec_enc_us);
+    free(blk);
+}
+
 int main(void) {
-    printf("=== Rosie Slice 4/5/6/7/8 Screen Codec, DMA-BUF Zero-Copy, Block FEC, Keymap, VWP1.5 & TLS 1.3 Suite ===\n");
+    printf("=== Rosie Slice 4/5/6/7/8/9 Screen Codec, DMA-BUF Zero-Copy, Cauchy RS-FEC, HW-AEAD, VWP1.5 & TLS 1.3 Suite ===\n");
     test_universal_keymap();
     test_jpeg_codec_and_downscaler();
     test_vwp13_wire_and_fuzz();
@@ -1371,6 +1483,7 @@ int main(void) {
     test_screen_stream_engine_and_benchmark();
     test_hw_video_encoders();
     test_slice8_block_fec_and_vwp15_lan_opus();
+    test_slice9_hw_aead_and_cauchy_rs_fec();
 #ifdef ROSIE_HAS_DMABUF_VAAPI
     test_real_hw_dmabuf_zero_copy();
 #endif

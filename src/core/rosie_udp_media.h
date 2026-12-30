@@ -42,7 +42,8 @@ extern "C" {
 #define ROSIE_UDP_MAX_PACKET       (ROSIE_UDP_HDR_BYTES + ROSIE_UDP_MAX_PAYLOAD + ROSIE_UDP_TAG_BYTES)
 #define ROSIE_UDP_VIDEO_FRAG_HDR    34u
 #define ROSIE_UDP_VIDEO_FEC_HDR     36u  /* 34B frag hdr + u16 last_chunk_len (small frames <= 16 frags) */
-#define ROSIE_UDP_VIDEO_FEC_BLK_HDR 38u  /* 34B base hdr + u16 blk_len + u16 blk_last_len (block FEC) */
+#define ROSIE_UDP_VIDEO_FEC_BLK_HDR 38u  /* 34B base hdr + u16 blk_len + u16 blk_last_len (legacy XOR block FEC) */
+#define ROSIE_UDP_VIDEO_RS_HDR      40u  /* 34B base hdr + u8 blk_k + u8 blk_m + u8 pidx + u8 res + u16 blk_last_len */
 #define ROSIE_UDP_VIDEO_MAX_CHUNK   1360u /* LAN-UDP MTU-safe (1430 B wire -> 33% fewer syscalls & GCM ops!) */
 #define ROSIE_UDP_VIDEO_WAN_CHUNK   1160u /* Tailscale/WireGuard 1280-MTU safe (1230 B wire) */
 #define ROSIE_UDP_VIDEO_MAX_FRAGS   2048u /* Up to ~2.78 MB frames for 500 Mbps native 4K/1440p! */
@@ -60,6 +61,7 @@ typedef enum {
     ROSIE_UDP_PKT_VIDEO_FEC     = 6, /* Server -> Client 1-packet XOR parity (frames <= 16 frags) */
     ROSIE_UDP_PKT_VIDEO_FEC_BLK = 7, /* Server -> Client block-interleaved XOR parity */
     ROSIE_UDP_PKT_INPUT_REL     = 8, /* Client -> Server 2x redundant click/key/scroll with seq dedup */
+    ROSIE_UDP_PKT_VIDEO_RS      = 9, /* Server -> Client systematic Cauchy Reed-Solomon GF(2^8) parity shard */
 } RosieUdpPktType;
 
 /* 64-packet sliding anti-replay window (one per authenticated client session). */
@@ -111,18 +113,42 @@ bool rosie_udp_open(const uint8_t      key[ROSIE_AES256_KEY_BYTES],
                     size_t             pt_cap,
                     size_t            *pt_len_out);
 
+/* Seal / Open using a pre-initialized hardware-accelerated `RosieAeadCtx` (zero per-packet key schedule!). */
+size_t rosie_udp_seal_ctx(RosieAeadCtx  *aead,
+                          uint32_t       dir,
+                          uint8_t        pkt_type,
+                          uint32_t       session_id,
+                          uint64_t       nonce_seq,
+                          const uint8_t *pt,
+                          size_t         pt_len,
+                          uint8_t       *out,
+                          size_t         out_cap);
+
+bool rosie_udp_open_ctx(RosieAeadCtx      *aead,
+                        uint32_t           expected_dir,
+                        RosieUdpReplayWin *replay_opt,
+                        const uint8_t     *pkt,
+                        size_t             pkt_len,
+                        RosieUdpHeader    *hdr_out,
+                        uint8_t           *pt_out,
+                        size_t             pt_cap,
+                        size_t            *pt_len_out);
+
 /* Bind a non-blocking UDP socket (port_hint == 0 chooses ephemeral OS port). */
 RosieSocket rosie_udp_bind(const char *bind_addr, uint16_t port_hint, uint16_t *actual_port_out);
 
-/* Non-blocking sendto/recvfrom helpers & LAN path detection. */
+/* Non-blocking sendto/recvfrom helpers, IPv4 endpoint builder & LAN path detection. */
+bool rosie_udp_make_addr(const char *ipv4, uint16_t port, RosieUdpAddr *out);
 bool rosie_udp_sendto(RosieSocket fd, const RosieUdpAddr *addr, const uint8_t *buf, size_t len);
 int  rosie_udp_recvfrom(RosieSocket fd, uint8_t *buf, size_t cap, RosieUdpAddr *from_out);
 bool rosie_udp_addr_is_lan(const RosieUdpAddr *addr);
 
-/* Fragment and transmit a complete `VwpScreenFrameMsg` over AEAD-UDP with block-interleaved XOR FEC.
+/* Fragment and transmit a complete `VwpScreenFrameMsg` over AEAD-UDP with burst-resilient RS-FEC.
  * Increments `*tx_seq_io` once per emitted datagram. Returns number of datagrams sent (0 on err). */
+uint32_t rosie_udp_rs_parity_count(uint32_t blk_k, bool is_idr);
 uint32_t rosie_udp_video_packet_count(uint32_t data_len);
 uint32_t rosie_udp_video_packet_count_ex(uint32_t data_len, uint32_t chunk_size, uint32_t fec_group);
+uint32_t rosie_udp_video_packet_count_rs(uint32_t data_len, uint32_t chunk_size, uint32_t fec_group, bool is_idr);
 
 uint32_t rosie_udp_send_video_frame(RosieSocket              fd,
                                     const RosieUdpAddr      *peer,

@@ -11,6 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef ROSIE_HAS_TLS
+#  include <mbedtls/gcm.h>
+#endif
+
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
@@ -150,6 +154,10 @@ bool rosie_csprng(uint8_t *out, size_t len) {
     if (!out) {
         return false;
     }
+#ifdef ROSIE_HAS_TLS
+#  include <mbedtls/gcm.h>
+#endif
+
 #ifdef _WIN32
     size_t done = 0;
     while (done < len) {
@@ -1979,14 +1987,261 @@ static bool aes256_gcm_decrypt_ex(const uint8_t key[ROSIE_AES256_KEY_BYTES],
     return tag_ok;
 }
 
+struct RosieAeadCtx {
+#ifdef ROSIE_HAS_TLS
+    mbedtls_gcm_context gcm;
+#elif defined(_WIN32)
+    BCRYPT_ALG_HANDLE   alg;
+    BCRYPT_KEY_HANDLE   key;
+    uint8_t            *key_obj;
+    bool                hw_ok;
+    uint8_t             raw_key[ROSIE_AES256_KEY_BYTES];
+#else
+    Aes256Ctx           aes;
+    uint8_t             h[16];
+#endif
+};
+
+RosieAeadCtx *rosie_aead_new(const uint8_t key[ROSIE_AES256_KEY_BYTES]) {
+    if (!key) return NULL;
+    RosieAeadCtx *c = (RosieAeadCtx *)calloc(1u, sizeof(*c));
+    if (!c) return NULL;
+#ifdef ROSIE_HAS_TLS
+    mbedtls_gcm_init(&c->gcm);
+    if (mbedtls_gcm_setkey(&c->gcm, MBEDTLS_CIPHER_ID_AES, key, 256u) != 0) {
+        mbedtls_gcm_free(&c->gcm);
+        free(c);
+        return NULL;
+    }
+#elif defined(_WIN32)
+    memcpy(c->raw_key, key, ROSIE_AES256_KEY_BYTES);
+    if (BCryptOpenAlgorithmProvider(&c->alg, BCRYPT_AES_ALGORITHM, NULL, 0) == 0) {
+        DWORD obj_len = 0, got = 0;
+        if (BCryptSetProperty(c->alg, BCRYPT_CHAINING_MODE,
+                              (PUCHAR)BCRYPT_CHAIN_MODE_GCM,
+                              (ULONG)sizeof(BCRYPT_CHAIN_MODE_GCM), 0) == 0 &&
+            BCryptGetProperty(c->alg, BCRYPT_OBJECT_LENGTH,
+                              (PUCHAR)&obj_len, sizeof(obj_len), &got, 0) == 0 &&
+            obj_len > 0) {
+            c->key_obj = (uint8_t *)calloc(1u, obj_len);
+            if (c->key_obj &&
+                BCryptGenerateSymmetricKey(c->alg, &c->key, c->key_obj, obj_len,
+                                           (PUCHAR)c->raw_key, ROSIE_AES256_KEY_BYTES, 0) == 0) {
+                c->hw_ok = true;
+            }
+        }
+        if (!c->hw_ok) {
+            if (c->key) { BCryptDestroyKey(c->key); c->key = NULL; }
+            if (c->key_obj) { free(c->key_obj); c->key_obj = NULL; }
+            BCryptCloseAlgorithmProvider(c->alg, 0);
+            c->alg = NULL;
+        }
+    }
+#else
+    aes256_init(&c->aes, key);
+    uint8_t zero[16] = {0};
+    aes256_encrypt_block(&c->aes, zero, c->h);
+#endif
+    return c;
+}
+
+void rosie_aead_free(RosieAeadCtx *c) {
+    if (!c) return;
+#ifdef ROSIE_HAS_TLS
+    mbedtls_gcm_free(&c->gcm);
+#elif defined(_WIN32)
+    if (c->key) BCryptDestroyKey(c->key);
+    if (c->alg) BCryptCloseAlgorithmProvider(c->alg, 0);
+    if (c->key_obj) {
+        free(c->key_obj);
+        c->key_obj = NULL;
+    }
+    rosie_secure_zero(c->raw_key, sizeof(c->raw_key));
+#else
+    rosie_secure_zero(&c->aes, sizeof(c->aes));
+    rosie_secure_zero(c->h, sizeof(c->h));
+#endif
+    free(c);
+}
+
+bool rosie_aead_encrypt(RosieAeadCtx *c,
+                        const uint8_t nonce[ROSIE_GCM_NONCE_BYTES],
+                        const uint8_t *aad, size_t aad_len,
+                        const uint8_t *pt, size_t pt_len,
+                        uint8_t *ct_out,
+                        uint8_t tag_out[ROSIE_GCM_TAG_BYTES]) {
+    if (!c || !nonce || !tag_out || (pt_len > 0u && (!pt || !ct_out)) || (aad_len > 0u && !aad)) {
+        return false;
+    }
+#ifdef ROSIE_HAS_TLS
+    static const uint8_t k_empty[1] = {0};
+    uint8_t dummy_out[1] = {0};
+    const uint8_t *in_p  = (pt_len > 0u)  ? pt     : k_empty;
+    uint8_t       *out_p = (pt_len > 0u)  ? ct_out : dummy_out;
+    const uint8_t *aad_p = (aad_len > 0u) ? aad    : k_empty;
+    return mbedtls_gcm_crypt_and_tag(&c->gcm, MBEDTLS_GCM_ENCRYPT, pt_len,
+                                     nonce, ROSIE_GCM_NONCE_BYTES,
+                                     aad_p, aad_len, in_p, out_p,
+                                     ROSIE_GCM_TAG_BYTES, tag_out) == 0;
+#elif defined(_WIN32)
+    if (c->hw_ok) {
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+        BCRYPT_INIT_AUTH_MODE_INFO(info);
+        info.pbNonce    = (PUCHAR)nonce;
+        info.cbNonce    = ROSIE_GCM_NONCE_BYTES;
+        info.pbAuthData = (aad_len > 0u) ? (PUCHAR)aad : NULL;
+        info.cbAuthData = (ULONG)aad_len;
+        info.pbTag      = (PUCHAR)tag_out;
+        info.cbTag      = ROSIE_GCM_TAG_BYTES;
+        ULONG out_n = 0;
+        uint8_t dummy[1] = {0};
+        NTSTATUS st = BCryptEncrypt(c->key,
+                                    (pt_len > 0u) ? (PUCHAR)pt : dummy, (ULONG)pt_len,
+                                    &info, NULL, 0,
+                                    (pt_len > 0u) ? (PUCHAR)ct_out : dummy, (ULONG)pt_len,
+                                    &out_n, 0);
+        return st == 0 && out_n == (ULONG)pt_len;
+    }
+    return aes256_gcm_encrypt_ex(c->raw_key, nonce, aad, aad_len, NULL, 0u, pt, pt_len, ct_out, tag_out);
+#else
+    uint8_t j0[16];
+    memcpy(j0, nonce, ROSIE_GCM_NONCE_BYTES);
+    store32_be(j0 + 12u, 1u);
+    if (pt_len > 0u) {
+        uint8_t icb[16];
+        memcpy(icb, j0, 16u);
+        gcm_inc32(icb);
+        gcm_gctr(&c->aes, icb, pt, pt_len, ct_out);
+        rosie_secure_zero(icb, sizeof(icb));
+    }
+    GhashCtx g;
+    ghash_init(&g, c->h);
+    ghash_feed(&g, aad, aad_len);
+    ghash_pad_block(&g);
+    ghash_feed(&g, ct_out, pt_len);
+    ghash_pad_block(&g);
+    uint8_t len_blk[16];
+    store64_be(len_blk,      (uint64_t)aad_len * 8ULL);
+    store64_be(len_blk + 8u, (uint64_t)pt_len * 8ULL);
+    ghash_feed(&g, len_blk, 16u);
+    uint8_t s0[16];
+    aes256_encrypt_block(&c->aes, j0, s0);
+    for (size_t i = 0; i < ROSIE_GCM_TAG_BYTES; i++) tag_out[i] = (uint8_t)(g.y[i] ^ s0[i]);
+    rosie_secure_zero(&g, sizeof(g));
+    rosie_secure_zero(j0, sizeof(j0));
+    rosie_secure_zero(s0, sizeof(s0));
+    return true;
+#endif
+}
+
+bool rosie_aead_decrypt(RosieAeadCtx *c,
+                        const uint8_t nonce[ROSIE_GCM_NONCE_BYTES],
+                        const uint8_t *aad, size_t aad_len,
+                        const uint8_t *ct, size_t ct_len,
+                        const uint8_t tag[ROSIE_GCM_TAG_BYTES],
+                        uint8_t *pt_out) {
+    if (!c || !nonce || !tag || (ct_len > 0u && (!ct || !pt_out)) || (aad_len > 0u && !aad)) {
+        return false;
+    }
+#ifdef ROSIE_HAS_TLS
+    static const uint8_t k_empty[1] = {0};
+    uint8_t dummy_out[1] = {0};
+    const uint8_t *in_p  = (ct_len > 0u)  ? ct     : k_empty;
+    uint8_t       *out_p = (ct_len > 0u)  ? pt_out : dummy_out;
+    const uint8_t *aad_p = (aad_len > 0u) ? aad    : k_empty;
+    int rc = mbedtls_gcm_auth_decrypt(&c->gcm, ct_len, nonce, ROSIE_GCM_NONCE_BYTES,
+                                      aad_p, aad_len, tag, ROSIE_GCM_TAG_BYTES, in_p, out_p);
+    if (rc != 0) {
+        if (pt_out && ct_len > 0u) rosie_secure_zero(pt_out, ct_len);
+        return false;
+    }
+    return true;
+#elif defined(_WIN32)
+    if (c->hw_ok) {
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+        BCRYPT_INIT_AUTH_MODE_INFO(info);
+        info.pbNonce    = (PUCHAR)nonce;
+        info.cbNonce    = ROSIE_GCM_NONCE_BYTES;
+        info.pbAuthData = (aad_len > 0u) ? (PUCHAR)aad : NULL;
+        info.cbAuthData = (ULONG)aad_len;
+        info.pbTag      = (PUCHAR)tag;
+        info.cbTag      = ROSIE_GCM_TAG_BYTES;
+        ULONG out_n = 0;
+        uint8_t dummy[1] = {0};
+        NTSTATUS st = BCryptDecrypt(c->key,
+                                    (ct_len > 0u) ? (PUCHAR)ct : dummy, (ULONG)ct_len,
+                                    &info, NULL, 0,
+                                    (ct_len > 0u) ? (PUCHAR)pt_out : dummy, (ULONG)ct_len,
+                                    &out_n, 0);
+        if (st != 0 || out_n != (ULONG)ct_len) {
+            if (pt_out && ct_len > 0u) rosie_secure_zero(pt_out, ct_len);
+            return false;
+        }
+        return true;
+    }
+    return aes256_gcm_decrypt_ex(c->raw_key, nonce, aad, aad_len, NULL, 0u, ct, ct_len, tag, pt_out);
+#else
+    uint8_t j0[16];
+    memcpy(j0, nonce, ROSIE_GCM_NONCE_BYTES);
+    store32_be(j0 + 12u, 1u);
+    GhashCtx g;
+    ghash_init(&g, c->h);
+    ghash_feed(&g, aad, aad_len);
+    ghash_pad_block(&g);
+    ghash_feed(&g, ct, ct_len);
+    ghash_pad_block(&g);
+    uint8_t len_blk[16];
+    store64_be(len_blk,      (uint64_t)aad_len * 8ULL);
+    store64_be(len_blk + 8u, (uint64_t)ct_len * 8ULL);
+    ghash_feed(&g, len_blk, 16u);
+    uint8_t s0[16], exp_tag[ROSIE_GCM_TAG_BYTES];
+    aes256_encrypt_block(&c->aes, j0, s0);
+    for (size_t i = 0; i < ROSIE_GCM_TAG_BYTES; i++) exp_tag[i] = (uint8_t)(g.y[i] ^ s0[i]);
+    bool ok = rosie_ct_memeq(exp_tag, tag, ROSIE_GCM_TAG_BYTES);
+    if (!ok) {
+        if (pt_out && ct_len > 0u) rosie_secure_zero(pt_out, ct_len);
+    } else if (ct_len > 0u) {
+        uint8_t icb[16];
+        memcpy(icb, j0, 16u);
+        gcm_inc32(icb);
+        gcm_gctr(&c->aes, icb, ct, ct_len, pt_out);
+        rosie_secure_zero(icb, sizeof(icb));
+    }
+    rosie_secure_zero(&g, sizeof(g));
+    rosie_secure_zero(j0, sizeof(j0));
+    rosie_secure_zero(s0, sizeof(s0));
+    rosie_secure_zero(exp_tag, sizeof(exp_tag));
+    return ok;
+#endif
+}
+
 bool rosie_aes256_gcm_encrypt(const uint8_t key[ROSIE_AES256_KEY_BYTES],
                               const uint8_t nonce[ROSIE_GCM_NONCE_BYTES],
                               const uint8_t *aad, size_t aad_len,
                               const uint8_t *pt, size_t pt_len,
                               uint8_t *ct_out,
                               uint8_t tag_out[ROSIE_GCM_TAG_BYTES]) {
+#ifdef ROSIE_HAS_TLS
+    if (!key || !nonce || !tag_out || (pt_len > 0u && (!pt || !ct_out)) || (aad_len > 0u && !aad)) {
+        return false;
+    }
+    static const uint8_t k_empty[1] = {0};
+    uint8_t dummy_out[1] = {0};
+    mbedtls_gcm_context gcm;
+    mbedtls_gcm_init(&gcm);
+    bool ok = (mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key, 256u) == 0 &&
+               mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, pt_len,
+                                         nonce, ROSIE_GCM_NONCE_BYTES,
+                                         (aad_len > 0u) ? aad : k_empty, aad_len,
+                                         (pt_len > 0u) ? pt : k_empty,
+                                         (pt_len > 0u) ? ct_out : dummy_out,
+                                         ROSIE_GCM_TAG_BYTES, tag_out) == 0);
+    mbedtls_gcm_free(&gcm);
+    return ok;
+#else
     return aes256_gcm_encrypt_ex(key, nonce, aad, aad_len, NULL, 0,
                                  pt, pt_len, ct_out, tag_out);
+#endif
 }
 
 bool rosie_aes256_gcm_decrypt(const uint8_t key[ROSIE_AES256_KEY_BYTES],
@@ -1995,8 +2250,32 @@ bool rosie_aes256_gcm_decrypt(const uint8_t key[ROSIE_AES256_KEY_BYTES],
                               const uint8_t *ct, size_t ct_len,
                               const uint8_t tag[ROSIE_GCM_TAG_BYTES],
                               uint8_t *pt_out) {
+#ifdef ROSIE_HAS_TLS
+    if (!key || !nonce || !tag || (ct_len > 0u && (!ct || !pt_out)) || (aad_len > 0u && !aad)) {
+        return false;
+    }
+    static const uint8_t k_empty[1] = {0};
+    uint8_t dummy_out[1] = {0};
+    mbedtls_gcm_context gcm;
+    mbedtls_gcm_init(&gcm);
+    int rc = -1;
+    if (mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key, 256u) == 0) {
+        rc = mbedtls_gcm_auth_decrypt(&gcm, ct_len, nonce, ROSIE_GCM_NONCE_BYTES,
+                                      (aad_len > 0u) ? aad : k_empty, aad_len,
+                                      tag, ROSIE_GCM_TAG_BYTES,
+                                      (ct_len > 0u) ? ct : k_empty,
+                                      (ct_len > 0u) ? pt_out : dummy_out);
+    }
+    mbedtls_gcm_free(&gcm);
+    if (rc != 0) {
+        if (pt_out && ct_len > 0u) rosie_secure_zero(pt_out, ct_len);
+        return false;
+    }
+    return true;
+#else
     return aes256_gcm_decrypt_ex(key, nonce, aad, aad_len, NULL, 0,
                                  ct, ct_len, tag, pt_out);
+#endif
 }
 
 bool rosie_pqc_seal_envelope(const uint8_t key[ROSIE_AES256_KEY_BYTES],

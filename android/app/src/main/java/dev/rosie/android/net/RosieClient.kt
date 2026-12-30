@@ -623,6 +623,8 @@ class RosieClient(
         codecPref: Int,
         wantUdp: Boolean,
         wantAudio: Boolean,
+        localUdpPort: Int = 0,
+        localLanIp: String = "",
     ): Boolean {
         var flags = 0
         if (wantUdp) flags = flags or VwpProtocol.MSETUP_FLAG_WANT_UDP
@@ -634,6 +636,8 @@ class RosieClient(
                 codecPref = codecPref,
                 flags = flags,
                 audioCodec = 2,
+                udpPort = localUdpPort,
+                lanIp = localLanIp,
             ),
         )
         return sendRaw(frame)

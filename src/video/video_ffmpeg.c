@@ -65,6 +65,9 @@ struct RosieVideoEnc {
     AVFilterGraph     *vpp_graph;
     AVFilterContext   *vpp_src;
     AVFilterContext   *vpp_sink;
+    AVFrame           *vpp_drm_f;
+    AVFrame           *vpp_va_in;
+    AVFrame           *vpp_va_nv;
     int32_t            vpp_src_w;
     int32_t            vpp_src_h;
     uint32_t           vpp_fourcc;
@@ -82,6 +85,9 @@ static const char *vaapi_render_node(void) {
 static void ff_release_dmabuf_vpp(RosieVideoEnc *e) {
     if (!e) return;
 #ifdef ROSIE_HAS_DMABUF_VAAPI
+    if (e->vpp_va_nv)    av_frame_free(&e->vpp_va_nv);
+    if (e->vpp_va_in)    av_frame_free(&e->vpp_va_in);
+    if (e->vpp_drm_f)    av_frame_free(&e->vpp_drm_f);
     if (e->vpp_graph)    avfilter_graph_free(&e->vpp_graph);
     e->vpp_src  = NULL;
     e->vpp_sink = NULL;
@@ -157,6 +163,7 @@ static bool try_open_encoder(RosieVideoEnc *e,
     ctx->framerate       = (AVRational){ fps > 0 ? fps : 60, 1 };
     ctx->gop_size        = 3600; /* On-demand IDR only (30s@120fps / 60s@60fps) -> zero periodic IDR Wi-Fi spikes! */
     ctx->max_b_frames    = 0;
+    ctx->refs            = 1;    /* 1-ref zero-reorder DPB (sps_max_num_reorder_pics=0 on MediaTek/Qualcomm VPUs!) */
     ctx->color_primaries = AVCOL_PRI_BT709;
     ctx->color_trc       = AVCOL_TRC_BT709;
     ctx->colorspace      = AVCOL_SPC_BT709;
@@ -165,8 +172,9 @@ static bool try_open_encoder(RosieVideoEnc *e,
     ctx->rc_max_rate  = is_vaapi ? 0 : (int64_t)bitrate_kbps * 1250LL;
     ctx->rc_buffer_size = is_vaapi ? 0 : (int)(bitrate_kbps * 500);
     ctx->thread_count = is_vaapi ? 1 : 4;
-    /* Keep SPS/PPS/VPS inline in the Annex-B stream so mobile decoders recover on any IDR! */
+    /* Keep SPS/PPS/VPS inline + signal LOW_DELAY so mobile VPUs emit frames with 0-frame DPB hold! */
     ctx->flags       &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
+    ctx->flags       |= AV_CODEC_FLAG_LOW_DELAY;
 
     AVBufferRef *hw_dev = NULL;
     AVBufferRef *hw_frames = NULL;
@@ -235,7 +243,11 @@ static bool try_open_encoder(RosieVideoEnc *e,
         ctx->bit_rate       = br_bps;
         ctx->rc_max_rate    = max_bps;
         ctx->rc_buffer_size = (int)vbv_bits;
+        int64_t max_frame_b = (frame_bits / 8LL) * 4LL;
+        if (max_frame_b < 120000LL) max_frame_b = 120000LL;
+        if (max_frame_b > 360000LL) max_frame_b = 360000LL;
         (void)av_opt_set(ctx->priv_data, "rc_mode", "VBR", 0);
+        (void)av_opt_set_int(ctx->priv_data, "max_frame_size", max_frame_b, 0);
         (void)av_opt_set_int(ctx->priv_data, "idr_interval", 0, 0);
         (void)av_opt_set_int(ctx->priv_data, "async_depth", 1, 0);
         if (strcmp(enc_name, "h264_vaapi") == 0) {
@@ -704,6 +716,14 @@ static bool ensure_dmabuf_vpp(RosieVideoEnc *e, int32_t src_w, int32_t src_h, ui
         return false;
     }
 
+    e->vpp_drm_f = av_frame_alloc();
+    e->vpp_va_in = av_frame_alloc();
+    e->vpp_va_nv = av_frame_alloc();
+    if (!e->vpp_drm_f || !e->vpp_va_in || !e->vpp_va_nv) {
+        ff_release_dmabuf_vpp(e);
+        return false;
+    }
+
     e->vpp_src_w  = src_w;
     e->vpp_src_h  = src_h;
     e->vpp_fourcc = fourcc;
@@ -742,15 +762,13 @@ static bool ff_encode_gpu(RosieVideoEnc       *e,
     desc.layers[0].planes[0].offset = (ptrdiff_t)gpu->dmabuf_offset;
     desc.layers[0].planes[0].pitch  = (ptrdiff_t)gpu->dmabuf_stride;
 
-    AVFrame *drm_f = av_frame_alloc();
-    AVFrame *va_in = av_frame_alloc();
-    AVFrame *va_nv = av_frame_alloc();
-    if (!drm_f || !va_in || !va_nv) {
-        av_frame_free(&drm_f);
-        av_frame_free(&va_in);
-        av_frame_free(&va_nv);
-        return false;
-    }
+    AVFrame *drm_f = e->vpp_drm_f;
+    AVFrame *va_in = e->vpp_va_in;
+    AVFrame *va_nv = e->vpp_va_nv;
+    if (!drm_f || !va_in || !va_nv) return false;
+    av_frame_unref(drm_f);
+    av_frame_unref(va_in);
+    av_frame_unref(va_nv);
 
     drm_f->format        = AV_PIX_FMT_DRM_PRIME;
     drm_f->width         = gpu->width;
@@ -758,9 +776,9 @@ static bool ff_encode_gpu(RosieVideoEnc       *e,
     drm_f->hw_frames_ctx = av_buffer_ref(e->drm_frames);
     drm_f->buf[0]        = av_buffer_create((uint8_t *)&desc, sizeof(desc), dmabuf_desc_noop_free, NULL, 0);
     if (!drm_f->buf[0]) {
-        av_frame_free(&va_nv);
-        av_frame_free(&va_in);
-        av_frame_free(&drm_f);
+        av_frame_unref(va_nv);
+        av_frame_unref(va_in);
+        av_frame_unref(drm_f);
         return false;
     }
     drm_f->data[0]       = drm_f->buf[0]->data;
@@ -798,6 +816,9 @@ static bool ff_encode_gpu(RosieVideoEnc       *e,
                         ff_release_codec_only(e);
                         if (try_open_encoder(e, saved_name, true, saved_w, saved_h, saved_fps, saved_br) &&
                             ensure_dmabuf_vpp(e, gpu->width, gpu->height, gpu->drm_fourcc)) {
+                            drm_f = e->vpp_drm_f;
+                            va_in = e->vpp_va_in;
+                            va_nv = e->vpp_va_nv;
                             av_frame_unref(drm_f);
                             drm_f->format        = AV_PIX_FMT_DRM_PRIME;
                             drm_f->width         = gpu->width;
@@ -856,9 +877,9 @@ static bool ff_encode_gpu(RosieVideoEnc       *e,
         }
     }
 
-    av_frame_free(&va_nv);
-    av_frame_free(&va_in);
-    av_frame_free(&drm_f);
+    if (e->vpp_va_nv) av_frame_unref(e->vpp_va_nv);
+    if (e->vpp_va_in) av_frame_unref(e->vpp_va_in);
+    if (e->vpp_drm_f) av_frame_unref(e->vpp_drm_f);
     return ok;
 }
 #endif /* ROSIE_HAS_DMABUF_VAAPI */

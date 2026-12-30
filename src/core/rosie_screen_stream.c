@@ -280,12 +280,20 @@ void rosie_screen_stream_on_ack(RosieScreenStream *st, const VwpScreenAckMsg *ac
 
     if (ack->flags & 1u) {
         st->force_keyframe = true;
-        /* AIMD Congestion Control: on packet-loss NACK, back off immediately (x 0.65) with 800ms guard
-         * so an oversubscribed Wi-Fi/Tailscale link stabilizes cleanly instead of freeze-looping! */
+        /* Burst-aware AIMD Congestion Control:
+         *  - 1 isolated NACK within 1.5s -> gentle x 0.85 trim (prevents collapsing to 1.6 Mbps on a stray blip!)
+         *  - 2+ NACKs within 1.5s -> real congestion backoff (x 0.70) with 700ms guard. */
+        if (st->nack_window_start_us == 0u || now_us > st->nack_window_start_us + 1500000ULL) {
+            st->nack_window_start_us = now_us;
+            st->nack_window_count    = 1u;
+        } else {
+            st->nack_window_count++;
+        }
         if (st->auto_quality && st->video_enc &&
-            (st->last_nack_us == 0u || now_us >= st->last_nack_us + 800000ULL)) {
+            (st->last_nack_us == 0u || now_us >= st->last_nack_us + 700000ULL)) {
             int32_t lo = st->min_bitrate_kbps >= 500 ? st->min_bitrate_kbps : 1500;
-            int32_t next_br = (int32_t)(((int64_t)st->video_bitrate_kbps * 65LL) / 100LL);
+            int64_t num = (st->nack_window_count >= 2u) ? 70LL : 85LL;
+            int32_t next_br = (int32_t)(((int64_t)st->video_bitrate_kbps * num) / 100LL);
             if (next_br < lo) next_br = lo;
             if (next_br < st->video_bitrate_kbps) {
                 st->video_bitrate_kbps = next_br;
@@ -303,13 +311,13 @@ void rosie_screen_stream_on_ack(RosieScreenStream *st, const VwpScreenAckMsg *ac
                                  ? dec : (0.75 * st->stats.ewma_decode_us + 0.25 * dec);
     }
 
-    uint64_t sent_t = st->sent_ts_ring[ack->acked_seq & 7u];
+    uint64_t sent_t = st->sent_ts_ring[ack->acked_seq & 31u];
     if (sent_t > 0u && now_us >= sent_t && (now_us - sent_t) < 2000000ULL) {
         double rtt = (double)(now_us - sent_t);
         st->stats.ewma_rtt_us = (st->stats.ewma_rtt_us <= 0.0)
                               ? rtt : (0.60 * st->stats.ewma_rtt_us + 0.40 * rtt);
 
-        /* Smooth AIMD adaptive quality & bitrate: ramp up ONLY after 2s loss-free & low RTT! */
+        /* Smooth AIMD adaptive quality & bitrate: crisp +15%/s recovery on clean low-RTT links! */
         if (st->auto_quality) {
             if (st->stats.ewma_rtt_us > 55000.0 && st->active_quality > 45u) {
                 uint8_t step = (st->stats.ewma_rtt_us > 100000.0) ? 8u : 4u;
@@ -319,18 +327,18 @@ void rosie_screen_stream_on_ack(RosieScreenStream *st, const VwpScreenAckMsg *ac
                 st->active_quality = next_q > st->target_quality ? st->target_quality : next_q;
             }
             if (st->video_enc &&
-                (st->last_br_step_us == 0u || now_us >= st->last_br_step_us + 1000000ULL)) {
+                (st->last_br_step_us == 0u || now_us >= st->last_br_step_us + 900000ULL)) {
                 int32_t lo = st->min_bitrate_kbps >= 500 ? st->min_bitrate_kbps : 1500;
                 int32_t hi = st->max_bitrate_kbps >= lo  ? st->max_bitrate_kbps : 24000;
                 int32_t next_br = st->video_bitrate_kbps;
-                bool loss_free_2s = (st->last_nack_us == 0u || now_us >= st->last_nack_us + 2000000ULL);
+                bool loss_free = (st->last_nack_us == 0u || now_us >= st->last_nack_us + 1200000ULL);
                 if (st->stats.ewma_rtt_us > 45000.0 && next_br > lo) {
-                    next_br = (int32_t)(((int64_t)next_br * 80LL) / 100LL);
+                    next_br = (int32_t)(((int64_t)next_br * 82LL) / 100LL);
                     if (next_br < lo) next_br = lo;
-                } else if (loss_free_2s && st->stats.ewma_rtt_us < 20000.0 && next_br < hi) {
-                    int32_t bump = next_br / 10;
-                    if (bump < 1000) bump = 1000;
-                    if (bump > 15000) bump = 15000;
+                } else if (loss_free && st->stats.ewma_rtt_us < 22000.0 && next_br < hi) {
+                    int32_t bump = (int32_t)(((int64_t)next_br * 15LL) / 100LL);
+                    if (bump < 1500) bump = 1500;
+                    if (bump > 25000) bump = 25000;
                     next_br += bump;
                     if (next_br > hi) next_br = hi;
                 }
@@ -415,7 +423,7 @@ RosieScreenFrameResult rosie_screen_stream_process_gpu(RosieScreenStream   *st,
     st->last_sent_seq = fseq;
     st->last_sent_us  = now_us;
     st->last_gpu_seq  = gpu->frame_seq;
-    st->sent_ts_ring[fseq & 7u] = now_us;
+    st->sent_ts_ring[fseq & 31u] = now_us;
     st->force_keyframe = false;
 
     st->stats.frames_encoded++;
@@ -521,7 +529,7 @@ RosieScreenFrameResult rosie_screen_stream_process(RosieScreenStream *st,
                 st->last_sent_seq   = fseq;
                 st->last_sent_us    = now_us;
                 st->last_video_hash = fhash;
-                st->sent_ts_ring[fseq & 7u] = now_us;
+                st->sent_ts_ring[fseq & 31u] = now_us;
                 st->force_keyframe  = false;
 
                 st->stats.frames_encoded++;
@@ -667,7 +675,7 @@ RosieScreenFrameResult rosie_screen_stream_process(RosieScreenStream *st,
     uint32_t fseq = st->next_seq++;
     st->last_sent_seq = fseq;
     st->last_sent_us  = now_us;
-    st->sent_ts_ring[fseq & 7u] = now_us;
+    st->sent_ts_ring[fseq & 31u] = now_us;
     st->force_keyframe = false;
 
     st->stats.frames_encoded++;

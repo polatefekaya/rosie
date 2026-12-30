@@ -127,8 +127,10 @@ typedef struct {
     uint64_t last_sent_us;
     uint64_t last_ack_us;
     uint64_t last_nack_us;
+    uint64_t nack_window_start_us;
+    uint32_t nack_window_count;
     uint64_t last_br_step_us;
-    uint64_t sent_ts_ring[8]; /* monotonic send time per (seq & 7) for exact RTT */
+    uint64_t sent_ts_ring[32]; /* monotonic send time per (seq & 31) for exact RTT at 120 fps */
 
     /* Last source capture geometry (used for exact remote-input coordinate mapping!) */
     int32_t  last_src_x;

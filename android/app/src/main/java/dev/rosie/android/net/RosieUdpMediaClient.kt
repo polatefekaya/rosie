@@ -2,7 +2,9 @@ package dev.rosie.android.net
 
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
@@ -33,6 +35,7 @@ object RosieUdpCrypto {
     const val VIDEO_FRAG_HDR: Int = 34
     const val VIDEO_FEC_HDR: Int = 36
     const val VIDEO_FEC_BLK_HDR: Int = 38
+    const val VIDEO_RS_HDR: Int = 40
     const val VIDEO_MAX_CHUNK: Int = 1360
     const val VIDEO_MAX_FRAGS: Int = 2048
     const val FEC_GROUP_SIZE: Int = 16
@@ -48,6 +51,39 @@ object RosieUdpCrypto {
     const val PKT_VIDEO_FEC: Int = 6
     const val PKT_VIDEO_FEC_BLK: Int = 7
     const val PKT_INPUT_REL: Int = 8
+    const val PKT_VIDEO_RS: Int = 9
+
+    /** Discover active RFC 1918 local Wi-Fi/Ethernet IPv4 (excludes loopback & Tailscale 100.64/10). */
+    fun detectLocalLanIpv4(): String {
+        return try {
+            var fallback = ""
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return ""
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
+                val n = iface.name.lowercase()
+                if (n.startsWith("tun") || n.startsWith("tailscale") || n.startsWith("wg") || n.startsWith("rmnet")) {
+                    continue
+                }
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr !is Inet4Address || addr.isLoopbackAddress) continue
+                    val b = addr.address
+                    val a = b[0].toInt() and 0xFF
+                    val c = b[1].toInt() and 0xFF
+                    val isRfc1918 = (a == 192 && c == 168) || a == 10 || (a == 172 && c in 16..31)
+                    if (!isRfc1918) continue
+                    val host = addr.hostAddress ?: continue
+                    if (n.startsWith("wlan") || n.startsWith("eth")) return host
+                    if (fallback.isEmpty()) fallback = host
+                }
+            }
+            fallback
+        } catch (_: Throwable) {
+            ""
+        }
+    }
 
     data class OpenedPacket(
         val pktType: Int,
@@ -268,60 +304,73 @@ data class UdpMediaTelemetry(
 )
 
 /**
- * Pure-JVM latest-frame-wins video fragment reassembler with Block-Interleaved XOR FEC
- * supporting BOTH `8`-fragment IDR blocks and `16`-fragment P-frame blocks across up to
- * `2048` fragments (~2.78 MB frames) with 0 ms single-drop recovery per block!
+ * Pure-JVM 4-slot jitter-aware video fragment reassembler with Systematic Cauchy Reed-Solomon
+ * `GF(2^8)` FEC (`PKT_VIDEO_RS` — recovers up to 4 consecutive Wi-Fi burst drops per 16-frag block!)
+ * plus backward-compatible Block-XOR & Legacy-XOR FEC.
+ *
+ * Out-of-order packets or trailing parity shards from frame `N` are NEVER murdered by frame `N+1`
+ * arriving early: incomplete frames stay alive for a `14 ms` grace window (or until evicted by `N+4`).
  */
 class UdpVideoReassembler(
     private val onFrameComplete: (VwpProtocol.ScreenFrameMsg) -> Unit,
     private val onPacketLoss: (droppedFrameSeq: Int) -> Unit = {},
     private val onFecRecovered: () -> Unit = {},
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val outOfOrderGraceMs: Long = 14L,
 ) {
-    private var curSeq: Int = -1
-    private var curFragCount: Int = 0
-    private var receivedCount: Int = 0
-    private var frags: Array<ByteArray?> = emptyArray()
+    private class RsBlockState(val start: Int, val k: Int, val m: Int, val lastLen: Int) {
+        val parity: Array<ByteArray?> = arrayOfNulls(m)
+        var parityCount: Int = 0
+        var maxShardLen: Int = 0
+    }
 
-    // Legacy single-block FEC (small frames <= 16 frags)
-    private var fecParity: ByteArray? = null
-    private var fecLastChunkLen: Int = 0
+    private class FrameSlot(
+        val seq: Int,
+        val fragCount: Int,
+        val flags: Int,
+        val codec: Int,
+        val srcW: Int,
+        val srcH: Int,
+        val streamW: Int,
+        val streamH: Int,
+        val rectX: Int,
+        val rectY: Int,
+        val rectW: Int,
+        val rectH: Int,
+        val cursorX: Int,
+        val cursorY: Int,
+        val encodeUs: Int,
+    ) {
+        val frags: Array<ByteArray?> = arrayOfNulls(fragCount)
+        var receivedCount: Int = 0
+        var supersededAtMs: Long = 0L
 
-    // Variable-stride Block XOR FEC (indexed by `groupStart / 8` -> handles BOTH 8-frag IDR & 16-frag P blocks!)
-    private var blkParity: Array<ByteArray?> = emptyArray()
-    private var blkStart: IntArray = IntArray(0)
-    private var blkLastLen: IntArray = IntArray(0)
-    private var blkGroupCount: IntArray = IntArray(0)
+        // Legacy single-block XOR FEC
+        var fecParity: ByteArray? = null
+        var fecLastChunkLen: Int = 0
 
-    private var flags: Int = 0
-    private var codec: Int = 0
-    private var srcW: Int = 0
-    private var srcH: Int = 0
-    private var streamW: Int = 0
-    private var streamH: Int = 0
-    private var rectX: Int = 0
-    private var rectY: Int = 0
-    private var rectW: Int = 0
-    private var rectH: Int = 0
-    private var cursorX: Int = 0
-    private var cursorY: Int = 0
-    private var encodeUs: Int = 0
+        // Legacy block-interleaved XOR FEC (indexed by groupStart / 8)
+        val nBlkSlots: Int = (fragCount + RosieUdpCrypto.FEC_GROUP_IDR - 1) / RosieUdpCrypto.FEC_GROUP_IDR
+        val blkParity: Array<ByteArray?> = arrayOfNulls(nBlkSlots)
+        val blkStart: IntArray = IntArray(nBlkSlots)
+        val blkLastLen: IntArray = IntArray(nBlkSlots)
+        val blkGroupCount: IntArray = IntArray(nBlkSlots)
+
+        // Systematic Cauchy Reed-Solomon GF(2^8) blocks (indexed by blkStart / 8)
+        val rsBlocks: Array<RsBlockState?> = arrayOfNulls(nBlkSlots)
+    }
+
+    private val slots: Array<FrameSlot?> = arrayOfNulls(4)
+    private var highestSeenSeq: Int = -1
     private var lastCompletedSeq: Int = -1
 
     fun reset() {
-        curSeq = -1
-        curFragCount = 0
-        receivedCount = 0
-        frags = emptyArray()
-        fecParity = null
-        fecLastChunkLen = 0
-        blkParity = emptyArray()
-        blkStart = IntArray(0)
-        blkLastLen = IntArray(0)
-        blkGroupCount = IntArray(0)
+        for (i in slots.indices) slots[i] = null
+        highestSeenSeq = -1
         lastCompletedSeq = -1
     }
 
-    private fun startNewFrame(
+    private fun getOrCreateSlot(
         fseq: Int,
         fcnt: Int,
         fFlags: Int,
@@ -337,49 +386,103 @@ class UdpVideoReassembler(
         fCursorX: Int,
         fCursorY: Int,
         fEncUs: Int,
-    ) {
-        if (curSeq >= 0 && receivedCount < curFragCount) {
-            val dropped = curSeq
-            curSeq = -1
-            onPacketLoss(dropped)
+    ): FrameSlot? {
+        if (lastCompletedSeq >= 0 && fseq <= lastCompletedSeq) return null
+        if (highestSeenSeq >= 0 && fseq < highestSeenSeq - 3) return null
+
+        val idx = fseq and 3
+        val existing = slots[idx]
+        if (existing != null && existing.seq == fseq) {
+            return existing
         }
-        curSeq = fseq
-        curFragCount = fcnt
-        receivedCount = 0
-        frags = arrayOfNulls(fcnt)
-        fecParity = null
-        fecLastChunkLen = 0
-        val nSlots = (fcnt + RosieUdpCrypto.FEC_GROUP_IDR - 1) / RosieUdpCrypto.FEC_GROUP_IDR
-        blkParity = arrayOfNulls(nSlots)
-        blkStart = IntArray(nSlots)
-        blkLastLen = IntArray(nSlots)
-        blkGroupCount = IntArray(nSlots)
-        flags = fFlags
-        codec = fCodec
-        srcW = fSrcW
-        srcH = fSrcH
-        streamW = fStreamW
-        streamH = fStreamH
-        rectX = fRectX
-        rectY = fRectY
-        rectW = fRectW
-        rectH = fRectH
-        cursorX = fCursorX
-        cursorY = fCursorY
-        encodeUs = fEncUs
+
+        val nowMs = clockMs()
+        // If this ring slot holds an older incomplete frame, evict it cleanly as lost
+        if (existing != null) {
+            val dropped = existing.seq
+            slots[idx] = null
+            if (dropped > lastCompletedSeq) {
+                lastCompletedSeq = dropped
+                onPacketLoss(dropped)
+            }
+        }
+
+        // Mark any older incomplete frames as superseded so their grace window begins
+        if (fseq > highestSeenSeq) {
+            highestSeenSeq = fseq
+            for (i in slots.indices) {
+                val other = slots[i] ?: continue
+                if (other.seq < fseq && other.supersededAtMs == 0L) {
+                    other.supersededAtMs = nowMs
+                }
+            }
+        }
+
+        val fresh = FrameSlot(
+            fseq, fcnt, fFlags, fCodec, fSrcW, fSrcH, fStreamW, fStreamH,
+            fRectX, fRectY, fRectW, fRectH, fCursorX, fCursorY, fEncUs,
+        )
+        slots[idx] = fresh
+        expireStaleSlots(nowMs)
+        return fresh
     }
 
-    private fun tryRecoverBlock(slot: Int) {
-        if (slot < 0 || slot >= blkParity.size) return
-        val par = blkParity[slot] ?: return
-        val gStart = blkStart[slot]
-        val gCnt = blkGroupCount[slot]
-        if (gCnt < 2 || gStart < 0 || gStart + gCnt > curFragCount) return
+    fun expireStaleSlots(nowMs: Long = clockMs()) {
+        // Expire older incomplete frames only after the out-of-order grace window elapses
+        var oldestExpired = -1
+        for (i in slots.indices) {
+            val s = slots[i] ?: continue
+            if (s.supersededAtMs > 0L && (nowMs - s.supersededAtMs) >= outOfOrderGraceMs) {
+                slots[i] = null
+                if (s.seq > oldestExpired) oldestExpired = s.seq
+            }
+        }
+        if (oldestExpired > lastCompletedSeq) {
+            lastCompletedSeq = oldestExpired
+            onPacketLoss(oldestExpired)
+            emitCompletedFrames()
+        }
+    }
+
+    private fun tryRecoverRsBlock(s: FrameSlot, rs: RsBlockState) {
+        if (rs.parityCount <= 0 || rs.maxShardLen <= 0) return
+        if (rs.start < 0 || rs.start + rs.k > s.fragCount) return
+        var missingData = 0
+        for (i in 0 until rs.k) {
+            if (s.frags[rs.start + i] == null) missingData++
+        }
+        if (missingData == 0 || missingData > rs.parityCount) return
+
+        val shards = arrayOfNulls<ByteArray>(rs.k + rs.m)
+        for (i in 0 until rs.k) shards[i] = s.frags[rs.start + i]
+        for (p in 0 until rs.m) shards[rs.k + p] = rs.parity[p]
+
+        if (RosieFec.decodeMissingInPlace(shards, rs.k, rs.m, rs.maxShardLen, rs.lastLen)) {
+            var recoveredNow = 0
+            for (i in 0 until rs.k) {
+                if (s.frags[rs.start + i] == null && shards[i] != null) {
+                    s.frags[rs.start + i] = shards[i]
+                    s.receivedCount++
+                    recoveredNow++
+                }
+            }
+            if (recoveredNow > 0) {
+                for (r in 0 until recoveredNow) onFecRecovered()
+            }
+        }
+    }
+
+    private fun tryRecoverBlock(s: FrameSlot, slot: Int) {
+        if (slot < 0 || slot >= s.blkParity.size) return
+        val par = s.blkParity[slot] ?: return
+        val gStart = s.blkStart[slot]
+        val gCnt = s.blkGroupCount[slot]
+        if (gCnt < 2 || gStart < 0 || gStart + gCnt > s.fragCount) return
 
         var missingIdx = -1
         var missingCount = 0
         for (i in gStart until gStart + gCnt) {
-            if (frags[i] == null) {
+            if (s.frags[i] == null) {
                 missingIdx = i
                 missingCount++
                 if (missingCount > 1) return
@@ -389,100 +492,140 @@ class UdpVideoReassembler(
 
         val recovered = par.copyOf()
         for (i in gStart until gStart + gCnt) {
-            val c = frags[i] ?: continue
+            val c = s.frags[i] ?: continue
             val n = minOf(c.size, recovered.size)
             for (b in 0 until n) {
                 recovered[b] = (recovered[b].toInt() xor c[b].toInt()).toByte()
             }
         }
         val exactLen = if (missingIdx == gStart + gCnt - 1) {
-            blkLastLen[slot].coerceIn(1, recovered.size)
+            s.blkLastLen[slot].coerceIn(1, recovered.size)
         } else {
             recovered.size
         }
-        frags[missingIdx] = if (exactLen == recovered.size) recovered else recovered.copyOf(exactLen)
-        blkParity[slot] = null
-        receivedCount++
+        s.frags[missingIdx] = if (exactLen == recovered.size) recovered else recovered.copyOf(exactLen)
+        s.blkParity[slot] = null
+        s.receivedCount++
         onFecRecovered()
     }
 
-    private fun tryCompleteFrame() {
-        if (curSeq < 0 || curFragCount <= 0) return
-
-        if (receivedCount < curFragCount && blkParity.isNotEmpty()) {
-            for (s in blkParity.indices) {
-                if (blkParity[s] != null) tryRecoverBlock(s)
+    private fun tryCompleteSlot(s: FrameSlot) {
+        if (s.receivedCount < s.fragCount) {
+            for (i in s.rsBlocks.indices) {
+                val rs = s.rsBlocks[i] ?: continue
+                tryRecoverRsBlock(s, rs)
+                if (s.receivedCount == s.fragCount) break
             }
         }
-
-        if (receivedCount == curFragCount - 1 && fecParity != null && curFragCount >= 2) {
+        if (s.receivedCount < s.fragCount && s.blkParity.isNotEmpty()) {
+            for (idx in s.blkParity.indices) {
+                if (s.blkParity[idx] != null) tryRecoverBlock(s, idx)
+            }
+        }
+        if (s.receivedCount == s.fragCount - 1 && s.fecParity != null && s.fragCount >= 2) {
             var missingIdx = -1
-            for (i in 0 until curFragCount) {
-                if (frags[i] == null) {
+            for (i in 0 until s.fragCount) {
+                if (s.frags[i] == null) {
                     missingIdx = i
                     break
                 }
             }
             if (missingIdx >= 0) {
-                val par = fecParity!!
+                val par = s.fecParity!!
                 val recovered = par.copyOf()
-                for (i in 0 until curFragCount) {
-                    val c = frags[i] ?: continue
+                for (i in 0 until s.fragCount) {
+                    val c = s.frags[i] ?: continue
                     val n = minOf(c.size, recovered.size)
                     for (b in 0 until n) {
                         recovered[b] = (recovered[b].toInt() xor c[b].toInt()).toByte()
                     }
                 }
-                val exactLen = if (missingIdx == curFragCount - 1) {
-                    fecLastChunkLen.coerceIn(1, recovered.size)
+                val exactLen = if (missingIdx == s.fragCount - 1) {
+                    s.fecLastChunkLen.coerceIn(1, recovered.size)
                 } else {
                     recovered.size
                 }
-                frags[missingIdx] = if (exactLen == recovered.size) recovered else recovered.copyOf(exactLen)
-                receivedCount++
+                s.frags[missingIdx] = if (exactLen == recovered.size) recovered else recovered.copyOf(exactLen)
+                s.receivedCount++
                 onFecRecovered()
             }
         }
 
-        if (receivedCount != curFragCount) return
+        if (s.receivedCount != s.fragCount) return
 
-        var totalBytes = 0
-        for (i in 0 until curFragCount) {
-            totalBytes += frags[i]?.size ?: return
+        // Flush any completed frames in sequence order! (If an older frame in the ring is ALSO
+        // complete, emit it first; if older frames are still waiting inside grace window, wait for
+        // them ONLY if this is NOT a keyframe and an older frame is < graceMs old!)
+        val isKey = (s.flags and VwpProtocol.SFRAME_FLAG_KEYFRAME) != 0
+        if (isKey) {
+            // A fresh keyframe makes all older incomplete frames obsolete immediately — discard silently!
+            for (i in slots.indices) {
+                val other = slots[i] ?: continue
+                if (other.seq < s.seq) slots[i] = null
+            }
         }
-        val full = ByteArray(totalBytes)
-        var pos = 0
-        for (i in 0 until curFragCount) {
-            val c = frags[i] ?: return
-            System.arraycopy(c, 0, full, pos, c.size)
-            pos += c.size
+        emitCompletedFrames()
+    }
+
+    private fun emitCompletedFrames() {
+        while (true) {
+            var bestIdx = -1
+            var bestSeq = Int.MAX_VALUE
+            for (i in slots.indices) {
+                val cand = slots[i] ?: continue
+                if (cand.seq < bestSeq) {
+                    bestSeq = cand.seq
+                    bestIdx = i
+                }
+            }
+            if (bestIdx < 0) return
+            val oldest = slots[bestIdx] ?: return
+            if (oldest.receivedCount != oldest.fragCount) {
+                // Oldest slot still waiting inside grace window for 1-2 delayed packets; hold newer
+                // completed P-frames briefly so we emit strictly in-order without breaking P-chain!
+                return
+            }
+            slots[bestIdx] = null
+            var totalBytes = 0
+            var ok = true
+            for (i in 0 until oldest.fragCount) {
+                val c = oldest.frags[i]
+                if (c == null) {
+                    ok = false
+                    break
+                }
+                totalBytes += c.size
+            }
+            if (!ok) continue
+            val full = ByteArray(totalBytes)
+            var pos = 0
+            for (i in 0 until oldest.fragCount) {
+                val c = oldest.frags[i]!!
+                System.arraycopy(c, 0, full, pos, c.size)
+                pos += c.size
+            }
+            lastCompletedSeq = oldest.seq
+            onFrameComplete(
+                VwpProtocol.ScreenFrameMsg(
+                    frameSeq = oldest.seq,
+                    flags = oldest.flags,
+                    codec = oldest.codec,
+                    srcW = oldest.srcW,
+                    srcH = oldest.srcH,
+                    streamW = oldest.streamW,
+                    streamH = oldest.streamH,
+                    rectX = oldest.rectX,
+                    rectY = oldest.rectY,
+                    rectW = oldest.rectW,
+                    rectH = oldest.rectH,
+                    cursorX = oldest.cursorX,
+                    cursorY = oldest.cursorY,
+                    captureTsUs = 0L,
+                    encodeUs = oldest.encodeUs,
+                    data = full,
+                ),
+            )
         }
-        val msg = VwpProtocol.ScreenFrameMsg(
-            frameSeq = curSeq,
-            flags = flags,
-            codec = codec,
-            srcW = srcW,
-            srcH = srcH,
-            streamW = streamW,
-            streamH = streamH,
-            rectX = rectX,
-            rectY = rectY,
-            rectW = rectW,
-            rectH = rectH,
-            cursorX = cursorX,
-            cursorY = cursorY,
-            captureTsUs = 0L,
-            encodeUs = encodeUs,
-            data = full,
-        )
-        lastCompletedSeq = curSeq
-        curSeq = -1
-        frags = emptyArray()
-        fecParity = null
-        fecLastChunkLen = 0
-        blkParity = emptyArray()
-        receivedCount = 0
-        onFrameComplete(msg)
     }
 
     fun feedFragment(payload: ByteArray, payloadLen: Int = payload.size) {
@@ -492,7 +635,6 @@ class UdpVideoReassembler(
         val fidx = bb.short.toInt() and 0xFFFF
         val fcnt = bb.short.toInt() and 0xFFFF
         if (fcnt <= 0 || fcnt > RosieUdpCrypto.VIDEO_MAX_FRAGS || fidx >= fcnt) return
-        if (lastCompletedSeq >= 0 && fseq <= lastCompletedSeq) return
 
         val fFlags = bb.get().toInt() and 0xFF
         val fCodec = bb.get().toInt() and 0xFF
@@ -508,23 +650,19 @@ class UdpVideoReassembler(
         val fCursorY = bb.short.toInt() and 0xFFFF
         val fEncUs = bb.int
 
+        val slot = getOrCreateSlot(
+            fseq, fcnt, fFlags, fCodec, fSrcW, fSrcH, fStreamW, fStreamH,
+            fRectX, fRectY, fRectW, fRectH, fCursorX, fCursorY, fEncUs,
+        ) ?: return
+
         val chunkLen = payloadLen - RosieUdpCrypto.VIDEO_FRAG_HDR
-        val chunk = ByteArray(chunkLen)
-        System.arraycopy(payload, RosieUdpCrypto.VIDEO_FRAG_HDR, chunk, 0, chunkLen)
-
-        if (fseq < curSeq) return
-        if (fseq != curSeq) {
-            startNewFrame(
-                fseq, fcnt, fFlags, fCodec, fSrcW, fSrcH, fStreamW, fStreamH,
-                fRectX, fRectY, fRectW, fRectH, fCursorX, fCursorY, fEncUs,
-            )
+        if (fidx < slot.frags.size && slot.frags[fidx] == null) {
+            val chunk = ByteArray(chunkLen)
+            System.arraycopy(payload, RosieUdpCrypto.VIDEO_FRAG_HDR, chunk, 0, chunkLen)
+            slot.frags[fidx] = chunk
+            slot.receivedCount++
         }
-
-        if (fidx < frags.size && frags[fidx] == null) {
-            frags[fidx] = chunk
-            receivedCount++
-        }
-        tryCompleteFrame()
+        tryCompleteSlot(slot)
     }
 
     fun feedFecParity(payload: ByteArray, payloadLen: Int = payload.size) {
@@ -534,7 +672,6 @@ class UdpVideoReassembler(
         val fidx = bb.short.toInt() and 0xFFFF
         val fcnt = bb.short.toInt() and 0xFFFF
         if (fcnt < 2 || fcnt > RosieUdpCrypto.VIDEO_MAX_FRAGS || fidx != fcnt) return
-        if (lastCompletedSeq >= 0 && fseq <= lastCompletedSeq) return
 
         val fFlags = bb.get().toInt() and 0xFF
         val fCodec = bb.get().toInt() and 0xFF
@@ -553,20 +690,16 @@ class UdpVideoReassembler(
 
         val parLen = payloadLen - RosieUdpCrypto.VIDEO_FEC_HDR
         if (parLen <= 0 || lastLen <= 0 || lastLen > parLen) return
+        val slot = getOrCreateSlot(
+            fseq, fcnt, fFlags, fCodec, fSrcW, fSrcH, fStreamW, fStreamH,
+            fRectX, fRectY, fRectW, fRectH, fCursorX, fCursorY, fEncUs,
+        ) ?: return
+
         val parity = ByteArray(parLen)
         System.arraycopy(payload, RosieUdpCrypto.VIDEO_FEC_HDR, parity, 0, parLen)
-
-        if (fseq < curSeq) return
-        if (fseq != curSeq) {
-            startNewFrame(
-                fseq, fcnt, fFlags, fCodec, fSrcW, fSrcH, fStreamW, fStreamH,
-                fRectX, fRectY, fRectW, fRectH, fCursorX, fCursorY, fEncUs,
-            )
-        }
-
-        fecParity = parity
-        fecLastChunkLen = lastLen
-        tryCompleteFrame()
+        slot.fecParity = parity
+        slot.fecLastChunkLen = lastLen
+        tryCompleteSlot(slot)
     }
 
     fun feedBlockFecParity(payload: ByteArray, payloadLen: Int = payload.size) {
@@ -576,7 +709,6 @@ class UdpVideoReassembler(
         val groupStart = bb.short.toInt() and 0xFFFF
         val fcnt = bb.short.toInt() and 0xFFFF
         if (fcnt < 2 || fcnt > RosieUdpCrypto.VIDEO_MAX_FRAGS || groupStart >= fcnt) return
-        if (lastCompletedSeq >= 0 && fseq <= lastCompletedSeq) return
 
         val fFlags = bb.get().toInt() and 0xFF
         val fCodec = bb.get().toInt() and 0xFF
@@ -596,25 +728,78 @@ class UdpVideoReassembler(
 
         val parLen = payloadLen - RosieUdpCrypto.VIDEO_FEC_BLK_HDR
         if (parLen <= 0 || groupCount < 2 || groupStart + groupCount > fcnt || lastLen <= 0 || lastLen > parLen) return
-        val slot = groupStart / RosieUdpCrypto.FEC_GROUP_IDR
-        val parity = ByteArray(parLen)
-        System.arraycopy(payload, RosieUdpCrypto.VIDEO_FEC_BLK_HDR, parity, 0, parLen)
+        val slot = getOrCreateSlot(
+            fseq, fcnt, fFlags, fCodec, fSrcW, fSrcH, fStreamW, fStreamH,
+            fRectX, fRectY, fRectW, fRectH, fCursorX, fCursorY, fEncUs,
+        ) ?: return
 
-        if (fseq < curSeq) return
-        if (fseq != curSeq) {
-            startNewFrame(
-                fseq, fcnt, fFlags, fCodec, fSrcW, fSrcH, fStreamW, fStreamH,
-                fRectX, fRectY, fRectW, fRectH, fCursorX, fCursorY, fEncUs,
-            )
+        val blkIdx = groupStart / RosieUdpCrypto.FEC_GROUP_IDR
+        if (blkIdx in slot.blkParity.indices) {
+            val parity = ByteArray(parLen)
+            System.arraycopy(payload, RosieUdpCrypto.VIDEO_FEC_BLK_HDR, parity, 0, parLen)
+            slot.blkParity[blkIdx] = parity
+            slot.blkStart[blkIdx] = groupStart
+            slot.blkLastLen[blkIdx] = lastLen
+            slot.blkGroupCount[blkIdx] = groupCount
+        }
+        tryCompleteSlot(slot)
+    }
+
+    fun feedRsParity(payload: ByteArray, payloadLen: Int = payload.size) {
+        if (payloadLen <= RosieUdpCrypto.VIDEO_RS_HDR || payloadLen > payload.size) return
+        val bb = ByteBuffer.wrap(payload, 0, payloadLen).order(ByteOrder.LITTLE_ENDIAN)
+        val fseq = bb.int
+        val blkStart = bb.short.toInt() and 0xFFFF
+        val fcnt = bb.short.toInt() and 0xFFFF
+        if (fcnt < 2 || fcnt > RosieUdpCrypto.VIDEO_MAX_FRAGS || blkStart >= fcnt) return
+
+        val fFlags = bb.get().toInt() and 0xFF
+        val fCodec = bb.get().toInt() and 0xFF
+        val fSrcW = bb.short.toInt() and 0xFFFF
+        val fSrcH = bb.short.toInt() and 0xFFFF
+        val fStreamW = bb.short.toInt() and 0xFFFF
+        val fStreamH = bb.short.toInt() and 0xFFFF
+        val fRectX = bb.short.toInt() and 0xFFFF
+        val fRectY = bb.short.toInt() and 0xFFFF
+        val fRectW = bb.short.toInt() and 0xFFFF
+        val fRectH = bb.short.toInt() and 0xFFFF
+        val fCursorX = bb.short.toInt() and 0xFFFF
+        val fCursorY = bb.short.toInt() and 0xFFFF
+        val fEncUs = bb.int
+        val blkK = bb.get().toInt() and 0xFF
+        val blkM = bb.get().toInt() and 0xFF
+        val pidx = bb.get().toInt() and 0xFF
+        bb.get() // reserved
+        val lastLen = bb.short.toInt() and 0xFFFF
+
+        val parLen = payloadLen - RosieUdpCrypto.VIDEO_RS_HDR
+        if (parLen <= 0 || blkK < 2 || blkK > RosieFec.MAX_DATA || blkM < 1 || blkM > RosieFec.MAX_PARITY ||
+            pidx >= blkM || blkStart + blkK > fcnt || lastLen <= 0 || lastLen > parLen
+        ) {
+            return
         }
 
-        if (slot in blkParity.indices) {
-            blkParity[slot] = parity
-            blkStart[slot] = groupStart
-            blkLastLen[slot] = lastLen
-            blkGroupCount[slot] = groupCount
+        val slot = getOrCreateSlot(
+            fseq, fcnt, fFlags, fCodec, fSrcW, fSrcH, fStreamW, fStreamH,
+            fRectX, fRectY, fRectW, fRectH, fCursorX, fCursorY, fEncUs,
+        ) ?: return
+
+        val blkIdx = blkStart / RosieUdpCrypto.FEC_GROUP_IDR
+        if (blkIdx in slot.rsBlocks.indices) {
+            var rs = slot.rsBlocks[blkIdx]
+            if (rs == null || rs.k != blkK || rs.m != blkM || rs.start != blkStart) {
+                rs = RsBlockState(blkStart, blkK, blkM, lastLen)
+                slot.rsBlocks[blkIdx] = rs
+            }
+            if (rs.parity[pidx] == null) {
+                val par = ByteArray(parLen)
+                System.arraycopy(payload, RosieUdpCrypto.VIDEO_RS_HDR, par, 0, parLen)
+                rs.parity[pidx] = par
+                rs.parityCount++
+                if (parLen > rs.maxShardLen) rs.maxShardLen = parLen
+            }
         }
-        tryCompleteFrame()
+        tryCompleteSlot(slot)
     }
 }
 
@@ -631,6 +816,7 @@ class RosieUdpMediaClient(
     private val sessionId: Int,
     key: ByteArray,
     private val lanHost: String = "",
+    private val preBoundSocket: DatagramSocket? = null,
     private val onVideoFrame: (VwpProtocol.ScreenFrameMsg) -> Unit,
     private val onAudioPacket: (VwpProtocol.ScreenAudioMsg) -> Unit,
     private val onUdpStateChanged: (ready: Boolean) -> Unit,
@@ -702,8 +888,8 @@ class RosieUdpMediaClient(
                 } else {
                     null
                 }
-                val ds = DatagramSocket()
-                ds.soTimeout = 500
+                val ds = preBoundSocket?.takeIf { !it.isClosed } ?: DatagramSocket()
+                ds.soTimeout = 15 // 15ms timeout drives out-of-order grace expiration cleanly!
                 try {
                     ds.trafficClass = 0xA0 // DSCP CS5 -> Wi-Fi WMM AC_VI Video priority!
                     ds.receiveBufferSize = 4 * 1024 * 1024
@@ -727,6 +913,7 @@ class RosieUdpMediaClient(
                     try {
                         ds.receive(pkt)
                     } catch (_: java.net.SocketTimeoutException) {
+                        reassembler.expireStaleSlots()
                         continue
                     } catch (_: Throwable) {
                         if (!running.get()) break
@@ -756,13 +943,19 @@ class RosieUdpMediaClient(
                             if (opened.payloadLen >= 8) {
                                 val sentNs = ByteBuffer.wrap(opened.payload, 0, 8)
                                     .order(ByteOrder.LITTLE_ENDIAN).long
-                                val rttMs = ((System.nanoTime() - sentNs).coerceAtLeast(100_000L)) / 1_000_000f
-                                if (rttMs in 0.1f..2000f) {
-                                    val prev = smoothUdpRttMs
-                                    smoothUdpRttMs = if (prev <= 0.01f) rttMs else (prev * 0.7f + rttMs * 0.3f)
-                                    val diff = abs(rttMs - smoothUdpRttMs)
-                                    val pj = smoothUdpJitterMs
-                                    smoothUdpJitterMs = if (pj <= 0.01f) diff else (pj * 0.75f + diff * 0.25f)
+                                val flag = if (opened.payloadLen >= 9) (opened.payload[8].toInt() and 0xFF) else 0
+                                if (sentNs == 0L && flag == 2) {
+                                    // Server-initiated symmetric LAN hole-punch! Reply immediately over LAN!
+                                    sendProbes(allowPrimaryFallback = false)
+                                } else if (sentNs > 0L) {
+                                    val rttMs = ((System.nanoTime() - sentNs).coerceAtLeast(100_000L)) / 1_000_000f
+                                    if (rttMs in 0.1f..2000f) {
+                                        val prev = smoothUdpRttMs
+                                        smoothUdpRttMs = if (prev <= 0.01f) rttMs else (prev * 0.7f + rttMs * 0.3f)
+                                        val diff = abs(rttMs - smoothUdpRttMs)
+                                        val pj = smoothUdpJitterMs
+                                        smoothUdpJitterMs = if (pj <= 0.01f) diff else (pj * 0.75f + diff * 0.25f)
+                                    }
                                 }
                             }
                         }
@@ -774,6 +967,9 @@ class RosieUdpMediaClient(
                         }
                         RosieUdpCrypto.PKT_VIDEO_FEC_BLK -> {
                             reassembler.feedBlockFecParity(opened.payload, opened.payloadLen)
+                        }
+                        RosieUdpCrypto.PKT_VIDEO_RS -> {
+                            reassembler.feedRsParity(opened.payload, opened.payloadLen)
                         }
                         RosieUdpCrypto.PKT_AUDIO_PCM -> {
                             if (opened.payloadLen > 8) {
