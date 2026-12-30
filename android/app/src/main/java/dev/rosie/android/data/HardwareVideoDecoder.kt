@@ -1,5 +1,6 @@
 package dev.rosie.android.data
 
+import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -7,6 +8,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.PerformanceHintManager
 import android.os.Process
 import android.os.SystemClock
 import android.view.Surface
@@ -85,6 +87,7 @@ class VideoContinuityGate {
 class HardwareVideoDecoder(
     private val onAck: (frameSeq: Int, decodeUs: Int, requestIdr: Boolean) -> Unit,
     private val onFatalCodecFallback: (failedCodec: Int) -> Unit = {},
+    private val appContext: Context? = null,
 ) {
     private val handlerThread = HandlerThread("rosie-hw-vdec", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply {
         isDaemon = true
@@ -100,6 +103,7 @@ class HardwareVideoDecoder(
 
     // Owned exclusively by `handlerThread`
     private var codec: MediaCodec? = null
+    private var adpfSession: Any? = null // PerformanceHintManager.Session on API 31+ (prevents MTK PowerHAL downclocking!)
     private var codecEpoch: Long = 0L
     private var surface: Surface? = null
     private var targetFps: Float = 60f
@@ -406,11 +410,19 @@ class HardwareVideoDecoder(
             } else {
                 MediaCodec.createDecoderByType(mime)
             }
+            // Probe the decoder's true ceiling frame rate (e.g. 240..480 fps) so MediaTek/Qualcomm DVFS
+            // locks onto turbo VPU clocks rather than rejecting Short.MAX_VALUE and falling back to 30fps!
+            val opRate = runCatching {
+                val caps = mc.codecInfo.getCapabilitiesForType(mime)?.videoCapabilities
+                val upper = caps?.getSupportedFrameRatesFor(w, h)?.upper?.toInt() ?: 240
+                upper.coerceIn(120, 480)
+            }.getOrDefault(240)
             val fmt = MediaFormat.createVideoFormat(mime, w, h).apply {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_FRAME_RATE, targetFps.toInt().coerceIn(30, 144))
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
                 if (Build.VERSION.SDK_INT >= 23) {
-                    setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, opRate)
                 }
                 if (Build.VERSION.SDK_INT >= 29) {
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
@@ -418,8 +430,9 @@ class HardwareVideoDecoder(
                 if (Build.VERSION.SDK_INT >= 30) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
-                // Vendor zero-DPB-reorder hints (MediaTek/Qualcomm/Exynos — silently ignored if unsupported)
+                // Vendor zero-DPB-reorder & turbo-VPU hints (MediaTek Codec2 / Qualcomm / Exynos)
                 setInteger("vdec-lowlatency", 1)
+                setInteger("vendor.mtk.ext.vdec.low-latency.enable", 1)
                 setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
                 setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
                 setInteger("vendor.low-latency.enable", 1)
@@ -440,6 +453,7 @@ class HardwareVideoDecoder(
                         if (epoch != codecEpoch || codec !== c) return
                         val outNs = SystemClock.elapsedRealtimeNanos()
                         val decUs = lookupDecodeUs(info.presentationTimeUs, outNs)
+                        reportAdpfWorkOnWorker(decUs.toLong() * 1000L)
                         val decMs = decUs / 1000f
                         val wasZeroDec = smoothDecodeMs <= 0.05f
                         smoothDecodeMs = if (wasZeroDec) decMs else smoothDecodeMs * 0.7f + decMs * 0.3f
@@ -484,6 +498,7 @@ class HardwareVideoDecoder(
             applySurfaceFrameRateOnWorker(outSurface, targetFps)
             mc.configure(fmt, outSurface, null, 0)
             mc.start()
+            startAdpfSessionOnWorker()
             codec = mc
             activeWireCodec = wireCodec
             activeDecoderName = runCatching { mc.name }.getOrElse { decoderName ?: "" }
@@ -507,8 +522,39 @@ class HardwareVideoDecoder(
         }
     }
 
+    private fun startAdpfSessionOnWorker() {
+        if (Build.VERSION.SDK_INT < 31 || adpfSession != null) return
+        val ctx = appContext ?: return
+        try {
+            val phm = ctx.getSystemService(PerformanceHintManager::class.java) ?: return
+            // Request a strict 4 ms work deadline for the decode thread so MediaTek/Qualcomm PowerHAL
+            // keeps CPU & VPU bus clocks boosted continuously without requiring screen touches!
+            adpfSession = phm.createHintSession(intArrayOf(Process.myTid()), 4_000_000L)
+        } catch (_: Throwable) {
+            adpfSession = null
+        }
+    }
+
+    private fun reportAdpfWorkOnWorker(actualDurationNs: Long) {
+        if (Build.VERSION.SDK_INT < 31) return
+        val sess = adpfSession as? PerformanceHintManager.Session ?: return
+        try {
+            sess.reportActualWorkDuration(actualDurationNs.coerceIn(500_000L, 50_000_000L))
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun closeAdpfSessionOnWorker() {
+        if (Build.VERSION.SDK_INT >= 31) {
+            val sess = adpfSession as? PerformanceHintManager.Session
+            try { sess?.close() } catch (_: Throwable) {}
+        }
+        adpfSession = null
+    }
+
     private fun releaseCodecOnWorker() {
         codecEpoch++
+        closeAdpfSessionOnWorker()
         val mc = codec
         codec = null
         activeWireCodec = 0

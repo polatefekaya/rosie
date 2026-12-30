@@ -1169,9 +1169,8 @@ static bool wl_retina_acquire_gpu_frame(RosieCuRetina *r, uint32_t timeout_ms,
 static void wl_retina_set_preferred_output(RosieCuRetina *r, const char *output_name) {
     if (!r) return;
     const char *want = (output_name && *output_name) ? output_name : "";
-    if (strcmp(r->preferred_output, want) == 0) return;
     rosie_strlcpy(r->preferred_output, want, sizeof(r->preferred_output));
-    /* Force immediate rebind on next frame so capture switches cleanly to the target output */
+    /* Force immediate rebind on next frame (handles both output switches AND live mode resizes!) */
     r->session_stopped = true;
 }
 

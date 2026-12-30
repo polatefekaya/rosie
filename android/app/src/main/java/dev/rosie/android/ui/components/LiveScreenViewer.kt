@@ -1623,7 +1623,7 @@ private fun LiveStreamSettingsDialog(
     var codecChoice by remember(currentCodec) { mutableStateOf(currentCodec) }
 
     val fpsChoices = listOf(30, 60, 90, 120)
-    val fpsIdx = fpsChoices.indexOfFirst { it == targetFps }.coerceAtLeast(1)
+    val fpsIdx = fpsChoices.indexOfFirst { it == targetFps }.let { if (it >= 0) it else 1 }
     val resChoices = StreamResCap.entries
     val scaleChoices = StreamScaleMode.entries
     val codecChoices = ScreenCodecChoice.entries.filter { ch ->

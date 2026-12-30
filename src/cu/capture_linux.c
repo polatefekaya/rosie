@@ -348,16 +348,16 @@ static void lcap_set_target_output(void *ctx, const char *output_name) {
     if (!c) return;
     const char *want = (output_name && *output_name) ? output_name : "";
     pthread_mutex_lock(&c->mu);
-    if (strcmp(c->target_output, want) != 0) {
-        rosie_strlcpy(c->target_output, want, sizeof(c->target_output));
-        if (c->wl_retina) {
-            const RosieCuRetinaBackend *rbe = rosie_cu_retina_backend();
-            if (rbe && rbe->set_preferred_output) {
-                rbe->set_preferred_output(c->wl_retina, want);
-            }
-            /* Force immediate rebind to the new output on the very next frame */
-            c->wl_bound_win = UINT64_MAX;
+    bool changed = (strcmp(c->target_output, want) != 0);
+    rosie_strlcpy(c->target_output, want, sizeof(c->target_output));
+    if (c->wl_retina && (changed || want[0] != '\0')) {
+        const RosieCuRetinaBackend *rbe = rosie_cu_retina_backend();
+        if (rbe && rbe->set_preferred_output) {
+            rbe->set_preferred_output(c->wl_retina, want);
         }
+        /* Always force immediate rebind when switching or resizing a virtual output so
+         * ext-image-copy-capture reallocates its DMA-BUF at the new mode cleanly! */
+        c->wl_bound_win = UINT64_MAX;
     }
     pthread_mutex_unlock(&c->mu);
 }

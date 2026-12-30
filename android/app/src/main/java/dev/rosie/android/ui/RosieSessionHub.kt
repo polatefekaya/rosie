@@ -293,6 +293,7 @@ class RosieSessionHub(context: Context) {
                 }
             }
         },
+        appContext = appContext,
     )
 
     private fun routeIncomingScreenFrame(msg: VwpProtocol.ScreenFrameMsg) {

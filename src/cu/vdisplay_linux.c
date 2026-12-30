@@ -98,18 +98,47 @@ static RosieDisplayState lvd_probe_state(void *ctx, int32_t *phys_w_out, int32_t
     return pr.state;
 }
 
+static bool output_name_safe(const char *s) {
+    if (!s || !*s) return false;
+    for (; *s; s++) {
+        char c = *s;
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool hyprctl_reply_ok(const char *const *argv) {
+    g_autofree char *out = spawn_capture_stdout(argv);
+    if (!out) return false;
+    return strncmp(out, "ok", 2) == 0;
+}
+
 static bool apply_mode_locked(RosieLinuxVDisplay *vd,
                               const char         *out_name,
                               int32_t             width,
                               int32_t             height,
                               int32_t             refresh_hz) {
-    if (!out_name || !*out_name) return false;
+    if (!output_name_safe(out_name)) return false;
     if (vd->comp == LVD_COMP_HYPRLAND) {
-        char rule[128];
-        snprintf(rule, sizeof(rule), "%s,%dx%d@%d,auto,1",
+        /* Hyprland 0.57+ (HyprLua) uses `hyprctl eval "hl.monitor(...)"`;
+         * classic Hyprland <= 0.56 uses `hyprctl keyword monitor "..."`.
+         * Note: `hyprctl` exits 0 even on "unknown request", so we MUST check stdout == "ok"! */
+        char lua_expr[256];
+        snprintf(lua_expr, sizeof(lua_expr),
+                 "hl.monitor({ output = '%s', mode = '%dx%d@%d', position = 'auto', scale = 1 })",
                  out_name, (int)width, (int)height, (int)refresh_hz);
-        const char *mode_argv[] = { "hyprctl", "keyword", "monitor", rule, NULL };
-        if (!spawn_quiet(mode_argv)) return false;
+        const char *lua_argv[] = { "hyprctl", "eval", lua_expr, NULL };
+        bool ok = hyprctl_reply_ok(lua_argv);
+        if (!ok) {
+            char rule[128];
+            snprintf(rule, sizeof(rule), "%s,%dx%d@%d,auto,1",
+                     out_name, (int)width, (int)height, (int)refresh_hz);
+            const char *kw_argv[] = { "hyprctl", "keyword", "monitor", rule, NULL };
+            ok = hyprctl_reply_ok(kw_argv);
+        }
+        if (!ok) return false;
 
         /* Focus the virtual monitor so clicks, typing, and shortcuts target it immediately
          * without touching physical monitor DPMS! */
