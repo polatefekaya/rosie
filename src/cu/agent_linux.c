@@ -42,6 +42,8 @@
 #include "core/rosie_privacy.h"
 #include "core/rosie_runtime.h"
 #include "core/rosie_skills.h"
+#include "core/rosie_screen.h"
+#include "core/rosie_screen_stream.h"
 #include "core/rosie_speaker.h"
 #include "core/rosie_tts.h"
 #include "core/rosie_vault_rag.h"
@@ -67,7 +69,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -114,6 +118,12 @@ struct RosieLinuxAgent {
     const RosieCuRetinaBackend *retina_be;
     RosieCuRetina              *retina;
     bool                        retina_tried;
+    /* Dedicated on-demand live screen-stream capture context (never contends with agent retina!) */
+    pthread_mutex_t             stream_cap_mu;
+    RosieCuRetina              *stream_retina;
+    bool                        stream_retina_tried;
+    uint64_t                    stream_bound_win;
+    RosieScreenCaptureBackend   stream_cap_be;
     RosieCuTileEngine           tiles;
     bool                        tiles_inited;
     uint32_t                    tile_frame_seq;
@@ -3716,6 +3726,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
     pthread_mutex_init(&la->iot_mu, NULL);
     pthread_mutex_init(&la->user_mem_mu, NULL);
     pthread_mutex_init(&la->presence_mu, NULL);
+    pthread_mutex_init(&la->stream_cap_mu, NULL);
     agent_vault_cache_init(&la->vault_cache);
     rosie_spk_vault_init(&la->spk_vault);
     atomic_store(&la->shutting_down, false);
@@ -4070,6 +4081,14 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
         la->retina_be->destroy(la->retina);
         la->retina = NULL;
     }
+    pthread_mutex_lock(&la->stream_cap_mu);
+    if (la->stream_retina) {
+        const RosieCuRetinaBackend *rbe = rosie_cu_retina_backend();
+        if (rbe && rbe->destroy) rbe->destroy(la->stream_retina);
+        la->stream_retina = NULL;
+    }
+    pthread_mutex_unlock(&la->stream_cap_mu);
+    pthread_mutex_destroy(&la->stream_cap_mu);
     if (la->ocr && la->ocr_be && la->ocr_be->destroy) {
         la->ocr_be->destroy(la->ocr);
         la->ocr = NULL;
@@ -8016,6 +8035,239 @@ bool rosie_linux_agent_vault_blob(RosieLinuxAgent          *la,
     RosieAuthzCtx authz;
     rpc_make_owner_authz(la, &authz);
     return rosie_vault_handle_vwp_blob(&la->vault_store, &authz, req, resp_out);
+}
+
+/* ---------- Slice 4: Sub-Millisecond Hyprland Cursor Query, Live Stream Capture & Remote Input ---------- */
+
+static bool linux_query_cursor_fast(int32_t *cx_out, int32_t *cy_out) {
+    if (!cx_out || !cy_out) return false;
+    const char *sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    const char *rt  = getenv("XDG_RUNTIME_DIR");
+    if (!sig || !*sig || !rt || !*rt) return false;
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+
+    struct sockaddr_un sun;
+    memset(&sun, 0, sizeof(sun));
+    sun.sun_family = AF_UNIX;
+    int n = snprintf(sun.sun_path, sizeof(sun.sun_path), "%s/hypr/%s/.socket.sock", rt, sig);
+    if (n <= 0 || (size_t)n >= sizeof(sun.sun_path)) {
+        close(fd);
+        return false;
+    }
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 25000 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    bool ok = false;
+    if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) == 0) {
+        const char *cmd = "cursorpos";
+        if (write(fd, cmd, 9u) == 9) {
+            char buf[64];
+            ssize_t r = read(fd, buf, sizeof(buf) - 1u);
+            if (r > 0) {
+                buf[r] = '\0';
+                int x = 0, y = 0;
+                if (sscanf(buf, "%d, %d", &x, &y) == 2 || sscanf(buf, "%d,%d", &x, &y) == 2) {
+                    *cx_out = x;
+                    *cy_out = y;
+                    ok = true;
+                }
+            }
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+static bool linux_stream_capture_rgba(void     *ctx,
+                                      uint64_t  win_id,
+                                      uint8_t **rgba_out,
+                                      int32_t  *w_out,
+                                      int32_t  *h_out,
+                                      int32_t  *stride_out,
+                                      int32_t  *origin_x_out,
+                                      int32_t  *origin_y_out,
+                                      bool     *has_cursor_out,
+                                      uint16_t *cursor_x_norm_out,
+                                      uint16_t *cursor_y_norm_out) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (!la || !rgba_out || !w_out || !h_out || !stride_out) return false;
+    *rgba_out = NULL;
+    *w_out = *h_out = *stride_out = 0;
+    if (origin_x_out) *origin_x_out = 0;
+    if (origin_y_out) *origin_y_out = 0;
+    if (has_cursor_out) *has_cursor_out = false;
+    if (cursor_x_norm_out) *cursor_x_norm_out = 0u;
+    if (cursor_y_norm_out) *cursor_y_norm_out = 0u;
+
+    pthread_mutex_lock(&la->stream_cap_mu);
+    const RosieCuRetinaBackend *rbe = rosie_cu_retina_backend();
+    if (!la->stream_retina_tried && rbe && rbe->create) {
+        la->stream_retina_tried = true;
+        la->stream_retina = rbe->create();
+        la->stream_bound_win = UINT64_MAX;
+    }
+
+    bool got = false;
+    if (la->stream_retina && rbe && rbe->acquire_tiles && rbe->read_roi_rgba) {
+        if (la->stream_bound_win != win_id && rbe->bind_target) {
+            if (rbe->bind_target(la->stream_retina, win_id)) {
+                la->stream_bound_win = win_id;
+            }
+        }
+        RosieCuFrameMeta meta;
+        memset(&meta, 0, sizeof(meta));
+        static RosieCuTileHash s_tiles[8192];
+        if (rbe->acquire_tiles(la->stream_retina, 45u, &meta, s_tiles, 8192u) &&
+            meta.width > 0 && meta.height > 0) {
+            RosieCuRect full = { 0, 0, meta.width, meta.height };
+            RosieCuRoiImage roi;
+            memset(&roi, 0, sizeof(roi));
+            if (rbe->read_roi_rgba(la->stream_retina, full, &roi) && roi.rgba) {
+                *rgba_out   = roi.rgba; /* transfers ownership */
+                *w_out      = roi.width;
+                *h_out      = roi.height;
+                *stride_out = roi.stride;
+                got = true;
+            }
+        }
+    }
+    pthread_mutex_unlock(&la->stream_cap_mu);
+
+    /* Fallback for X11 or Wayland compositors without ext-image-copy-capture-v1 */
+    if (!got) {
+        const RosieScreenBackend *sbe = rosie_screen_backend();
+        if (sbe && sbe->capture_active_window) {
+            RosieScreenImage simg;
+            memset(&simg, 0, sizeof(simg));
+            if (sbe->capture_active_window(1280, &simg) && simg.rgb && simg.width > 0 && simg.height > 0) {
+                size_t npix = (size_t)simg.width * (size_t)simg.height;
+                uint8_t *rgba = (uint8_t *)malloc(npix * 4u);
+                if (rgba) {
+                    for (size_t i = 0u; i < npix; i++) {
+                        rgba[i * 4u + 0u] = simg.rgb[i * 3u + 0u];
+                        rgba[i * 4u + 1u] = simg.rgb[i * 3u + 1u];
+                        rgba[i * 4u + 2u] = simg.rgb[i * 3u + 2u];
+                        rgba[i * 4u + 3u] = 255u;
+                    }
+                    *rgba_out   = rgba;
+                    *w_out      = simg.width;
+                    *h_out      = simg.height;
+                    *stride_out = simg.width * 4;
+                    got = true;
+                }
+                free(simg.rgb);
+            }
+        }
+    }
+
+    if (got && win_id == 0u && has_cursor_out && cursor_x_norm_out && cursor_y_norm_out) {
+        int32_t cx = 0, cy = 0;
+        if (linux_query_cursor_fast(&cx, &cy)) {
+            *has_cursor_out    = true;
+            *cursor_x_norm_out = rosie_remote_px_to_norm(cx, 0, *w_out);
+            *cursor_y_norm_out = rosie_remote_px_to_norm(cy, 0, *h_out);
+        }
+    }
+    return got;
+}
+
+static bool linux_stream_list_windows(void *ctx, VwpScreenWindowsMsg *out) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (!la || !out) return false;
+    memset(out, 0, sizeof(*out));
+
+    pthread_mutex_lock(&la->stream_cap_mu);
+    const RosieCuRetinaBackend *rbe = rosie_cu_retina_backend();
+    if (!la->stream_retina_tried && rbe && rbe->create) {
+        la->stream_retina_tried = true;
+        la->stream_retina = rbe->create();
+        la->stream_bound_win = UINT64_MAX;
+    }
+    if (la->stream_retina && rbe && rbe->list_windows) {
+        RosieCuWindowInfo wbuf[VWP_SCREEN_MAX_WINDOWS];
+        size_t n = rbe->list_windows(la->stream_retina, wbuf, VWP_SCREEN_MAX_WINDOWS);
+        if (n > VWP_SCREEN_MAX_WINDOWS) n = VWP_SCREEN_MAX_WINDOWS;
+        out->count = (uint16_t)n;
+        for (size_t i = 0u; i < n; i++) {
+            VwpScreenWindowItem *it = &out->items[i];
+            it->win_id  = wbuf[i].win_id;
+            it->focused = wbuf[i].focused;
+            it->x       = (int16_t)wbuf[i].bounds.x;
+            it->y       = (int16_t)wbuf[i].bounds.y;
+            it->w       = (uint16_t)(wbuf[i].bounds.w > 0 ? wbuf[i].bounds.w : 0);
+            it->h       = (uint16_t)(wbuf[i].bounds.h > 0 ? wbuf[i].bounds.h : 0);
+            rosie_strlcpy(it->app_id, wbuf[i].app_id, sizeof(it->app_id));
+            rosie_strlcpy(it->title,  wbuf[i].title,  sizeof(it->title));
+        }
+    }
+    pthread_mutex_unlock(&la->stream_cap_mu);
+    return true;
+}
+
+const RosieScreenCaptureBackend *rosie_linux_agent_screen_capture_backend(RosieLinuxAgent *la) {
+    if (!la) return NULL;
+    la->stream_cap_be.name         = "linux-wayland-retina-stream";
+    la->stream_cap_be.capture_rgba = linux_stream_capture_rgba;
+    la->stream_cap_be.list_windows = linux_stream_list_windows;
+    la->stream_cap_be.ctx          = la;
+    return &la->stream_cap_be;
+}
+
+bool rosie_linux_agent_remote_input(RosieLinuxAgent         *la,
+                                    const VwpRemoteInputMsg *in,
+                                    int32_t                  src_x,
+                                    int32_t                  src_y,
+                                    int32_t                  src_w,
+                                    int32_t                  src_h) {
+    if (!la || !in) return false;
+    const RosieCuInputBackend *inp = rosie_cu_input_backend();
+    if (!inp) return false;
+
+    int32_t eff_w = src_w > 0 ? src_w : 1920;
+    int32_t eff_h = src_h > 0 ? src_h : 1080;
+    int32_t px  = rosie_remote_norm_to_px(in->x_norm,  src_x, eff_w);
+    int32_t py  = rosie_remote_norm_to_px(in->y_norm,  src_y, eff_h);
+    int32_t px2 = rosie_remote_norm_to_px(in->x2_norm, src_x, eff_w);
+    int32_t py2 = rosie_remote_norm_to_px(in->y2_norm, src_y, eff_h);
+
+    switch ((VwpRemoteInputKind)in->kind) {
+    case VWP_RINPUT_MOVE:
+        return inp->click ? inp->click(px, py, 0, false) : false;
+    case VWP_RINPUT_CLICK: {
+        int btn = (in->button >= 1u && in->button <= 3u) ? (int)in->button : 1;
+        return inp->click ? inp->click(px, py, btn, false) : false;
+    }
+    case VWP_RINPUT_DBLCLICK:
+        return inp->click ? inp->click(px, py, 1, true) : false;
+    case VWP_RINPUT_RIGHTCLICK:
+        return inp->click ? inp->click(px, py, 3, false) : false;
+    case VWP_RINPUT_DRAG:
+        return inp->drag ? inp->drag(px, py, px2, py2, 180u) : false;
+    case VWP_RINPUT_SCROLL:
+        return inp->scroll ? inp->scroll(px, py, (int32_t)in->dx, (int32_t)in->dy) : false;
+    case VWP_RINPUT_TYPE_UTF8:
+        return (inp->type_utf8 && in->text[0]) ? inp->type_utf8(in->text) : false;
+    case VWP_RINPUT_KEY_COMBO:
+        return (inp->key_combo && in->text[0]) ? inp->key_combo(in->text) : false;
+    case VWP_RINPUT_FOCUS_WIN:
+        if (in->text[0]) {
+            char arg[160];
+            snprintf(arg, sizeof(arg), "class:%s", in->text);
+            const char *argv[] = { "hyprctl", "dispatch", "focuswindow", arg, NULL };
+            return g_spawn_sync(NULL, (char **)argv, NULL,
+                                G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                                NULL, NULL, NULL, NULL, NULL, NULL) == TRUE;
+        }
+        return false;
+    case VWP_RINPUT_RELEASE_ALL:
+        if (inp->release_all) inp->release_all();
+        return true;
+    default:
+        return false;
+    }
 }
 
 size_t rosie_linux_agent_meeting_vault_context(RosieLinuxAgent *la,

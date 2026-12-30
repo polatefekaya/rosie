@@ -17,6 +17,7 @@
 #include "rosie_chat.h"
 #include "rosie_config.h"
 #include "rosie_pipeline.h"
+#include "rosie_screen_stream.h"
 #include "rosie_vwp.h"
 
 #include <stdatomic.h>
@@ -144,6 +145,21 @@ typedef struct {
         const VwpVaultBlobReqMsg *req,
         VwpVaultBlobRespMsg      *resp_out,
         void                     *userdata
+    );
+
+    /* Optional (Slice 4): live low-latency screen capture backend (`VWP_MSG_SCREEN_CTRL/FRAME/ACK/WINDOWS`).
+     * Runs strictly on-demand (0% CPU when no companion is subscribed) and gated on `cli->is_owner && !cli->is_satellite`. */
+    const RosieScreenCaptureBackend *screen_capture;
+
+    /* Optional (Slice 4): direct low-latency remote pointer/keyboard control (`VWP_MSG_REMOTE_INPUT`).
+     * Dispatched on a dedicated fast-path thread bypassing slow LLM/ASR jobs; strictly owner-only. */
+    bool (*remote_input)(
+        const VwpRemoteInputMsg *in,
+        int32_t                  src_x,
+        int32_t                  src_y,
+        int32_t                  src_w,
+        int32_t                  src_h,
+        void                    *userdata
     );
 
     /* Optional override for server cert directory (NULL -> default ~/.local/share/rosie/server). */

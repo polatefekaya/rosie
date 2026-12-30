@@ -47,6 +47,7 @@ struct RosieWinAgent {
     bool               vault_ready;
     RosieEmbedder      embedder;
     RosieUserMemory    user_mem;
+    RosieScreenCaptureBackend screen_cap_be;
     CRITICAL_SECTION   mu;
     volatile LONG      shutting_down;
     WinWfSlot          active_wfs[WIN_WF_MAX_SLOTS];
@@ -903,4 +904,199 @@ bool rosie_win_agent_pick_native_anchor(RosieWinAgent *wa, const char *intent,
                                         RosieVisualAnchor *anchor_out) {
     if (!wa || !anchor_out) return false;
     return rosie_win_pick_native_crop(wa->hinst, intent, anchor_out);
+}
+
+/* ---------- Slice 4: Win32 Live Screen Capture & Direct Remote Input Parity ---------- */
+
+static BOOL CALLBACK win_stream_enum_cb(HWND hwnd, LPARAM lp) {
+    VwpScreenWindowsMsg *out = (VwpScreenWindowsMsg *)lp;
+    if (!out || out->count >= VWP_SCREEN_MAX_WINDOWS) return FALSE;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || GetWindowTextLengthW(hwnd) <= 0) return TRUE;
+    wchar_t wtitle[128] = L"", wcls[64] = L"";
+    GetWindowTextW(hwnd, wtitle, (int)(sizeof(wtitle) / sizeof(wtitle[0])));
+    GetClassNameW(hwnd, wcls, (int)(sizeof(wcls) / sizeof(wcls[0])));
+    char title[128] = "", cls[64] = "";
+    WideCharToMultiByte(CP_UTF8, 0, wtitle, -1, title, (int)sizeof(title), NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, wcls,   -1, cls,   (int)sizeof(cls),   NULL, NULL);
+    if (!title[0] || rosie_str_ieq(cls, "RosieWinHudClass")) return TRUE;
+
+    RECT rc;
+    if (!GetWindowRect(hwnd, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) return TRUE;
+
+    VwpScreenWindowItem *it = &out->items[out->count++];
+    memset(it, 0, sizeof(*it));
+    it->win_id  = (uint64_t)(uintptr_t)hwnd;
+    it->focused = (hwnd == GetForegroundWindow());
+    it->x       = (int16_t)rc.left;
+    it->y       = (int16_t)rc.top;
+    it->w       = (uint16_t)(rc.right - rc.left);
+    it->h       = (uint16_t)(rc.bottom - rc.top);
+    rosie_strlcpy(it->app_id, cls, sizeof(it->app_id));
+    rosie_strlcpy(it->title,  title, sizeof(it->title));
+    return TRUE;
+}
+
+static bool win_stream_list_windows(void *ctx, VwpScreenWindowsMsg *out) {
+    (void)ctx;
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    EnumWindows(win_stream_enum_cb, (LPARAM)out);
+    return true;
+}
+
+static bool win_stream_capture_rgba(void     *ctx,
+                                    uint64_t  win_id,
+                                    uint8_t **rgba_out,
+                                    int32_t  *w_out,
+                                    int32_t  *h_out,
+                                    int32_t  *stride_out,
+                                    int32_t  *origin_x_out,
+                                    int32_t  *origin_y_out,
+                                    bool     *has_cursor_out,
+                                    uint16_t *cursor_x_norm_out,
+                                    uint16_t *cursor_y_norm_out) {
+    (void)ctx;
+    if (!rgba_out || !w_out || !h_out || !stride_out) return false;
+    *rgba_out = NULL;
+    *w_out = *h_out = *stride_out = 0;
+
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw <= 0 || vh <= 0) {
+        vx = 0; vy = 0;
+        vw = GetSystemMetrics(SM_CXSCREEN);
+        vh = GetSystemMetrics(SM_CYSCREEN);
+    }
+    if (win_id != 0u) {
+        HWND target = (HWND)(uintptr_t)win_id;
+        RECT rc;
+        if (IsWindow(target) && GetWindowRect(target, &rc) &&
+            rc.right > rc.left + 16 && rc.bottom > rc.top + 16) {
+            vx = rc.left; vy = rc.top;
+            vw = rc.right - rc.left;
+            vh = rc.bottom - rc.top;
+        }
+    }
+    if (vw <= 0 || vh <= 0) return false;
+
+    HDC scr = GetDC(NULL);
+    if (!scr) return false;
+    HDC mem = CreateCompatibleDC(scr);
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = vw;
+    bi.bmiHeader.biHeight      = -vh; /* top-down DIB */
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    void *bits = NULL;
+    HBITMAP bmp = CreateDIBSection(scr, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    bool ok = false;
+    if (mem && bmp && bits) {
+        HGDIOBJ old = SelectObject(mem, bmp);
+        if (BitBlt(mem, 0, 0, vw, vh, scr, vx, vy, SRCCOPY)) {
+            size_t npix = (size_t)vw * (size_t)vh;
+            uint8_t *rgba = (uint8_t *)malloc(npix * 4u);
+            if (rgba) {
+                const uint8_t *bgra = (const uint8_t *)bits;
+                for (size_t i = 0u; i < npix; i++) {
+                    rgba[i * 4u + 0u] = bgra[i * 4u + 2u]; /* R */
+                    rgba[i * 4u + 1u] = bgra[i * 4u + 1u]; /* G */
+                    rgba[i * 4u + 2u] = bgra[i * 4u + 0u]; /* B */
+                    rgba[i * 4u + 3u] = 255u;
+                }
+                *rgba_out   = rgba;
+                *w_out      = (int32_t)vw;
+                *h_out      = (int32_t)vh;
+                *stride_out = (int32_t)vw * 4;
+                if (origin_x_out) *origin_x_out = (int32_t)vx;
+                if (origin_y_out) *origin_y_out = (int32_t)vy;
+                POINT pt;
+                if (has_cursor_out && cursor_x_norm_out && cursor_y_norm_out && GetCursorPos(&pt)) {
+                    *has_cursor_out    = true;
+                    *cursor_x_norm_out = rosie_remote_px_to_norm((int32_t)pt.x, (int32_t)vx, (int32_t)vw);
+                    *cursor_y_norm_out = rosie_remote_px_to_norm((int32_t)pt.y, (int32_t)vy, (int32_t)vh);
+                }
+                ok = true;
+            }
+        }
+        SelectObject(mem, old);
+    }
+    if (bmp) DeleteObject(bmp);
+    if (mem) DeleteDC(mem);
+    ReleaseDC(NULL, scr);
+    return ok;
+}
+
+const RosieScreenCaptureBackend *rosie_win_agent_screen_capture_backend(RosieWinAgent *wa) {
+    if (!wa) return NULL;
+    wa->screen_cap_be.name         = "win32-gdi-bitblt-stream";
+    wa->screen_cap_be.capture_rgba = win_stream_capture_rgba;
+    wa->screen_cap_be.list_windows = win_stream_list_windows;
+    wa->screen_cap_be.ctx          = wa;
+    return &wa->screen_cap_be;
+}
+
+bool rosie_win_agent_remote_input(RosieWinAgent           *wa,
+                                  const VwpRemoteInputMsg *in,
+                                  int32_t                  src_x,
+                                  int32_t                  src_y,
+                                  int32_t                  src_w,
+                                  int32_t                  src_h) {
+    (void)wa;
+    if (!in) return false;
+    const RosieCuInputBackend *inp = rosie_win_input_backend();
+    if (!inp) return false;
+
+    int32_t eff_x = src_w > 0 ? src_x : (int32_t)GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int32_t eff_y = src_h > 0 ? src_y : (int32_t)GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int32_t eff_w = src_w > 0 ? src_w : (int32_t)GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int32_t eff_h = src_h > 0 ? src_h : (int32_t)GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (eff_w <= 0) eff_w = 1920;
+    if (eff_h <= 0) eff_h = 1080;
+
+    int32_t px  = rosie_remote_norm_to_px(in->x_norm,  eff_x, eff_w);
+    int32_t py  = rosie_remote_norm_to_px(in->y_norm,  eff_y, eff_h);
+    int32_t px2 = rosie_remote_norm_to_px(in->x2_norm, eff_x, eff_w);
+    int32_t py2 = rosie_remote_norm_to_px(in->y2_norm, eff_y, eff_h);
+
+    switch ((VwpRemoteInputKind)in->kind) {
+    case VWP_RINPUT_MOVE:
+        return inp->click ? inp->click(px, py, 0, false) : false;
+    case VWP_RINPUT_CLICK: {
+        int btn = (in->button >= 1u && in->button <= 3u) ? (int)in->button : 1;
+        return inp->click ? inp->click(px, py, btn, false) : false;
+    }
+    case VWP_RINPUT_DBLCLICK:
+        return inp->click ? inp->click(px, py, 1, true) : false;
+    case VWP_RINPUT_RIGHTCLICK:
+        return inp->click ? inp->click(px, py, 3, false) : false;
+    case VWP_RINPUT_DRAG:
+        return inp->drag ? inp->drag(px, py, px2, py2, 180u) : false;
+    case VWP_RINPUT_SCROLL:
+        return inp->scroll ? inp->scroll(px, py, (int32_t)in->dx, (int32_t)in->dy) : false;
+    case VWP_RINPUT_TYPE_UTF8:
+        return (inp->type_utf8 && in->text[0]) ? inp->type_utf8(in->text) : false;
+    case VWP_RINPUT_KEY_COMBO:
+        return (inp->key_combo && in->text[0]) ? inp->key_combo(in->text) : false;
+    case VWP_RINPUT_FOCUS_WIN:
+        if (in->win_id != 0u) {
+            HWND target = (HWND)(uintptr_t)in->win_id;
+            if (IsWindow(target)) {
+                if (IsIconic(target)) ShowWindow(target, SW_RESTORE);
+                SetForegroundWindow(target);
+                return true;
+            }
+        }
+        return in->text[0] ? win_focus_window_query(in->text) : false;
+    case VWP_RINPUT_RELEASE_ALL:
+        if (inp->release_all) inp->release_all();
+        return true;
+    default:
+        return false;
+    }
 }

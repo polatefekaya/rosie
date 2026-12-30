@@ -211,6 +211,16 @@ static void win_srv_deliver_to_desktop(const char *text, bool auto_submit, void 
     }
 }
 
+static bool win_srv_remote_input(
+    const VwpRemoteInputMsg *in,
+    int32_t src_x, int32_t src_y, int32_t src_w, int32_t src_h,
+    void *ud
+) {
+    (void)ud;
+    if (!g_app.win_agent || !in) return false;
+    return rosie_win_agent_remote_input(g_app.win_agent, in, src_x, src_y, src_w, src_h);
+}
+
 static void sync_network_server(void) {
     if (!g_app.cfg.server_enabled) {
         if (g_app.net_server) {
@@ -263,6 +273,8 @@ static void sync_network_server(void) {
         .get_active_lang     = win_srv_get_lang,
         .set_active_lang     = win_srv_set_lang,
         .deliver_to_desktop  = win_srv_deliver_to_desktop,
+        .screen_capture      = g_app.win_agent ? rosie_win_agent_screen_capture_backend(g_app.win_agent) : NULL,
+        .remote_input        = win_srv_remote_input,
         .userdata            = &g_app,
         .pq_pairing_pin      = pq_pin[0] ? pq_pin : NULL,
     };

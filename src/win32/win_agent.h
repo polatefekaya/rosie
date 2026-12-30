@@ -16,6 +16,7 @@
 
 #include "core/rosie_config.h"
 #include "core/rosie_remote.h"
+#include "core/rosie_screen_stream.h"
 #include "core/rosie_workflow.h"
 
 #include <stdbool.h>
@@ -45,6 +46,15 @@ bool rosie_win_agent_pick_web_anchor(RosieWinAgent *wa, const char *prompt,
                                      char *page_url_out, size_t url_cap);
 bool rosie_win_agent_pick_native_anchor(RosieWinAgent *wa, const char *intent,
                                         RosieVisualAnchor *anchor_out);
+
+/* Slice 4: Windows live desktop screen capture vtable & direct normalized remote input parity. */
+const RosieScreenCaptureBackend *rosie_win_agent_screen_capture_backend(RosieWinAgent *wa);
+bool rosie_win_agent_remote_input(RosieWinAgent           *wa,
+                                  const VwpRemoteInputMsg *in,
+                                  int32_t                  src_x,
+                                  int32_t                  src_y,
+                                  int32_t                  src_w,
+                                  int32_t                  src_h);
 
 #ifdef __cplusplus
 }

@@ -823,6 +823,20 @@ static bool hud_srv_vault_blob(
     return rosie_linux_agent_vault_blob(h->agent, req, resp_out);
 }
 
+static bool hud_srv_remote_input(
+    const VwpRemoteInputMsg *in,
+    int32_t                  src_x,
+    int32_t                  src_y,
+    int32_t                  src_w,
+    int32_t                  src_h,
+    void                    *userdata
+) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !h->agent || !in) return false;
+    if (atomic_load_explicit(&h->shutting_down, memory_order_acquire)) return false;
+    return rosie_linux_agent_remote_input(h->agent, in, src_x, src_y, src_w, src_h);
+}
+
 typedef struct {
     HudApp           *h;
     RosieChatSnapshot snap;
@@ -1088,6 +1102,8 @@ static void hud_sync_network_server(HudApp *h) {
         .chat_op_stream     = hud_srv_chat_op_stream,
         .vault_query        = hud_srv_vault_query,
         .vault_blob         = hud_srv_vault_blob,
+        .screen_capture     = h->agent ? rosie_linux_agent_screen_capture_backend(h->agent) : NULL,
+        .remote_input       = hud_srv_remote_input,
         .pq_pairing_pin     = pq_pin,
         .userdata           = h,
     };

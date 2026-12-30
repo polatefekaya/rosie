@@ -8,12 +8,19 @@
 #include "core/rosie_base.h"
 #include "core/rosie_jpeg.h"
 #include "core/rosie_screen_stream.h"
+#include "core/rosie_server.h"
+#include "core/rosie_tls.h"
 #include "core/rosie_vwp.h"
+#include "core/rosie_ws.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #ifdef ROSIE_HAS_TURBOJPEG
 #include <turbojpeg.h>
@@ -385,11 +392,251 @@ static void test_screen_stream_engine_and_benchmark(void) {
     free(fb);
 }
 
+/* ---------- 4. Full TLS 1.3 Server <-> Client Live Stream + Remote Input E2E ---------- */
+
+#ifdef ROSIE_HAS_TLS
+typedef struct {
+    atomic_int capture_calls;
+    atomic_int mutate_phase;
+    atomic_int input_count;
+    RosieMutex mu;
+    VwpRemoteInputMsg last_input;
+    int32_t last_src_w;
+    int32_t last_src_h;
+} MockSrvE2e;
+
+static bool mock_e2e_capture_rgba(void *ctx, uint64_t win_id,
+                                  uint8_t **rgba_out, int32_t *w_out, int32_t *h_out,
+                                  int32_t *stride_out, int32_t *ox_out, int32_t *oy_out,
+                                  bool *has_cur_out, uint16_t *cx_out, uint16_t *cy_out) {
+    (void)win_id;
+    MockSrvE2e *m = (MockSrvE2e *)ctx;
+    atomic_fetch_add(&m->capture_calls, 1);
+    int32_t w = 640, h = 360;
+    uint8_t *fb = make_test_rgba(w, h);
+    if (!fb) return false;
+    int phase = atomic_load(&m->mutate_phase);
+    if (phase == 1) {
+        paint_rect_rgba(fb, w, h, 80, 60, 64, 48, 250u, 40u, 80u);
+    }
+    *rgba_out   = fb;
+    *w_out      = w;
+    *h_out      = h;
+    *stride_out = w * 4;
+    if (ox_out) *ox_out = 0;
+    if (oy_out) *oy_out = 0;
+    if (has_cur_out) *has_cur_out = true;
+    if (cx_out) *cx_out = 4321u;
+    if (cy_out) *cy_out = 6789u;
+    return true;
+}
+
+static bool mock_e2e_list_windows(void *ctx, VwpScreenWindowsMsg *out) {
+    (void)ctx;
+    memset(out, 0, sizeof(*out));
+    out->count = 1u;
+    out->items[0].win_id  = 777ULL;
+    out->items[0].focused = true;
+    out->items[0].w       = 640u;
+    out->items[0].h       = 360u;
+    rosie_strlcpy(out->items[0].app_id, "rosie-test", sizeof(out->items[0].app_id));
+    rosie_strlcpy(out->items[0].title,  "E2E Desktop Window", sizeof(out->items[0].title));
+    return true;
+}
+
+static bool mock_e2e_remote_input(const VwpRemoteInputMsg *in,
+                                  int32_t sx, int32_t sy, int32_t sw, int32_t sh, void *ud) {
+    (void)sx; (void)sy;
+    MockSrvE2e *m = (MockSrvE2e *)ud;
+    rosie_mutex_lock(&m->mu);
+    m->last_input = *in;
+    m->last_src_w = sw;
+    m->last_src_h = sh;
+    rosie_mutex_unlock(&m->mu);
+    atomic_fetch_add(&m->input_count, 1);
+    return true;
+}
+
+static bool e2e_read_vwp_type(RosieTlsConn *conn, RosieWsReader *rd,
+                              uint8_t expect_type, int timeout_ms,
+                              uint8_t **payload_out, size_t *len_out) {
+    int64_t deadline = rosie_time_monotonic_us() + (int64_t)timeout_ms * 1000LL;
+    while (rosie_time_monotonic_us() < deadline) {
+        RosieWsEvent ev = rosie_ws_poll_read(conn, rd);
+        if (ev == ROSIE_WS_MSG_BINARY && rd->msg_len >= VWP_HDR_SIZE) {
+            VwpHeader h;
+            if (vwp_decode_header(rd->msg_buf, rd->msg_len, &h) && h.type == expect_type) {
+                size_t pl = rd->msg_len - VWP_HDR_SIZE;
+                uint8_t *cp = (uint8_t *)malloc(pl > 0u ? pl : 1u);
+                if (!cp) return false;
+                if (pl > 0u) memcpy(cp, rd->msg_buf + VWP_HDR_SIZE, pl);
+                *payload_out = cp;
+                *len_out     = pl;
+                return true;
+            }
+            continue;
+        }
+        if (ev == ROSIE_WS_MSG_CLOSE || ev == ROSIE_WS_MSG_ERR) return false;
+        (void)rosie_sock_wait_io(rosie_tls_fd(conn), true, false, 15);
+    }
+    return false;
+}
+
+static void test_tls13_server_screen_and_input_e2e(void) {
+    if (!rosie_tls_available()) return;
+    MockSrvE2e mock;
+    memset(&mock, 0, sizeof(mock));
+    rosie_mutex_init(&mock.mu);
+
+    RosieScreenCaptureBackend cap = {
+        .name         = "mock-e2e-capture",
+        .capture_rgba = mock_e2e_capture_rgba,
+        .list_windows = mock_e2e_list_windows,
+        .ctx          = &mock
+    };
+
+    char cert_dir[256];
+#ifdef _WIN32
+    snprintf(cert_dir, sizeof(cert_dir), "rosie_s4_e2e_%lld", (long long)rosie_time_monotonic_us());
+#else
+    snprintf(cert_dir, sizeof(cert_dir), "/tmp/rosie_s4_e2e_%lu_%lld",
+             (unsigned long)getpid(), (long long)rosie_time_monotonic_us());
+#endif
+    ASSERT_TRUE(rosie_fs_mkdir_p(cert_dir));
+
+    RosieServerHooks hooks;
+    memset(&hooks, 0, sizeof(hooks));
+    hooks.screen_capture    = &cap;
+    hooks.remote_input      = mock_e2e_remote_input;
+    hooks.cert_dir_override = cert_dir;
+    hooks.userdata          = &mock;
+
+    const char *tok = "slice4_e2e_secret_token_0123456789abcdef";
+    RosieServer *srv = rosie_server_start("127.0.0.1", 0, tok, &hooks);
+    ASSERT_TRUE(srv != NULL);
+    RosieServerStatus sst;
+    rosie_server_get_status(srv, &sst);
+    ASSERT_TRUE(sst.running && sst.port > 0);
+
+    /* Confirm 0 captures happen while idle (0% idle CPU guarantee!) */
+    rosie_sleep_ms(40);
+    ASSERT_EQ_INT(atomic_load(&mock.capture_calls), 0);
+
+    /* Connect real TLS 1.3 + RFC 6455 WebSocket client */
+    RosieTlsClientCtx *cctx = rosie_tls_client_ctx_create();
+    ASSERT_TRUE(cctx != NULL);
+    RosieSocket fd = rosie_sock_connect("127.0.0.1", sst.port, 2000);
+    ASSERT_TRUE(fd != ROSIE_INVALID_SOCKET);
+    RosieTlsConn *conn = rosie_tls_connect_new(cctx, fd, "127.0.0.1", sst.cert_fingerprint);
+    ASSERT_TRUE(conn != NULL);
+    ASSERT_EQ_INT(rosie_tls_handshake_blocking(conn, 2000), ROSIE_TLS_OK);
+
+    RosieWsReader rd;
+    rosie_ws_reader_init(&rd, false);
+    ASSERT_TRUE(rosie_ws_client_handshake(conn, "127.0.0.1", sst.port, "/v1", &rd, 2000));
+
+    /* Authenticate & verify VWP1.3 ext_caps in HELLO */
+    VwpBuf tx;
+    vwp_buf_init(&tx, 512u);
+    ASSERT_TRUE(vwp_encode_auth(&tx, 1u, tok, "e2e-tablet"));
+    ASSERT_TRUE(rosie_ws_send_frame(conn, ROSIE_WS_OP_BINARY, true, tx.data, tx.len, 1000));
+
+    uint8_t *pl = NULL; size_t plen = 0u;
+    ASSERT_TRUE(e2e_read_vwp_type(conn, &rd, VWP_MSG_HELLO, 2000, &pl, &plen));
+    VwpHelloMsg hm;
+    ASSERT_TRUE(vwp_decode_hello(pl, plen, &hm));
+    free(pl);
+    ASSERT_EQ_INT(hm.status, VWP_AUTH_OK);
+    ASSERT_TRUE((hm.ext_caps & VWP_EXT_CAP_SCREEN) != 0u);
+    ASSERT_TRUE((hm.ext_caps & VWP_EXT_CAP_REMOTE_INPUT) != 0u);
+
+    /* 1. LIST_WINDOWS RPC */
+    VwpScreenCtrlMsg lw = { .op = VWP_SCTRL_LIST_WINDOWS };
+    ASSERT_TRUE(vwp_encode_screen_ctrl(&tx, 2u, &lw));
+    ASSERT_TRUE(rosie_ws_send_frame(conn, ROSIE_WS_OP_BINARY, true, tx.data, tx.len, 1000));
+    ASSERT_TRUE(e2e_read_vwp_type(conn, &rd, VWP_MSG_SCREEN_WINDOWS, 2000, &pl, &plen));
+    VwpScreenWindowsMsg wm;
+    ASSERT_TRUE(vwp_decode_screen_windows(pl, plen, &wm));
+    free(pl);
+    ASSERT_EQ_INT(wm.count, 1);
+    ASSERT_STR_EQ(wm.items[0].title, "E2E Desktop Window");
+
+    /* 2. START live screen stream -> receive Keyframe -> ACK -> mutate -> receive Delta patch! */
+    VwpScreenCtrlMsg start = { .op = VWP_SCTRL_START, .target_fps = 30u, .quality = 72u, .flags = 1u, .max_dim = 640u };
+    ASSERT_TRUE(vwp_encode_screen_ctrl(&tx, 3u, &start));
+    ASSERT_TRUE(rosie_ws_send_frame(conn, ROSIE_WS_OP_BINARY, true, tx.data, tx.len, 1000));
+
+    ASSERT_TRUE(e2e_read_vwp_type(conn, &rd, VWP_MSG_SCREEN_FRAME, 2000, &pl, &plen));
+    VwpScreenFrameMsg kf;
+    ASSERT_TRUE(vwp_decode_screen_frame(pl, plen, &kf));
+    free(pl);
+    ASSERT_TRUE((kf.flags & VWP_SFRAME_FLAG_KEYFRAME) != 0u);
+    ASSERT_EQ_INT(kf.stream_w, 640);
+    ASSERT_EQ_INT(kf.cursor_x, 4321);
+    ASSERT_TRUE(kf.data_len > 256u && kf.data[0] == 0xFF && kf.data[1] == 0xD8);
+
+    /* Trigger localized mutation & send ACK -> server must emit a tight DELTA patch! */
+    atomic_store(&mock.mutate_phase, 1);
+    VwpScreenAckMsg ack = { .acked_seq = kf.frame_seq, .decode_us = 1200u, .suggested_fps = 30u };
+    vwp_screen_frame_clear(&kf);
+    ASSERT_TRUE(vwp_encode_screen_ack(&tx, 4u, &ack));
+    ASSERT_TRUE(rosie_ws_send_frame(conn, ROSIE_WS_OP_BINARY, true, tx.data, tx.len, 1000));
+
+    ASSERT_TRUE(e2e_read_vwp_type(conn, &rd, VWP_MSG_SCREEN_FRAME, 2000, &pl, &plen));
+    VwpScreenFrameMsg df;
+    ASSERT_TRUE(vwp_decode_screen_frame(pl, plen, &df));
+    free(pl);
+    ASSERT_TRUE((df.flags & VWP_SFRAME_FLAG_DELTA) != 0u);
+    ASSERT_TRUE(df.rect_w < 200 && df.rect_h < 200);
+    vwp_screen_frame_clear(&df);
+
+    /* 3. Fast-path REMOTE_INPUT (CLICK + TYPE_UTF8) verified with exact capture geometry */
+    VwpRemoteInputMsg ri = {
+        .req_id = 55u, .kind = VWP_RINPUT_CLICK, .button = 1u,
+        .x_norm = 2500u, .y_norm = 7500u
+    };
+    ASSERT_TRUE(vwp_encode_remote_input(&tx, 5u, &ri));
+    ASSERT_TRUE(rosie_ws_send_frame(conn, ROSIE_WS_OP_BINARY, true, tx.data, tx.len, 1000));
+
+    int wait_ms = 0;
+    while (atomic_load(&mock.input_count) < 1 && wait_ms < 1000) {
+        rosie_sleep_ms(10);
+        wait_ms += 10;
+    }
+    ASSERT_EQ_INT(atomic_load(&mock.input_count), 1);
+    rosie_mutex_lock(&mock.mu);
+    ASSERT_EQ_INT(mock.last_input.kind, VWP_RINPUT_CLICK);
+    ASSERT_EQ_INT(mock.last_input.x_norm, 2500);
+    ASSERT_EQ_INT(mock.last_src_w, 640);
+    ASSERT_EQ_INT(mock.last_src_h, 360);
+    rosie_mutex_unlock(&mock.mu);
+
+    /* 4. STOP stream -> verify captures drop back to 0! */
+    VwpScreenCtrlMsg stop = { .op = VWP_SCTRL_STOP };
+    ASSERT_TRUE(vwp_encode_screen_ctrl(&tx, 6u, &stop));
+    ASSERT_TRUE(rosie_ws_send_frame(conn, ROSIE_WS_OP_BINARY, true, tx.data, tx.len, 1000));
+    rosie_sleep_ms(80);
+    int caps_after_stop = atomic_load(&mock.capture_calls);
+    rosie_sleep_ms(80);
+    ASSERT_EQ_INT(atomic_load(&mock.capture_calls), caps_after_stop);
+
+    vwp_buf_clear(&tx);
+    rosie_ws_reader_clear(&rd);
+    rosie_tls_close(conn);
+    rosie_tls_client_ctx_destroy(cctx);
+    rosie_server_stop(srv);
+    rosie_mutex_destroy(&mock.mu);
+}
+#endif
+
 int main(void) {
-    printf("=== Rosie Slice 4A Screen Codec, VWP1.3 & Low-Latency Stream Suite ===\n");
+    printf("=== Rosie Slice 4 Screen Codec, VWP1.3, Delta Stream & TLS 1.3 E2E Suite ===\n");
     test_jpeg_codec_and_downscaler();
     test_vwp13_wire_and_fuzz();
     test_screen_stream_engine_and_benchmark();
+#ifdef ROSIE_HAS_TLS
+    test_tls13_server_screen_and_input_e2e();
+#endif
     printf("Passed: %d | Failed: %d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

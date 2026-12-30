@@ -79,6 +79,23 @@ static void srv_thread_join(SrvThread *t) {
     t->handle  = NULL;
     t->started = false;
 }
+
+typedef struct {
+    HANDLE ev;
+} SrvEvent;
+
+static void srv_event_init(SrvEvent *e) {
+    e->ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+}
+static void srv_event_destroy(SrvEvent *e) {
+    if (e->ev) { CloseHandle(e->ev); e->ev = NULL; }
+}
+static void srv_event_signal(SrvEvent *e) {
+    if (e->ev) SetEvent(e->ev);
+}
+static void srv_event_wait_ms(SrvEvent *e, uint32_t ms) {
+    if (e->ev) WaitForSingleObject(e->ev, ms == 0u ? INFINITE : (DWORD)ms);
+}
 #else
 typedef struct {
     void (*fn)(void *);
@@ -111,6 +128,49 @@ static void srv_thread_join(SrvThread *t) {
     if (!t || !t->started) return;
     pthread_join(t->handle, NULL);
     t->started = false;
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    bool            signaled;
+} SrvEvent;
+
+static void srv_event_init(SrvEvent *e) {
+    pthread_mutex_init(&e->mu, NULL);
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&e->cv, &attr);
+    pthread_condattr_destroy(&attr);
+    e->signaled = false;
+}
+static void srv_event_destroy(SrvEvent *e) {
+    pthread_cond_destroy(&e->cv);
+    pthread_mutex_destroy(&e->mu);
+}
+static void srv_event_signal(SrvEvent *e) {
+    pthread_mutex_lock(&e->mu);
+    e->signaled = true;
+    pthread_cond_signal(&e->cv);
+    pthread_mutex_unlock(&e->mu);
+}
+static void srv_event_wait_ms(SrvEvent *e, uint32_t ms) {
+    pthread_mutex_lock(&e->mu);
+    if (!e->signaled) {
+        if (ms == 0u) {
+            pthread_cond_wait(&e->cv, &e->mu);
+        } else {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            uint64_t ns = (uint64_t)ts.tv_nsec + (uint64_t)ms * 1000000ULL;
+            ts.tv_sec  += (time_t)(ns / 1000000000ULL);
+            ts.tv_nsec  = (long)(ns % 1000000000ULL);
+            (void)pthread_cond_timedwait(&e->cv, &e->mu, &ts);
+        }
+    }
+    e->signaled = false;
+    pthread_mutex_unlock(&e->mu);
 }
 #endif
 
@@ -254,6 +314,11 @@ typedef struct {
     ServerOutFrame        *io_cur_tx; /* owned solely by server_io_main */
     size_t                 tx_queued_bytes;
     size_t                 tx_queued_frames;
+    /* Slice 4: Per-client on-demand live screen streaming state (guarded by srv->screen_mu) */
+    bool                   screen_active;
+    bool                   screen_initialized;
+    uint64_t               screen_win_id;
+    RosieScreenStream      screen_stream;
     RemoteSession          sess;
 } ServerClient;
 
@@ -331,6 +396,25 @@ struct RosieServer {
     ServerJob         *job_head;
     ServerJob         *job_tail;
     size_t             job_count;
+
+    /* Slice 4: Dedicated zero-idle live screen streaming & fast-path remote input subsystems */
+    RosieMutex         screen_mu;
+    SrvEvent           screen_ev;
+    atomic_int         screen_subs;
+    SrvThread          screen_thread;
+
+    RosieMutex         input_mu;
+    SrvEvent           input_ev;
+    struct {
+        VwpRemoteInputMsg msg;
+        int32_t           src_x;
+        int32_t           src_y;
+        int32_t           src_w;
+        int32_t           src_h;
+    } input_ring[32];
+    uint32_t           input_head;
+    uint32_t           input_tail;
+    SrvThread          input_thread;
 
 #ifndef _WIN32
     int                wake_pipe[2];
@@ -1520,6 +1604,17 @@ static void close_client_slot(RosieServer *srv, int idx) {
     c->is_owner     = false;
     c->is_satellite = false;
     c->sat_room[0]  = '\0';
+    rosie_mutex_lock(&srv->screen_mu);
+    if (c->screen_active) {
+        c->screen_active = false;
+        atomic_fetch_sub(&srv->screen_subs, 1);
+    }
+    if (c->screen_initialized) {
+        rosie_screen_stream_clear(&c->screen_stream);
+        c->screen_initialized = false;
+    }
+    c->screen_win_id = 0u;
+    rosie_mutex_unlock(&srv->screen_mu);
     c->in_use = false;
     rosie_mutex_unlock(&srv->mu);
 
@@ -1799,6 +1894,8 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                                     (srv->hooks.agent_cmd ? VWP_CAP_AGENT : 0u) |
                                     (srv->hooks.chat_op ? VWP_CAP_CHAT : 0u));
         hm.cleanup_mode = (uint8_t)cfg.cleanup_mode;
+        hm.ext_caps     = (uint8_t)((srv->hooks.screen_capture ? VWP_EXT_CAP_SCREEN : 0u) |
+                                    (srv->hooks.remote_input ? VWP_EXT_CAP_REMOTE_INPUT : 0u));
         rosie_strlcpy(hm.model, cfg.llm_model ? cfg.llm_model : "gemma4:e4b", sizeof(hm.model));
         rosie_strlcpy(hm.primary_lang, cfg.primary_language ? cfg.primary_language : "en",
                       sizeof(hm.primary_lang));
@@ -2480,6 +2577,105 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
             break;
         }
 
+        case VWP_MSG_SCREEN_CTRL: {
+            VwpScreenCtrlMsg sc;
+            if (!vwp_decode_screen_ctrl(payload, plen, &sc)) break;
+            if (!cli->is_owner || cli->is_satellite || !srv->hooks.screen_capture) break;
+
+            if (sc.op == (uint8_t)VWP_SCTRL_LIST_WINDOWS) {
+                VwpScreenWindowsMsg wm;
+                memset(&wm, 0, sizeof(wm));
+                if (srv->hooks.screen_capture->list_windows) {
+                    (void)srv->hooks.screen_capture->list_windows(srv->hooks.screen_capture->ctx, &wm);
+                }
+                if (vwp_encode_screen_windows(&out, hdr.seq, &wm)) {
+                    client_send_vwp_direct(cli, &out);
+                }
+                break;
+            }
+
+            rosie_mutex_lock(&srv->screen_mu);
+            if (sc.op == (uint8_t)VWP_SCTRL_STOP) {
+                if (cli->screen_active) {
+                    cli->screen_active = false;
+                    atomic_fetch_sub(&srv->screen_subs, 1);
+                }
+                if (cli->screen_initialized) {
+                    rosie_screen_stream_clear(&cli->screen_stream);
+                    cli->screen_initialized = false;
+                }
+            } else {
+                if (!cli->screen_initialized) {
+                    rosie_screen_stream_init(&cli->screen_stream, NULL);
+                    cli->screen_initialized = true;
+                }
+                if (sc.op == (uint8_t)VWP_SCTRL_START || sc.op == (uint8_t)VWP_SCTRL_CONFIG) {
+                    rosie_screen_stream_configure(&cli->screen_stream, sc.max_dim, sc.target_fps,
+                                                  sc.quality, (sc.flags & 1u) != 0u || sc.quality == 0u);
+                    if (sc.op == (uint8_t)VWP_SCTRL_START) {
+                        cli->screen_win_id = sc.win_id;
+                        rosie_screen_stream_request_keyframe(&cli->screen_stream);
+                        if (!cli->screen_active) {
+                            cli->screen_active = true;
+                            atomic_fetch_add(&srv->screen_subs, 1);
+                        }
+                    }
+                } else if (sc.op == (uint8_t)VWP_SCTRL_KEYFRAME) {
+                    rosie_screen_stream_request_keyframe(&cli->screen_stream);
+                } else if (sc.op == (uint8_t)VWP_SCTRL_SELECT_WINDOW) {
+                    cli->screen_win_id = sc.win_id;
+                    rosie_screen_stream_request_keyframe(&cli->screen_stream);
+                }
+            }
+            rosie_mutex_unlock(&srv->screen_mu);
+            srv_event_signal(&srv->screen_ev);
+            break;
+        }
+
+        case VWP_MSG_SCREEN_ACK: {
+            VwpScreenAckMsg ack;
+            if (!vwp_decode_screen_ack(payload, plen, &ack)) break;
+            if (!cli->is_owner || cli->is_satellite) break;
+            uint64_t now_us = (uint64_t)rosie_time_monotonic_us();
+            rosie_mutex_lock(&srv->screen_mu);
+            if (cli->screen_active && cli->screen_initialized) {
+                rosie_screen_stream_on_ack(&cli->screen_stream, &ack, now_us);
+            }
+            rosie_mutex_unlock(&srv->screen_mu);
+            srv_event_signal(&srv->screen_ev);
+            break;
+        }
+
+        case VWP_MSG_REMOTE_INPUT: {
+            VwpRemoteInputMsg ri;
+            if (!vwp_decode_remote_input(payload, plen, &ri)) break;
+            if (!cli->is_owner || cli->is_satellite || !srv->hooks.remote_input) break;
+
+            int32_t sx = 0, sy = 0, sw = 0, sh = 0;
+            rosie_mutex_lock(&srv->screen_mu);
+            if (cli->screen_initialized) {
+                sx = cli->screen_stream.last_src_x;
+                sy = cli->screen_stream.last_src_y;
+                sw = cli->screen_stream.last_src_w;
+                sh = cli->screen_stream.last_src_h;
+            }
+            rosie_mutex_unlock(&srv->screen_mu);
+
+            rosie_mutex_lock(&srv->input_mu);
+            uint32_t next_tail = (srv->input_tail + 1u) & 31u;
+            if (next_tail != srv->input_head) {
+                srv->input_ring[srv->input_tail].msg   = ri;
+                srv->input_ring[srv->input_tail].src_x = sx;
+                srv->input_ring[srv->input_tail].src_y = sy;
+                srv->input_ring[srv->input_tail].src_w = sw;
+                srv->input_ring[srv->input_tail].src_h = sh;
+                srv->input_tail = next_tail;
+            }
+            rosie_mutex_unlock(&srv->input_mu);
+            srv_event_signal(&srv->input_ev);
+            break;
+        }
+
         default:
             break;
     }
@@ -2752,6 +2948,156 @@ static void server_io_main(void *arg) {
     }
 }
 
+/* ---------- Slice 4: Zero-Idle On-Demand Live Screen Stream Thread ---------- */
+
+static void server_screen_main(void *ud) {
+    RosieServer *srv = (RosieServer *)ud;
+    const RosieScreenCaptureBackend *cap = srv->hooks.screen_capture;
+    if (!cap || !cap->capture_rgba) return;
+
+    VwpBuf wire;
+    vwp_buf_init(&wire, 65536u);
+
+    while (!atomic_load(&srv->stop_flag)) {
+        if (atomic_load(&srv->screen_subs) <= 0) {
+            srv_event_wait_ms(&srv->screen_ev, 0u); /* 0.00% idle CPU when nobody is viewing! */
+            continue;
+        }
+
+        uint64_t now_us = (uint64_t)rosie_time_monotonic_us();
+        typedef struct {
+            uint64_t conn_id;
+            uint64_t win_id;
+            uint8_t  fps;
+        } ReadySub;
+        ReadySub subs[ROSIE_SERVER_MAX_CLIENTS];
+        int n_subs = 0;
+        uint32_t min_wait_ms = 33u;
+
+        rosie_mutex_lock(&srv->mu);
+        rosie_mutex_lock(&srv->screen_mu);
+        for (int i = 0; i < ROSIE_SERVER_MAX_CLIENTS; i++) {
+            ServerClient *c = &srv->clients[i];
+            if (!c->in_use || c->state != CLI_STATE_READY || !c->screen_active || !c->screen_initialized) {
+                continue;
+            }
+            /* Skip if socket outbound queue already has frames queued (latest-frame-wins!) */
+            rosie_mutex_lock(&c->send_mu);
+            bool tx_busy = (c->tx_queued_frames >= 4u);
+            rosie_mutex_unlock(&c->send_mu);
+            if (tx_busy) continue;
+
+            if (rosie_screen_stream_can_send(&c->screen_stream, now_us)) {
+                subs[n_subs].conn_id = c->conn_id;
+                subs[n_subs].win_id  = c->screen_win_id;
+                subs[n_subs].fps     = c->screen_stream.target_fps ? c->screen_stream.target_fps : 24u;
+                n_subs++;
+            }
+            uint8_t cfps = c->screen_stream.target_fps ? c->screen_stream.target_fps : 24u;
+            uint32_t interval_ms = 1000u / (uint32_t)cfps;
+            if (interval_ms < 8u) interval_ms = 8u;
+            if (interval_ms < min_wait_ms) min_wait_ms = interval_ms;
+        }
+        rosie_mutex_unlock(&srv->screen_mu);
+        rosie_mutex_unlock(&srv->mu);
+
+        if (n_subs == 0) {
+            srv_event_wait_ms(&srv->screen_ev, min_wait_ms < 16u ? min_wait_ms : 16u);
+            continue;
+        }
+
+        /* Deduplicate captures by target `win_id` so multiple viewers share ONE capture pass! */
+        bool handled[ROSIE_SERVER_MAX_CLIENTS];
+        memset(handled, 0, sizeof(handled));
+
+        for (int i = 0; i < n_subs && !atomic_load(&srv->stop_flag); i++) {
+            if (handled[i]) continue;
+            uint64_t target_win = subs[i].win_id;
+
+            uint8_t *rgba = NULL;
+            int32_t  sw = 0, sh = 0, sstride = 0, ox = 0, oy = 0;
+            bool     has_cur = false;
+            uint16_t cx_n = 0u, cy_n = 0u;
+
+            bool got = cap->capture_rgba(cap->ctx, target_win, &rgba, &sw, &sh, &sstride,
+                                         &ox, &oy, &has_cur, &cx_n, &cy_n);
+            uint64_t cap_us = (uint64_t)rosie_time_monotonic_us();
+
+            for (int j = i; j < n_subs; j++) {
+                if (subs[j].win_id != target_win) continue;
+                handled[j] = true;
+                if (!got || !rgba || sw <= 0 || sh <= 0) continue;
+
+                VwpScreenFrameMsg frame;
+                memset(&frame, 0, sizeof(frame));
+                RosieScreenFrameResult res = ROSIE_SFRAME_UNCHANGED;
+
+                rosie_mutex_lock(&srv->mu);
+                rosie_mutex_lock(&srv->screen_mu);
+                for (int k = 0; k < ROSIE_SERVER_MAX_CLIENTS; k++) {
+                    ServerClient *c = &srv->clients[k];
+                    if (c->in_use && c->conn_id == subs[j].conn_id &&
+                        c->screen_active && c->screen_initialized) {
+                        res = rosie_screen_stream_process(&c->screen_stream,
+                                                          rgba, sw, sh, sstride, ox, oy,
+                                                          has_cur, cx_n, cy_n, cap_us, &frame);
+                        break;
+                    }
+                }
+                rosie_mutex_unlock(&srv->screen_mu);
+                rosie_mutex_unlock(&srv->mu);
+
+                if (res == ROSIE_SFRAME_KEYFRAME || res == ROSIE_SFRAME_DELTA) {
+                    if (vwp_encode_screen_frame(&wire, frame.frame_seq, &frame)) {
+                        (void)client_send_vwp(srv, subs[j].conn_id, &wire);
+                    }
+                    vwp_screen_frame_clear(&frame);
+                }
+            }
+            free(rgba);
+        }
+
+        uint64_t elapsed_ms = ((uint64_t)rosie_time_monotonic_us() - now_us) / 1000ULL;
+        uint32_t sleep_ms = (elapsed_ms < (uint64_t)min_wait_ms)
+                          ? (uint32_t)((uint64_t)min_wait_ms - elapsed_ms) : 2u;
+        if (sleep_ms < 2u) sleep_ms = 2u;
+        srv_event_wait_ms(&srv->screen_ev, sleep_ms);
+    }
+
+    vwp_buf_clear(&wire);
+}
+
+/* ---------- Slice 4: Dedicated Ultra-Low-Latency Remote Input Fast-Path Thread ---------- */
+
+static void server_input_main(void *ud) {
+    RosieServer *srv = (RosieServer *)ud;
+    if (!srv->hooks.remote_input) return;
+
+    while (!atomic_load(&srv->stop_flag)) {
+        VwpRemoteInputMsg msg;
+        int32_t sx = 0, sy = 0, sw = 0, sh = 0;
+        bool has = false;
+
+        rosie_mutex_lock(&srv->input_mu);
+        if (srv->input_head != srv->input_tail) {
+            msg = srv->input_ring[srv->input_head].msg;
+            sx  = srv->input_ring[srv->input_head].src_x;
+            sy  = srv->input_ring[srv->input_head].src_y;
+            sw  = srv->input_ring[srv->input_head].src_w;
+            sh  = srv->input_ring[srv->input_head].src_h;
+            srv->input_head = (srv->input_head + 1u) & 31u;
+            has = true;
+        }
+        rosie_mutex_unlock(&srv->input_mu);
+
+        if (!has) {
+            srv_event_wait_ms(&srv->input_ev, 0u); /* 0.00% idle CPU! */
+            continue;
+        }
+        (void)srv->hooks.remote_input(&msg, sx, sy, sw, sh, srv->hooks.userdata);
+    }
+}
+
 /* ---------- Public Lifecycle API ---------- */
 
 RosieServer *rosie_server_start(
@@ -2814,11 +3160,18 @@ RosieServer *rosie_server_start(
     }
     rosie_mutex_init(&srv->mu);
     rosie_mutex_init(&srv->job_mu);
+    rosie_mutex_init(&srv->screen_mu);
+    rosie_mutex_init(&srv->input_mu);
+    srv_event_init(&srv->screen_ev);
+    srv_event_init(&srv->input_ev);
+    atomic_store(&srv->screen_subs, 0);
     srv_wake_init(srv);
     atomic_store(&srv->stop_flag, false);
 
     if (!srv_thread_start(&srv->worker_thread, server_worker_main, srv) ||
-        !srv_thread_start(&srv->io_thread, server_io_main, srv)) {
+        !srv_thread_start(&srv->io_thread, server_io_main, srv) ||
+        (srv->hooks.screen_capture && !srv_thread_start(&srv->screen_thread, server_screen_main, srv)) ||
+        (srv->hooks.remote_input && !srv_thread_start(&srv->input_thread, server_input_main, srv))) {
         rosie_server_stop(srv);
         return NULL;
     }
@@ -2977,12 +3330,20 @@ void rosie_server_get_status(const RosieServer *srv, RosieServerStatus *out) {
 void rosie_server_stop(RosieServer *srv) {
     if (!srv) return;
     atomic_store(&srv->stop_flag, true);
+    srv_event_signal(&srv->screen_ev);
+    srv_event_signal(&srv->input_ev);
     srv_wake_signal(srv);
+    srv_thread_join(&srv->screen_thread);
+    srv_thread_join(&srv->input_thread);
     srv_thread_join(&srv->io_thread);
     srv_thread_join(&srv->worker_thread);
     srv_wake_close(srv);
+    srv_event_destroy(&srv->screen_ev);
+    srv_event_destroy(&srv->input_ev);
     rosie_sock_close(srv->listen_fd);
     rosie_tls_server_ctx_destroy(srv->tls_ctx);
+    rosie_mutex_destroy(&srv->screen_mu);
+    rosie_mutex_destroy(&srv->input_mu);
     rosie_mutex_destroy(&srv->job_mu);
     rosie_mutex_destroy(&srv->mu);
     rosie_secure_zero(srv->auth_token, sizeof(srv->auth_token));

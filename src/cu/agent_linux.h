@@ -18,6 +18,7 @@
 #include "core/rosie_chat.h"
 #include "core/rosie_identity.h"
 #include "core/rosie_remote.h"
+#include "core/rosie_screen_stream.h"
 #include "core/rosie_vwp.h"
 #include "state.h"
 
@@ -152,6 +153,14 @@ bool rosie_linux_agent_companion_rpc(RosieLinuxAgent *la,
 bool rosie_linux_agent_vault_blob(RosieLinuxAgent          *la,
                                   const VwpVaultBlobReqMsg *req,
                                   VwpVaultBlobRespMsg      *resp_out);
+/* Slice 4: Low-latency live desktop screen capture vtable & direct normalized remote input. */
+const RosieScreenCaptureBackend *rosie_linux_agent_screen_capture_backend(RosieLinuxAgent *la);
+bool rosie_linux_agent_remote_input(RosieLinuxAgent         *la,
+                                    const VwpRemoteInputMsg *in,
+                                    int32_t                  src_x,
+                                    int32_t                  src_y,
+                                    int32_t                  src_w,
+                                    int32_t                  src_h);
 /* Format linked Drop-Vault file excerpts for a meeting (0 if none linked). */
 size_t rosie_linux_agent_meeting_vault_context(RosieLinuxAgent *la,
                                                const char      *meeting_id,

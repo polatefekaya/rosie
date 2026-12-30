@@ -670,9 +670,13 @@ test: $(TP_LIB)
 	ASAN_OPTIONS=detect_leaks=0 ./$(TEST_BIN)
 
 # Open-Source-Grade Chaos, Concurrency & Zero-FD-Leak Stress Suite (ASan + UBSan)
-.PHONY: test-stress fuzz test-eval-audit bench-realworld check-ci
+.PHONY: test-stress test-screen fuzz test-eval-audit bench-realworld check-ci
 check-ci: test test-stress test-eval-audit win32-check
 	$(MAKE) fuzz FUZZ_SECONDS=3
+test-screen: $(TP_LIB)
+	@mkdir -p build
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_screen_stream.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-screen-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	ASAN_OPTIONS=detect_leaks=1 ./build/rosie-screen-tests
 test-stress: $(TP_LIB)
 	@mkdir -p build
 	$(CC) $(CORE_TEST_CFLAGS) tests/test_stress.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-stress-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
