@@ -51,6 +51,7 @@ struct RosieWinAgent {
     RosieScreenCaptureBackend screen_cap_be;
     RosieWinDxgiCapture      *dxgi_cap;
     bool                      dxgi_tried;
+    char                      target_output[64];
     CRITICAL_SECTION   mu;
     volatile LONG      shutting_down;
     WinWfSlot          active_wfs[WIN_WF_MAX_SLOTS];
@@ -1052,6 +1053,9 @@ static bool win_stream_capture_gpu(void          *ctx,
     if (!wa->dxgi_tried) {
         wa->dxgi_tried = true;
         wa->dxgi_cap = rosie_win_dxgi_capture_create();
+        if (wa->dxgi_cap && wa->target_output[0]) {
+            rosie_win_dxgi_capture_set_output(wa->dxgi_cap, wa->target_output);
+        }
     }
     if (!wa->dxgi_cap) return false;
     int32_t ox = 0, oy = 0;
@@ -1069,13 +1073,25 @@ static bool win_stream_capture_gpu(void          *ctx,
     return true;
 }
 
+static void win_stream_set_target_output(void *ctx, const char *output_name) {
+    RosieWinAgent *wa = (RosieWinAgent *)ctx;
+    if (!wa) return;
+    EnterCriticalSection(&wa->mu);
+    rosie_strlcpy(wa->target_output, output_name ? output_name : "", sizeof(wa->target_output));
+    if (wa->dxgi_cap) {
+        rosie_win_dxgi_capture_set_output(wa->dxgi_cap, wa->target_output);
+    }
+    LeaveCriticalSection(&wa->mu);
+}
+
 const RosieScreenCaptureBackend *rosie_win_agent_screen_capture_backend(RosieWinAgent *wa) {
     if (!wa) return NULL;
-    wa->screen_cap_be.name         = "win32-dxgi-bitblt-stream";
-    wa->screen_cap_be.capture_rgba = win_stream_capture_rgba;
-    wa->screen_cap_be.capture_gpu  = win_stream_capture_gpu;
-    wa->screen_cap_be.list_windows = win_stream_list_windows;
-    wa->screen_cap_be.ctx          = wa;
+    wa->screen_cap_be.name              = "win32-dxgi-bitblt-stream";
+    wa->screen_cap_be.capture_rgba      = win_stream_capture_rgba;
+    wa->screen_cap_be.capture_gpu       = win_stream_capture_gpu;
+    wa->screen_cap_be.set_target_output = win_stream_set_target_output;
+    wa->screen_cap_be.list_windows      = win_stream_list_windows;
+    wa->screen_cap_be.ctx               = wa;
     return &wa->screen_cap_be;
 }
 

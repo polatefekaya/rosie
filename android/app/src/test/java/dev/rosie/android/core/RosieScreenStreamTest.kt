@@ -1104,4 +1104,84 @@ class RosieScreenStreamTest {
         assertEquals(120, dec.targetFps)
         assertEquals(200_000, dec.maxBitrateKbps)
     }
+
+    @Test
+    fun `Data-driven StreamNetProfile, StreamDisplayMode, VWP1_7 wire, and ARQ-off Cellular grace window`() {
+        // 1. Open/Closed profile table invariants + adversarial wireId fallback
+        assertTrue(StreamNetProfile.LAN.enableArq)
+        assertEquals(24L, StreamNetProfile.LAN.graceMs)
+        assertFalse(StreamNetProfile.REMOTE_WIFI.enableArq)
+        assertEquals(45L, StreamNetProfile.REMOTE_WIFI.graceMs)
+        assertFalse(StreamNetProfile.CELLULAR.enableArq)
+        assertEquals(70L, StreamNetProfile.CELLULAR.graceMs)
+        assertEquals(StreamNetProfile.LAN, StreamNetProfile.fromWireId(99))
+        assertEquals(StreamNetProfile.CELLULAR, StreamNetProfile.fromWireId(2))
+        assertEquals(StreamDisplayMode.MIRROR_AUTO, StreamDisplayMode.fromWireId(-1))
+        assertEquals(StreamDisplayMode.EXTEND_RIGHT, StreamDisplayMode.fromWireId(1))
+        assertEquals(StreamDisplayMode.EXTEND_LEFT, StreamDisplayMode.fromWireId(2))
+
+        // 2. VWP1.7 28-byte ScreenCtrl round-trip + backward compatibility
+        val v17 = VwpProtocol.ScreenCtrlMsg(
+            op = VwpProtocol.SCTRL_START,
+            targetFps = 60,
+            quality = 80,
+            flags = VwpProtocol.SCTRL_FLAG_NATIVE_RES or VwpProtocol.SCTRL_FLAG_MATCH_ASPECT,
+            maxDim = 0,
+            winId = 0L,
+            minBitrateKbps = 2000,
+            maxBitrateKbps = 15_000,
+            clientW = 2560,
+            clientH = 1600,
+            netProfile = StreamNetProfile.CELLULAR.wireId,
+            displayMode = StreamDisplayMode.EXTEND_LEFT.wireId,
+        )
+        val wire = VwpProtocol.encodeScreenCtrl(12, v17)
+        assertEquals(VwpProtocol.HDR_SIZE + 28, wire.size)
+        val dec = VwpProtocol.decodeScreenCtrl(wire)!!
+        assertEquals(StreamNetProfile.CELLULAR.wireId, dec.netProfile)
+        assertEquals(StreamDisplayMode.EXTEND_LEFT.wireId, dec.displayMode)
+
+        // 3. Cellular profile MUST disable ARQ NACK spam AND honor 70 ms out-of-order grace window!
+        var fakeMs = 10_000L
+        var nackCount = 0
+        val losses = mutableListOf<Int>()
+        val reasm = UdpVideoReassembler(
+            onFrameComplete = {},
+            onPacketLoss = { losses.add(it) },
+            onRequestFragRetx = { _, _, _, _ -> nackCount++ },
+            clockMs = { fakeMs },
+        )
+        reasm.setNetProfile(
+            enableArq = StreamNetProfile.CELLULAR.enableArq,
+            graceMs = StreamNetProfile.CELLULAR.graceMs,
+        )
+
+        fun frag(seq: Int, idx: Int, fcnt: Int): ByteArray {
+            val bb = ByteBuffer.allocate(RosieUdpCrypto.VIDEO_FRAG_HDR + 16).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(seq); bb.putShort(idx.toShort()); bb.putShort(fcnt.toShort())
+            bb.put(VwpProtocol.SFRAME_FLAG_KEYFRAME.toByte()); bb.put(VwpProtocol.SCODEC_HEVC.toByte())
+            bb.putShort(1920); bb.putShort(1080); bb.putShort(1920); bb.putShort(1080)
+            bb.putShort(0); bb.putShort(0); bb.putShort(1920); bb.putShort(1080)
+            bb.putShort(5000); bb.putShort(5000); bb.putInt(2000)
+            bb.put(ByteArray(16) { idx.toByte() })
+            return bb.array()
+        }
+
+        // Frame 10 arrives with frag 0 and frag 8 (missing 1..7) -> then frame 11 supersedes it!
+        reasm.feedFragment(frag(10, 0, 9))
+        reasm.feedFragment(frag(10, 8, 9))
+        reasm.feedFragment(frag(11, 0, 2))
+        assertEquals("Cellular profile must NOT emit late ARQ NACKs!", 0, nackCount)
+
+        // At +50 ms (past LAN 24 ms, still inside Cellular 70 ms grace) -> frame 10 must NOT drop yet!
+        fakeMs += 50L
+        reasm.expireStaleSlots(fakeMs)
+        assertTrue("Frame 10 should still wait inside 70 ms cellular jitter grace", losses.isEmpty())
+
+        // At +71 ms -> expires cleanly
+        fakeMs += 21L
+        reasm.expireStaleSlots(fakeMs)
+        assertEquals(listOf(10), losses)
+        assertEquals(0, nackCount)
+    }
 }

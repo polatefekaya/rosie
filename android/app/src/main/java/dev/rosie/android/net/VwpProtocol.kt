@@ -479,6 +479,8 @@ object VwpProtocol {
         val maxBitrateKbps: Int = 0,
         val clientW: Int = 0,
         val clientH: Int = 0,
+        val netProfile: Int = 0,
+        val displayMode: Int = 0,
     )
 
     data class ScreenFrameMsg(
@@ -907,9 +909,11 @@ object VwpProtocol {
     }
 
     fun encodeScreenCtrl(seq: Int, m: ScreenCtrlMsg): ByteArray {
-        val hasClientDim = m.clientW > 0 || m.clientH > 0
+        val hasProfileOrMode = m.netProfile > 0 || m.displayMode > 0
+        val hasClientDim = hasProfileOrMode || m.clientW > 0 || m.clientH > 0
         val hasBitrate = hasClientDim || m.minBitrateKbps > 0 || m.maxBitrateKbps > 0
         val payloadLen = when {
+            hasProfileOrMode -> 28
             hasClientDim -> 26
             hasBitrate -> 22
             else -> 14
@@ -928,6 +932,10 @@ object VwpProtocol {
         if (hasClientDim) {
             bb.putShort(m.clientW.coerceIn(0, 65535).toShort())
             bb.putShort(m.clientH.coerceIn(0, 65535).toShort())
+        }
+        if (hasProfileOrMode) {
+            bb.put(m.netProfile.coerceIn(0, 255).toByte())
+            bb.put(m.displayMode.coerceIn(0, 255).toByte())
         }
         return bb.array()
     }
@@ -1419,7 +1427,9 @@ object VwpProtocol {
         val maxBr = if (bb.remaining() >= 4) bb.int else 0
         val cw = if (bb.remaining() >= 4) (bb.short.toInt() and 0xFFFF) else 0
         val ch = if (bb.remaining() >= 2) (bb.short.toInt() and 0xFFFF) else 0
-        return ScreenCtrlMsg(op, fps, qual, flags, maxDim, winId, minBr, maxBr, cw, ch)
+        val netProf = if (bb.remaining() >= 2) (bb.get().toInt() and 0xFF) else 0
+        val dispMode = if (bb.remaining() >= 1) (bb.get().toInt() and 0xFF) else 0
+        return ScreenCtrlMsg(op, fps, qual, flags, maxDim, winId, minBr, maxBr, cw, ch, netProf, dispMode)
     }
 
     fun decodeScreenFrame(frame: ByteArray): ScreenFrameMsg? {

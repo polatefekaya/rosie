@@ -18,6 +18,7 @@
 #include <strmif.h>
 
 #include "core/rosie_video_enc.h"
+#include "core/rosie_net_profile.h"
 #include "core/rosie_base.h"
 
 #include <cstdlib>
@@ -182,6 +183,8 @@ struct RosieVideoEnc {
     int32_t        width;
     int32_t        height;
     int32_t        fps;
+    int32_t        bitrate_kbps;
+    uint8_t        net_profile;
     int64_t        frame_idx;
     IMFTransform          *mft;
     ICodecAPI             *codec_api;
@@ -302,14 +305,14 @@ static RosieVideoEnc *mf_create(VwpScreenCodec codec,
     mf_set_bool_prop(capi, k_CODECAPI_AVLowLatencyMode_L, TRUE);
     mf_set_u32_prop(capi, k_CODECAPI_AVEncMPVDefaultBPictureCount_L, 0u);
     mf_set_u32_prop(capi, k_CODECAPI_AVEncMPVGOPSize_L, 3600u);
-    /* Mirror Linux VA-API tight HRD VBV cap (<= 200 KB) + max speed + Periodic Intra-Refresh
-     * so NVENC / AMD AMF / Intel QSV never emit 350+ KB Wi-Fi IDR bombs! */
+    /* Mirror Linux VA-API data-driven HRD VBV bounds + max speed + Periodic Intra-Refresh
+     * so NVENC / AMD AMF / Intel QSV match `RosieNetProfileSpec` on LAN & Cellular! */
     UINT32 br_bps = static_cast<UINT32>(bitrate_kbps) * 1000u;
     UINT32 max_bps = (br_bps <= 3500000000u) ? ((br_bps / 100u) * 115u) : br_bps;
-    UINT32 frame_bytes = (br_bps / static_cast<UINT32>(fps > 0 ? fps : 60)) / 8u;
-    UINT32 vbv_bytes = (frame_bytes * 3u) / 2u;
-    if (vbv_bytes < 37500u)  vbv_bytes = 37500u;
-    if (vbv_bytes > 200000u) vbv_bytes = 200000u;
+    int64_t vbv_bits = 0, max_frame_b = 0;
+    rosie_net_profile_vbv_bounds(rosie_net_profile_get(ROSIE_NET_PROF_LAN),
+                                 bitrate_kbps, fps, &vbv_bits, &max_frame_b);
+    UINT32 vbv_bytes = static_cast<UINT32>(vbv_bits / 8LL);
     mf_set_u32_prop(capi, k_CODECAPI_AVEncCommonMeanBitRate_L, br_bps);
     mf_set_u32_prop(capi, k_CODECAPI_AVEncCommonMaxBitRate_L, max_bps);
     mf_set_u32_prop(capi, k_CODECAPI_AVEncCommonBufferSize_L, vbv_bytes);
@@ -369,6 +372,8 @@ static RosieVideoEnc *mf_create(VwpScreenCodec codec,
     e->width           = width;
     e->height          = height;
     e->fps             = fps;
+    e->bitrate_kbps    = bitrate_kbps;
+    e->net_profile     = static_cast<uint8_t>(ROSIE_NET_PROF_LAN);
     e->mft             = mft;
     e->codec_api       = capi;
     e->mft_owns_output = (osi.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES |
@@ -505,11 +510,33 @@ static bool mf_encode_rgba(RosieVideoEnc *e,
     return ok;
 }
 
+static void mf_apply_rate_control(RosieVideoEnc *e) {
+    if (!e || !e->codec_api) return;
+    UINT32 br_bps = static_cast<UINT32>(e->bitrate_kbps) * 1000u;
+    UINT32 max_bps = (br_bps <= 3500000000u) ? ((br_bps / 100u) * 115u) : br_bps;
+    int64_t vbv_bits = 0, max_frame_b = 0;
+    rosie_net_profile_vbv_bounds(rosie_net_profile_get(e->net_profile),
+                                 e->bitrate_kbps, e->fps, &vbv_bits, &max_frame_b);
+    UINT32 vbv_bytes = static_cast<UINT32>(vbv_bits / 8LL);
+    mf_set_u32_prop(e->codec_api, k_CODECAPI_AVEncCommonMeanBitRate_L, br_bps);
+    mf_set_u32_prop(e->codec_api, k_CODECAPI_AVEncCommonMaxBitRate_L, max_bps);
+    mf_set_u32_prop(e->codec_api, k_CODECAPI_AVEncCommonBufferSize_L, vbv_bytes);
+}
+
 static void mf_set_bitrate(RosieVideoEnc *e, int32_t bitrate_kbps) {
     if (!e || !e->codec_api) return;
     if (bitrate_kbps < 500) bitrate_kbps = 500;
     if (bitrate_kbps > 500000) bitrate_kbps = 500000;
-    mf_set_u32_prop(e->codec_api, k_CODECAPI_AVEncCommonMeanBitRate_L, static_cast<UINT32>(bitrate_kbps) * 1000u);
+    e->bitrate_kbps = bitrate_kbps;
+    mf_apply_rate_control(e);
+}
+
+static void mf_set_net_profile(RosieVideoEnc *e, uint8_t profile_id) {
+    if (!e) return;
+    uint8_t norm = static_cast<uint8_t>(rosie_net_profile_get(profile_id)->id);
+    if (e->net_profile == norm) return;
+    e->net_profile = norm;
+    mf_apply_rate_control(e);
 }
 
 /* Fast direct BGRA8 (DXGI desktop) -> NV12 scaled conversion with zero extra RGBA copy. */
@@ -822,6 +849,7 @@ static const RosieVideoEncBackend k_win_mf_video_enc = {
     mf_encode_gpu,
     mf_set_bitrate,
     nullptr, /* set_10bit: 8-bit BT.709 NV12 on Media Foundation */
+    mf_set_net_profile,
     mf_destroy,
 };
 

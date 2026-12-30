@@ -27,6 +27,7 @@ void rosie_vdisplay_mgr_clear(RosieVirtualDisplayManager *mgr) {
     }
     mgr->active_sessions = 0u;
     mgr->virtual_active  = false;
+    mgr->active_mode     = ROSIE_DMODE_MIRROR_AUTO;
     memset(&mgr->active_info, 0, sizeof(mgr->active_info));
 }
 
@@ -124,17 +125,21 @@ void rosie_vdisplay_select_mode(uint16_t max_dim,
                                           w_out, h_out, hz_out);
 }
 
-bool rosie_vdisplay_mgr_acquire_ex(RosieVirtualDisplayManager *mgr,
-                                   bool                        is_new_session,
-                                   uint16_t                    max_dim,
-                                   bool                        native_res,
-                                   uint8_t                     target_fps,
-                                   uint16_t                    client_w,
-                                   uint16_t                    client_h,
-                                   RosieVirtualDisplayInfo    *info_out) {
+bool rosie_vdisplay_mgr_acquire_mode(RosieVirtualDisplayManager *mgr,
+                                     bool                        is_new_session,
+                                     uint16_t                    max_dim,
+                                     bool                        native_res,
+                                     uint8_t                     target_fps,
+                                     uint16_t                    client_w,
+                                     uint16_t                    client_h,
+                                     RosieDisplayMode            mode,
+                                     RosieVirtualDisplayInfo    *info_out) {
     if (info_out) memset(info_out, 0, sizeof(*info_out));
     if (!mgr || !mgr->backend) return false;
     if (is_new_session) mgr->active_sessions++;
+    if (mode != ROSIE_DMODE_EXTEND_RIGHT && mode != ROSIE_DMODE_EXTEND_LEFT) {
+        mode = ROSIE_DMODE_MIRROR_AUTO;
+    }
 
     int32_t phys_w = 0, phys_h = 0;
     RosieDisplayState st = mgr->backend->probe_state
@@ -146,12 +151,15 @@ bool rosie_vdisplay_mgr_acquire_ex(RosieVirtualDisplayManager *mgr,
         mgr->last_phys_h = phys_h;
     }
 
-    /* If a physical monitor woke up while our virtual display was running, release the virtual
+    bool extend = (mode == ROSIE_DMODE_EXTEND_RIGHT || mode == ROSIE_DMODE_EXTEND_LEFT);
+
+    /* In Mirror/Auto mode, if a physical monitor is awake (or woke up), release any virtual
      * display so the user gets their real physical desktop back seamlessly! */
-    if (st == ROSIE_DISPLAY_AWAKE) {
+    if (!extend && st == ROSIE_DISPLAY_AWAKE) {
         if (mgr->virtual_active && mgr->backend->release_virtual) {
             mgr->backend->release_virtual(mgr->backend->ctx);
             mgr->virtual_active = false;
+            mgr->active_mode    = ROSIE_DMODE_MIRROR_AUTO;
             memset(&mgr->active_info, 0, sizeof(mgr->active_info));
         }
         return false;
@@ -163,7 +171,9 @@ bool rosie_vdisplay_mgr_acquire_ex(RosieVirtualDisplayManager *mgr,
                                           client_w, client_h,
                                           &req_w, &req_h, &req_hz);
 
-    if (mgr->virtual_active && st == ROSIE_DISPLAY_VIRTUAL) {
+    bool mode_unchanged = (mgr->active_mode == mode);
+    bool already_virt   = mgr->virtual_active && (extend || st == ROSIE_DISPLAY_VIRTUAL);
+    if (already_virt && mode_unchanged) {
         if (mgr->active_info.width == req_w &&
             mgr->active_info.height == req_h &&
             mgr->active_info.refresh_hz == req_hz) {
@@ -181,16 +191,35 @@ bool rosie_vdisplay_mgr_acquire_ex(RosieVirtualDisplayManager *mgr,
         }
     }
 
-    if (!mgr->backend->ensure_virtual) return false;
+    int32_t pos_dir = (mode == ROSIE_DMODE_EXTEND_RIGHT) ? 1 :
+                      (mode == ROSIE_DMODE_EXTEND_LEFT)  ? -1 : 0;
     RosieVirtualDisplayInfo created;
     memset(&created, 0, sizeof(created));
-    if (!mgr->backend->ensure_virtual(mgr->backend->ctx, req_w, req_h, req_hz, &created)) {
-        return false;
+    bool ok = false;
+    if (mgr->backend->ensure_virtual_at) {
+        ok = mgr->backend->ensure_virtual_at(mgr->backend->ctx, req_w, req_h, req_hz, pos_dir, &created);
+    } else if (mgr->backend->ensure_virtual) {
+        ok = mgr->backend->ensure_virtual(mgr->backend->ctx, req_w, req_h, req_hz, &created);
     }
+    if (!ok) return false;
+
     mgr->virtual_active = true;
+    mgr->active_mode    = mode;
     mgr->active_info    = created;
     if (info_out) *info_out = created;
     return true;
+}
+
+bool rosie_vdisplay_mgr_acquire_ex(RosieVirtualDisplayManager *mgr,
+                                   bool                        is_new_session,
+                                   uint16_t                    max_dim,
+                                   bool                        native_res,
+                                   uint8_t                     target_fps,
+                                   uint16_t                    client_w,
+                                   uint16_t                    client_h,
+                                   RosieVirtualDisplayInfo    *info_out) {
+    return rosie_vdisplay_mgr_acquire_mode(mgr, is_new_session, max_dim, native_res, target_fps,
+                                           client_w, client_h, ROSIE_DMODE_MIRROR_AUTO, info_out);
 }
 
 bool rosie_vdisplay_mgr_acquire(RosieVirtualDisplayManager *mgr,
@@ -211,6 +240,7 @@ void rosie_vdisplay_mgr_release(RosieVirtualDisplayManager *mgr) {
             mgr->backend->release_virtual(mgr->backend->ctx);
         }
         mgr->virtual_active = false;
+        mgr->active_mode    = ROSIE_DMODE_MIRROR_AUTO;
         memset(&mgr->active_info, 0, sizeof(mgr->active_info));
     }
 }

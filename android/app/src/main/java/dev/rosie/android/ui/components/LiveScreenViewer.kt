@@ -103,6 +103,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import dev.rosie.android.core.BitrateSliderCurve
 import dev.rosie.android.core.HardwareKeyMapper
 import dev.rosie.android.core.HidKeyMapper
+import dev.rosie.android.core.StreamDisplayMode
+import dev.rosie.android.core.StreamNetProfile
 import dev.rosie.android.core.LiveOverlayMachine
 import dev.rosie.android.core.LiveOverlayStage
 import dev.rosie.android.core.LiveStreamConfig
@@ -1655,11 +1657,14 @@ private fun LivePerformanceDebugHud(
         }
     }
 
-    val pathLabel = when {
+    val basePath = when {
         isUdpActive && isDirectLanUdp -> "LAN-UDP"
         isUdpActive -> "TS-UDP"
         else -> "TCP"
     }
+    val profTag = if (liveConfig.netProfile != StreamNetProfile.LAN) "·${liveConfig.netProfile.badge}" else ""
+    val extTag = if (liveConfig.displayMode != StreamDisplayMode.MIRROR_AUTO) "·2nd" else ""
+    val pathLabel = "$basePath$profTag$extTag"
     val pathTint = when {
         isUdpActive && isDirectLanUdp -> c.sage
         isUdpActive -> c.accent
@@ -1757,12 +1762,16 @@ private fun LiveStreamSettingsDialog(
     var hdr10Bit by remember(currentConfig) { mutableStateOf(currentConfig.hdr10Bit) }
     var keepScreenAwake by remember(currentConfig) { mutableStateOf(currentConfig.keepScreenAwake) }
     var matchDeviceAspect by remember(currentConfig) { mutableStateOf(currentConfig.matchDeviceAspect) }
+    var netProfile by remember(currentConfig) { mutableStateOf(currentConfig.netProfile) }
+    var displayMode by remember(currentConfig) { mutableStateOf(currentConfig.displayMode) }
     var codecChoice by remember(currentCodec) { mutableStateOf(currentCodec) }
 
     val fpsChoices = listOf(30, 60, 90, 120)
     val fpsIdx = fpsChoices.indexOfFirst { it == targetFps }.let { if (it >= 0) it else 1 }
     val resChoices = StreamResCap.entries
     val scaleChoices = StreamScaleMode.entries
+    val netProfileChoices = StreamNetProfile.entries
+    val displayModeChoices = StreamDisplayMode.entries
     val codecChoices = ScreenCodecChoice.entries.filter { ch ->
         when (ch) {
             ScreenCodecChoice.AUTO, ScreenCodecChoice.JPEG -> true
@@ -1792,6 +1801,8 @@ private fun LiveStreamSettingsDialog(
                         hdr10Bit = hdr10Bit,
                         keepScreenAwake = keepScreenAwake,
                         matchDeviceAspect = matchDeviceAspect,
+                        netProfile = netProfile,
+                        displayMode = displayMode,
                     ).normalized()
                     onApply(cfg, codecChoice)
                 },
@@ -1827,6 +1838,38 @@ private fun LiveStreamSettingsDialog(
                     labels = codecChoices.map { it.label },
                     selectedIndex = codecIdx,
                     onSelect = { idx -> codecChoice = codecChoices[idx] },
+                    fillWidth = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(text = "Network Profile", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                Text(
+                    text = netProfile.subtitle,
+                    style = RosieType.Caption,
+                    color = c.inkSecondary,
+                )
+                RosieSegmentedPill(
+                    labels = netProfileChoices.map { it.label },
+                    selectedIndex = netProfileChoices.indexOf(netProfile).coerceAtLeast(0),
+                    onSelect = { idx -> netProfile = netProfileChoices[idx] },
+                    fillWidth = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(text = "Monitor Mode", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                Text(
+                    text = displayMode.subtitle,
+                    style = RosieType.Caption,
+                    color = c.inkSecondary,
+                )
+                RosieSegmentedPill(
+                    labels = displayModeChoices.map { it.label },
+                    selectedIndex = displayModeChoices.indexOf(displayMode).coerceAtLeast(0),
+                    onSelect = { idx -> displayMode = displayModeChoices[idx] },
                     fillWidth = true,
                     modifier = Modifier.fillMaxWidth(),
                 )

@@ -16,6 +16,8 @@ struct RosieWinDxgiCapture {
     ID3D11DeviceContext    *ctx;
     IDXGIOutputDuplication *dupl;
     ID3D11Texture2D        *latest_tex; /* Persistent GPU VRAM copy so AcquireNextFrame releases immediately */
+    char                    target_dev[64];
+    bool                    reinit_needed;
     int32_t                 origin_x;
     int32_t                 origin_y;
     int32_t                 width;
@@ -50,10 +52,30 @@ static bool dxgi_init_dupl(RosieWinDxgiCapture *c) {
     dxgi_dev->Release();
     if (FAILED(hr) || !adapter) return false;
 
-    IDXGIOutput *out0 = nullptr;
-    hr = adapter->EnumOutputs(0, &out0);
+    IDXGIOutput *chosen = nullptr;
+    if (c->target_dev[0] != '\0') {
+        for (UINT idx = 0u; idx < 16u; idx++) {
+            IDXGIOutput *cand = nullptr;
+            if (FAILED(adapter->EnumOutputs(idx, &cand)) || !cand) break;
+            DXGI_OUTPUT_DESC cd;
+            memset(&cd, 0, sizeof(cd));
+            if (SUCCEEDED(cand->GetDesc(&cd))) {
+                char cname[64];
+                int n = WideCharToMultiByte(CP_ACP, 0, cd.DeviceName, -1, cname, (int)sizeof(cname), nullptr, nullptr);
+                if (n > 0 && _stricmp(cname, c->target_dev) == 0) {
+                    chosen = cand;
+                    break;
+                }
+            }
+            cand->Release();
+        }
+    }
+    if (!chosen) {
+        hr = adapter->EnumOutputs(0, &chosen);
+    }
     adapter->Release();
-    if (FAILED(hr) || !out0) return false;
+    if (!chosen) return false;
+    IDXGIOutput *out0 = chosen;
 
     DXGI_OUTPUT_DESC odesc;
     memset(&odesc, 0, sizeof(odesc));
@@ -110,6 +132,15 @@ extern "C" void rosie_win_dxgi_capture_destroy(RosieWinDxgiCapture *c) {
     free(c);
 }
 
+extern "C" void rosie_win_dxgi_capture_set_output(RosieWinDxgiCapture *c, const char *device_name) {
+    if (!c) return;
+    const char *want = device_name ? device_name : "";
+    if (_stricmp(c->target_dev, want) == 0) return;
+    strncpy(c->target_dev, want, sizeof(c->target_dev) - 1u);
+    c->target_dev[sizeof(c->target_dev) - 1u] = '\0';
+    c->reinit_needed = true;
+}
+
 extern "C" bool rosie_win_dxgi_capture_grab_gpu(RosieWinDxgiCapture *c,
                                                 RosieGpuFrame       *out,
                                                 int32_t             *origin_x_out,
@@ -118,6 +149,14 @@ extern "C" bool rosie_win_dxgi_capture_grab_gpu(RosieWinDxgiCapture *c,
     memset(out, 0, sizeof(*out));
     out->dmabuf_fd = -1;
 
+    if (c->reinit_needed) {
+        c->reinit_needed = false;
+        if (c->latest_tex) {
+            c->latest_tex->Release();
+            c->latest_tex = nullptr;
+        }
+        (void)dxgi_init_dupl(c);
+    }
     if (!c->dupl && !dxgi_init_dupl(c)) return false;
 
     DXGI_OUTDUPL_FRAME_INFO info;

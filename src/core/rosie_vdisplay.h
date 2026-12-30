@@ -38,6 +38,12 @@ typedef enum {
     ROSIE_DISPLAY_VIRTUAL  = 2  /* Rosie's own virtual display is currently active */
 } RosieDisplayState;
 
+typedef enum {
+    ROSIE_DMODE_MIRROR_AUTO  = 0, /* Mirror awake physical display; auto-create virtual only when headless */
+    ROSIE_DMODE_EXTEND_RIGHT = 1, /* Always create a 2nd virtual monitor positioned to the right */
+    ROSIE_DMODE_EXTEND_LEFT  = 2  /* Always create a 2nd virtual monitor positioned to the left */
+} RosieDisplayMode;
+
 typedef struct {
     char    output_name[64]; /* Compositor/OS output ID, e.g. "HEADLESS-2", "VDD-1" */
     int32_t width;
@@ -55,6 +61,10 @@ typedef struct {
     RosieDisplayState (*probe_state)(void *ctx, int32_t *phys_w_out, int32_t *phys_h_out);
     bool (*ensure_virtual)(void *ctx, int32_t width, int32_t height, int32_t refresh_hz,
                            RosieVirtualDisplayInfo *out);
+    /* Optional position-aware virtual display creation (pos_dir: 0=auto/headless, +1=right, -1=left).
+     * When pos_dir != 0, implementations create a 2nd monitor EVEN when a physical display is awake! */
+    bool (*ensure_virtual_at)(void *ctx, int32_t width, int32_t height, int32_t refresh_hz,
+                              int32_t pos_dir, RosieVirtualDisplayInfo *out);
     bool (*set_mode)(void *ctx, int32_t width, int32_t height, int32_t refresh_hz,
                      RosieVirtualDisplayInfo *out);
     void (*release_virtual)(void *ctx);
@@ -67,6 +77,7 @@ typedef struct {
     const RosieVirtualDisplayBackend *backend;
     uint32_t                          active_sessions;
     bool                              virtual_active;
+    RosieDisplayMode                  active_mode;
     RosieVirtualDisplayInfo           active_info;
     int32_t                           last_phys_w;
     int32_t                           last_phys_h;
@@ -106,6 +117,16 @@ void rosie_vdisplay_select_mode(uint16_t max_dim,
  *   and records its physical resolution for future headless sessions.
  * - If the host is headless (DPMS off / FALLBACK / no physical monitor), ensures a high-res
  *   virtual display exists at the requested mode and populates `*info_out` (returns true). */
+bool rosie_vdisplay_mgr_acquire_mode(RosieVirtualDisplayManager *mgr,
+                                     bool                        is_new_session,
+                                     uint16_t                    max_dim,
+                                     bool                        native_res,
+                                     uint8_t                     target_fps,
+                                     uint16_t                    client_w,
+                                     uint16_t                    client_h,
+                                     RosieDisplayMode            mode,
+                                     RosieVirtualDisplayInfo    *info_out);
+
 bool rosie_vdisplay_mgr_acquire_ex(RosieVirtualDisplayManager *mgr,
                                    bool                        is_new_session,
                                    uint16_t                    max_dim,

@@ -22,6 +22,79 @@ enum class StreamScaleMode(val label: String) {
 }
 
 /**
+ * Data-driven Open/Closed network profile table (1:1 mirror of `src/core/rosie_net_profile.{h,c}`).
+ * Adding or tuning a network profile only requires adding an enum entry here and in `k_net_profiles[]`.
+ */
+enum class StreamNetProfile(
+    val wireId: Int,
+    val label: String,
+    val badge: String,
+    val subtitle: String,
+    val enableArq: Boolean,
+    val graceMs: Long,
+) {
+    LAN(
+        wireId = 0,
+        label = "LAN",
+        badge = "LAN",
+        subtitle = "Home Wi-Fi / Ethernet · Sub-15 ms, fast ARQ + high burst headroom",
+        enableArq = true,
+        graceMs = 24L,
+    ),
+    REMOTE_WIFI(
+        wireId = 1,
+        label = "Remote Wi-Fi",
+        badge = "Remote",
+        subtitle = "External Wi-Fi / Tailscale · Smooth upload pacing + extra RS-FEC, no late ARQ",
+        enableArq = false,
+        graceMs = 45L,
+    ),
+    CELLULAR(
+        wireId = 2,
+        label = "Hotspot / 5G",
+        badge = "5G/Hotspot",
+        subtitle = "Mobile hotspot / 4G / 5G · Compact IDRs + strong RS-FEC, zero bufferbloat",
+        enableArq = false,
+        graceMs = 70L,
+    ),
+    ;
+
+    companion object {
+        fun fromWireId(id: Int): StreamNetProfile = entries.firstOrNull { it.wireId == id } ?: LAN
+    }
+}
+
+/**
+ * Universal virtual display topology mode (1:1 mirror of `RosieDisplayMode` in `rosie_vdisplay.h`).
+ */
+enum class StreamDisplayMode(
+    val wireId: Int,
+    val label: String,
+    val subtitle: String,
+) {
+    MIRROR_AUTO(
+        wireId = 0,
+        label = "Mirror / Auto",
+        subtitle = "Streams your main monitor (auto-creates virtual display only when monitor is asleep)",
+    ),
+    EXTEND_RIGHT(
+        wireId = 1,
+        label = "2nd (Right)",
+        subtitle = "Adds a virtual 2nd monitor to the right of your PC screen & streams only it",
+    ),
+    EXTEND_LEFT(
+        wireId = 2,
+        label = "2nd (Left)",
+        subtitle = "Adds a virtual 2nd monitor to the left of your PC screen & streams only it",
+    ),
+    ;
+
+    companion object {
+        fun fromWireId(id: Int): StreamDisplayMode = entries.firstOrNull { it.wireId == id } ?: MIRROR_AUTO
+    }
+}
+
+/**
  * Pure-Kotlin piecewise bitrate slider curve spanning `0.5 .. 500 Mbps`:
  *  - `0.0 .. 0.5` -> `0.5 .. 40 Mbps`  (0.5 Mbps precision for everyday Wi-Fi / WAN)
  *  - `0.5 .. 0.8` -> `40 .. 150 Mbps`  (5 Mbps steps for Wi-Fi 6 / 5 GHz LAN)
@@ -76,6 +149,8 @@ data class LiveStreamConfig(
     val hdr10Bit: Boolean = false,
     val keepScreenAwake: Boolean = true,
     val matchDeviceAspect: Boolean = true,
+    val netProfile: StreamNetProfile = StreamNetProfile.LAN,
+    val displayMode: StreamDisplayMode = StreamDisplayMode.MIRROR_AUTO,
 ) {
     fun normalized(): LiveStreamConfig {
         val fps = targetFps.coerceIn(15, 120)

@@ -14,6 +14,8 @@ struct RosieWinVDisplay {
     DEVMODEA                   saved_mode;
     bool                       has_saved_mode;
     bool                       active;
+    int32_t                    cur_pos_dir;
+    int32_t                    last_phys_w;
     RosieVirtualDisplayBackend vtable;
 };
 
@@ -69,6 +71,7 @@ static RosieDisplayState wvd_probe_state(void *ctx, int32_t *phys_w_out, int32_t
         }
     }
     bool owned_active = vd->active;
+    if (pw > 0) vd->last_phys_w = pw;
     LeaveCriticalSection(&vd->cs);
 
     if (phys_w_out) *phys_w_out = pw;
@@ -83,6 +86,7 @@ static bool apply_win_mode_locked(RosieWinVDisplay        *vd,
                                   int32_t                  width,
                                   int32_t                  height,
                                   int32_t                  refresh_hz,
+                                  int32_t                  pos_dir,
                                   RosieVirtualDisplayInfo *out) {
     if (!dev_name || !*dev_name) return false;
 
@@ -102,34 +106,45 @@ static bool apply_win_mode_locked(RosieWinVDisplay        *vd,
     dm.dmPelsHeight       = (DWORD)height;
     dm.dmDisplayFrequency = (DWORD)refresh_hz;
     dm.dmBitsPerPel       = 32;
+    int32_t ox = 0;
+    if (pos_dir != 0) {
+        ox = (pos_dir > 0) ? (vd->last_phys_w > 0 ? vd->last_phys_w : 1920) : -width;
+        dm.dmFields     |= DM_POSITION;
+        dm.dmPosition.x  = ox;
+        dm.dmPosition.y  = 0;
+    }
 
     LONG rc = ChangeDisplaySettingsExA(dev_name, &dm, NULL, CDS_UPDATEREGISTRY | CDS_NORESET, NULL);
     if (rc != DISP_CHANGE_SUCCESSFUL) {
         /* Retry without explicit refresh frequency if IDD exposes fixed refresh */
-        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+        dm.dmFields &= ~(DWORD)DM_DISPLAYFREQUENCY;
         rc = ChangeDisplaySettingsExA(dev_name, &dm, NULL, CDS_UPDATEREGISTRY | CDS_NORESET, NULL);
     }
     if (rc != DISP_CHANGE_SUCCESSFUL) return false;
     if (ChangeDisplaySettingsExA(NULL, NULL, NULL, 0, NULL) != DISP_CHANGE_SUCCESSFUL) return false;
 
     rosie_strlcpy(vd->active_dev, dev_name, sizeof(vd->active_dev));
-    vd->active = true;
+    vd->active      = true;
+    vd->cur_pos_dir = pos_dir;
     if (out) {
         memset(out, 0, sizeof(*out));
         rosie_strlcpy(out->output_name, dev_name, sizeof(out->output_name));
         out->width      = width;
         out->height     = height;
         out->refresh_hz = refresh_hz;
+        out->origin_x   = ox;
+        out->origin_y   = 0;
         out->is_virtual = true;
     }
     return true;
 }
 
-static bool wvd_ensure_virtual(void                    *ctx,
-                               int32_t                  width,
-                               int32_t                  height,
-                               int32_t                  refresh_hz,
-                               RosieVirtualDisplayInfo *out) {
+static bool wvd_ensure_virtual_at(void                    *ctx,
+                                  int32_t                  width,
+                                  int32_t                  height,
+                                  int32_t                  refresh_hz,
+                                  int32_t                  pos_dir,
+                                  RosieVirtualDisplayInfo *out) {
     RosieWinVDisplay *vd = (RosieWinVDisplay *)ctx;
     if (out) memset(out, 0, sizeof(*out));
     if (!vd) return false;
@@ -142,9 +157,17 @@ static bool wvd_ensure_virtual(void                    *ctx,
         LeaveCriticalSection(&vd->cs);
         return false;
     }
-    bool ok = apply_win_mode_locked(vd, dev, width, height, refresh_hz, out);
+    bool ok = apply_win_mode_locked(vd, dev, width, height, refresh_hz, pos_dir, out);
     LeaveCriticalSection(&vd->cs);
     return ok;
+}
+
+static bool wvd_ensure_virtual(void                    *ctx,
+                               int32_t                  width,
+                               int32_t                  height,
+                               int32_t                  refresh_hz,
+                               RosieVirtualDisplayInfo *out) {
+    return wvd_ensure_virtual_at(ctx, width, height, refresh_hz, 0, out);
 }
 
 static bool wvd_set_mode(void                    *ctx,
@@ -161,7 +184,7 @@ static bool wvd_set_mode(void                    *ctx,
         LeaveCriticalSection(&vd->cs);
         return false;
     }
-    bool ok = apply_win_mode_locked(vd, vd->active_dev, width, height, refresh_hz, out);
+    bool ok = apply_win_mode_locked(vd, vd->active_dev, width, height, refresh_hz, vd->cur_pos_dir, out);
     LeaveCriticalSection(&vd->cs);
     return ok;
 }
@@ -177,6 +200,7 @@ static void wvd_release_virtual(void *ctx) {
     }
     vd->active         = false;
     vd->has_saved_mode = false;
+    vd->cur_pos_dir    = 0;
     vd->active_dev[0]  = '\0';
     LeaveCriticalSection(&vd->cs);
 }
@@ -185,11 +209,12 @@ RosieWinVDisplay *rosie_win_vdisplay_new(void) {
     RosieWinVDisplay *vd = (RosieWinVDisplay *)calloc(1u, sizeof(*vd));
     if (!vd) return NULL;
     InitializeCriticalSection(&vd->cs);
-    vd->vtable.name            = "win32-idd-vdisplay";
-    vd->vtable.probe_state     = wvd_probe_state;
-    vd->vtable.ensure_virtual  = wvd_ensure_virtual;
-    vd->vtable.set_mode        = wvd_set_mode;
-    vd->vtable.release_virtual = wvd_release_virtual;
+    vd->vtable.name              = "win32-idd-vdisplay";
+    vd->vtable.probe_state       = wvd_probe_state;
+    vd->vtable.ensure_virtual    = wvd_ensure_virtual;
+    vd->vtable.ensure_virtual_at = wvd_ensure_virtual_at;
+    vd->vtable.set_mode          = wvd_set_mode;
+    vd->vtable.release_virtual   = wvd_release_virtual;
     vd->vtable.ctx             = vd;
     return vd;
 }

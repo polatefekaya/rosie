@@ -2082,12 +2082,211 @@ static void test_gaming_input_and_aspect_torture(void) {
     ASSERT_EQ_INT(mock.pad_disconnects, 2);
 }
 
+typedef struct {
+    RosieDisplayState state;
+    int32_t           phys_w;
+    int32_t           phys_h;
+    int               ensure_calls;
+    int               set_mode_calls;
+    int               release_calls;
+    int32_t           last_pos_dir;
+    int32_t           last_w;
+    int32_t           last_h;
+    int32_t           last_hz;
+} MockExtendVd;
+
+static RosieDisplayState mock_ext_probe(void *ctx, int32_t *pw, int32_t *ph) {
+    MockExtendVd *m = (MockExtendVd *)ctx;
+    if (pw) *pw = m->phys_w;
+    if (ph) *ph = m->phys_h;
+    return m->state;
+}
+static bool mock_ext_ensure_at(void *ctx, int32_t w, int32_t h, int32_t hz, int32_t pos_dir,
+                               RosieVirtualDisplayInfo *out) {
+    MockExtendVd *m = (MockExtendVd *)ctx;
+    m->ensure_calls++;
+    m->last_pos_dir = pos_dir;
+    m->last_w       = w;
+    m->last_h       = h;
+    m->last_hz      = hz;
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        snprintf(out->output_name, sizeof(out->output_name), "HEADLESS-EXT");
+        out->width      = w;
+        out->height     = h;
+        out->refresh_hz = hz;
+        out->origin_x   = (pos_dir > 0) ? m->phys_w : ((pos_dir < 0) ? -w : 0);
+        out->is_virtual = true;
+    }
+    return true;
+}
+static bool mock_ext_set_mode(void *ctx, int32_t w, int32_t h, int32_t hz, RosieVirtualDisplayInfo *out) {
+    MockExtendVd *m = (MockExtendVd *)ctx;
+    m->set_mode_calls++;
+    m->last_w  = w;
+    m->last_h  = h;
+    m->last_hz = hz;
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        snprintf(out->output_name, sizeof(out->output_name), "HEADLESS-EXT");
+        out->width      = w;
+        out->height     = h;
+        out->refresh_hz = hz;
+        out->is_virtual = true;
+    }
+    return true;
+}
+static void mock_ext_release(void *ctx) {
+    MockExtendVd *m = (MockExtendVd *)ctx;
+    m->release_calls++;
+}
+
+static void test_net_profiles_and_extend_vdisplay_torture(void) {
+    /* 1. Data-driven Open/Closed network profile table invariants & adversarial lookup fuzzing */
+    ASSERT_EQ_INT((int)rosie_net_profile_count(), (int)ROSIE_NET_PROF_COUNT);
+    for (size_t i = 0u; i < rosie_net_profile_count(); i++) {
+        const RosieNetProfileSpec *p = rosie_net_profile_get((uint8_t)i);
+        ASSERT_TRUE(p != NULL);
+        ASSERT_TRUE(p->name != NULL && p->name[0] != '\0');
+        ASSERT_TRUE(p->chunk_bytes >= 512u && p->chunk_bytes <= ROSIE_UDP_VIDEO_MAX_CHUNK);
+        ASSERT_TRUE(p->min_wire_bps > 0ULL && p->min_wire_bps <= p->max_wire_bps);
+        ASSERT_TRUE(p->vbv_min_bits > 0LL && p->vbv_min_bits <= p->vbv_max_bits);
+        ASSERT_TRUE(p->max_frame_floor_b > 0LL && p->max_frame_floor_b <= p->max_frame_ceil_b);
+        ASSERT_TRUE(rosie_net_profile_by_name(p->name) == p);
+    }
+
+    const RosieNetProfileSpec *lan  = rosie_net_profile_get(ROSIE_NET_PROF_LAN);
+    const RosieNetProfileSpec *rw   = rosie_net_profile_get(ROSIE_NET_PROF_REMOTE_WIFI);
+    const RosieNetProfileSpec *cell = rosie_net_profile_get(ROSIE_NET_PROF_CELLULAR);
+    ASSERT_TRUE(lan->enable_arq && lan->base_extra_fec == 0u);
+    ASSERT_TRUE(!rw->enable_arq && rw->base_extra_fec >= 1u);
+    ASSERT_TRUE(!cell->enable_arq && cell->base_extra_fec >= 2u && cell->grace_ms >= 60u);
+    ASSERT_TRUE(cell->max_frame_ceil_b <= 64000LL);
+
+    /* Out-of-range wire IDs & malformed names MUST safely fall back to LAN */
+    ASSERT_TRUE(rosie_net_profile_get(3u) == lan);
+    ASSERT_TRUE(rosie_net_profile_get(255u) == lan);
+    ASSERT_TRUE(rosie_net_profile_by_name(NULL) == lan);
+    ASSERT_TRUE(rosie_net_profile_by_name("") == lan);
+    ASSERT_TRUE(rosie_net_profile_by_name("nonexistent_mars_link") == lan);
+
+    /* Extreme bitrate & FPS torture: pacing & VBV bounds must stay strictly clamped */
+    static const uint32_t k_rates[] = { 0u, 500u, 2500u, 24000u, 500000u };
+    for (size_t i = 0u; i < sizeof(k_rates) / sizeof(k_rates[0]); i++) {
+        uint64_t l_bps = rosie_net_profile_wire_bps(lan, k_rates[i]);
+        uint64_t c_bps = rosie_net_profile_wire_bps(cell, k_rates[i]);
+        ASSERT_TRUE(l_bps >= lan->min_wire_bps && l_bps <= lan->max_wire_bps);
+        ASSERT_TRUE(c_bps >= cell->min_wire_bps && c_bps <= cell->max_wire_bps);
+        ASSERT_TRUE(c_bps < l_bps); /* Cellular MUST never blast at LAN 120+ Mbps wire rates! */
+
+        int64_t vbv = 0, mf = 0;
+        rosie_net_profile_vbv_bounds(cell, (int32_t)k_rates[i], i == 0u ? 0 : 60, &vbv, &mf);
+        ASSERT_TRUE(vbv >= cell->vbv_min_bits && vbv <= cell->vbv_max_bits);
+        ASSERT_TRUE(mf >= cell->max_frame_floor_b && mf <= cell->max_frame_ceil_b);
+    }
+    /* NULL profile pointer safely defaults to LAN */
+    ASSERT_TRUE(rosie_net_profile_wire_bps(NULL, 10000u) == rosie_net_profile_wire_bps(lan, 10000u));
+
+    /* 2. Universal 2nd Monitor (Extend Right / Left) lifecycle torture while physical monitor is AWAKE */
+    MockExtendVd m = { .state = ROSIE_DISPLAY_AWAKE, .phys_w = 2560, .phys_h = 1440 };
+    RosieVirtualDisplayBackend vbe = {
+        .name              = "mock-extend",
+        .probe_state       = mock_ext_probe,
+        .ensure_virtual    = NULL,
+        .ensure_virtual_at = mock_ext_ensure_at,
+        .set_mode          = mock_ext_set_mode,
+        .release_virtual   = mock_ext_release,
+        .ctx               = &m,
+    };
+    RosieVirtualDisplayManager mgr;
+    rosie_vdisplay_mgr_init(&mgr, &vbe);
+    RosieVirtualDisplayInfo info;
+
+    /* Mirror/Auto while physical is awake -> must NOT create a virtual monitor */
+    ASSERT_TRUE(!rosie_vdisplay_mgr_acquire_mode(&mgr, true, 0u, true, 60u, 2560u, 1600u,
+                                                 ROSIE_DMODE_MIRROR_AUTO, &info));
+    ASSERT_EQ_INT(m.ensure_calls, 0);
+    ASSERT_TRUE(rosie_vdisplay_mgr_active_output(&mgr) == NULL);
+
+    /* Fuzzed invalid mode 99 while awake -> safely normalized to Mirror/Auto */
+    ASSERT_TRUE(!rosie_vdisplay_mgr_acquire_mode(&mgr, false, 0u, true, 60u, 2560u, 1600u,
+                                                 (RosieDisplayMode)99, &info));
+    ASSERT_EQ_INT(m.ensure_calls, 0);
+
+    /* Extend Right while physical monitor is AWAKE -> MUST create 2560x1600 virtual display at pos_dir=+1 */
+    ASSERT_TRUE(rosie_vdisplay_mgr_acquire_mode(&mgr, false, 0u, true, 120u, 2560u, 1600u,
+                                                ROSIE_DMODE_EXTEND_RIGHT, &info));
+    ASSERT_EQ_INT(m.ensure_calls, 1);
+    ASSERT_EQ_INT(m.last_pos_dir, 1);
+    ASSERT_EQ_INT(info.width, 2560);
+    ASSERT_EQ_INT(info.height, 1600);
+    ASSERT_EQ_INT(info.refresh_hz, 120);
+    ASSERT_EQ_INT(info.origin_x, 2560);
+    ASSERT_TRUE(rosie_vdisplay_mgr_active_output(&mgr) != NULL);
+
+    /* Repeated identical Extend Right config -> zero redundant ensure/set_mode calls */
+    ASSERT_TRUE(rosie_vdisplay_mgr_acquire_mode(&mgr, false, 0u, true, 120u, 2560u, 1600u,
+                                                ROSIE_DMODE_EXTEND_RIGHT, &info));
+    ASSERT_EQ_INT(m.ensure_calls, 1);
+    ASSERT_EQ_INT(m.set_mode_calls, 0);
+
+    /* Switching Extend Right -> Extend Left -> repositions virtual monitor to pos_dir=-1 */
+    ASSERT_TRUE(rosie_vdisplay_mgr_acquire_mode(&mgr, false, 0u, true, 120u, 2560u, 1600u,
+                                                ROSIE_DMODE_EXTEND_LEFT, &info));
+    ASSERT_EQ_INT(m.ensure_calls, 2);
+    ASSERT_EQ_INT(m.last_pos_dir, -1);
+    ASSERT_EQ_INT(info.origin_x, -2560);
+
+    /* Switching back to Mirror/Auto while physical is awake -> releases extended virtual display immediately */
+    ASSERT_TRUE(!rosie_vdisplay_mgr_acquire_mode(&mgr, false, 0u, true, 60u, 2560u, 1600u,
+                                                 ROSIE_DMODE_MIRROR_AUTO, &info));
+    ASSERT_EQ_INT(m.release_calls, 1);
+    ASSERT_TRUE(rosie_vdisplay_mgr_active_output(&mgr) == NULL);
+
+    /* Re-acquire Extend Right and disconnect -> deterministic cleanup */
+    ASSERT_TRUE(rosie_vdisplay_mgr_acquire_mode(&mgr, false, 0u, true, 60u, 2560u, 1600u,
+                                                ROSIE_DMODE_EXTEND_RIGHT, &info));
+    ASSERT_EQ_INT(m.ensure_calls, 3);
+    rosie_vdisplay_mgr_release(&mgr);
+    ASSERT_EQ_INT(m.release_calls, 2);
+    ASSERT_TRUE(rosie_vdisplay_mgr_active_output(&mgr) == NULL);
+    rosie_vdisplay_mgr_clear(&mgr);
+
+    /* 3. VWP1.7 SCREEN_CTRL wire round-trip & 27-byte truncation fuzz */
+    VwpBuf buf;
+    vwp_buf_init(&buf, 64u);
+    VwpScreenCtrlMsg sc_in = {
+        .op = VWP_SCTRL_START, .target_fps = 60u, .quality = 80u,
+        .flags = VWP_SCTRL_FLAG_NATIVE_RES | VWP_SCTRL_FLAG_MATCH_ASPECT,
+        .max_dim = 0u, .win_id = 0u,
+        .min_bitrate_kbps = 2000u, .max_bitrate_kbps = 15000u,
+        .client_w = 2560u, .client_h = 1600u,
+        .net_profile = (uint8_t)ROSIE_NET_PROF_CELLULAR,
+        .display_mode = (uint8_t)ROSIE_DMODE_EXTEND_RIGHT,
+    };
+    ASSERT_TRUE(vwp_encode_screen_ctrl(&buf, 11u, &sc_in));
+    ASSERT_EQ_INT((int)buf.len, (int)(VWP_HDR_SIZE + 28u));
+    VwpScreenCtrlMsg sc_out;
+    ASSERT_TRUE(vwp_decode_screen_ctrl(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &sc_out));
+    ASSERT_EQ_INT((int)sc_out.net_profile, (int)ROSIE_NET_PROF_CELLULAR);
+    ASSERT_EQ_INT((int)sc_out.display_mode, (int)ROSIE_DMODE_EXTEND_RIGHT);
+    ASSERT_EQ_INT((int)sc_out.client_w, 2560);
+    ASSERT_EQ_INT((int)sc_out.client_h, 1600);
+
+    /* Truncated 27-byte payload (half of VWP1.7 tail) MUST decode safely with defaults 0, 0 */
+    ASSERT_TRUE(vwp_decode_screen_ctrl(buf.data + VWP_HDR_SIZE, 27u, &sc_out));
+    ASSERT_EQ_INT((int)sc_out.net_profile, 0);
+    ASSERT_EQ_INT((int)sc_out.display_mode, 0);
+    vwp_buf_clear(&buf);
+}
+
 int main(void) {
     printf("=== Rosie Slice 4/5/6/7/8/9 Screen Codec, DMA-BUF Zero-Copy, Cauchy RS-FEC, HW-AEAD, VWP1.5 & TLS 1.3 Suite ===\n");
     test_universal_keymap();
     test_virtual_display_core();
     test_udp_reliability_1pkt_adaptive_fec_and_arq();
     test_gaming_input_and_aspect_torture();
+    test_net_profiles_and_extend_vdisplay_torture();
     test_jpeg_codec_and_downscaler();
     test_vwp13_wire_and_fuzz();
     test_vwp14_frames_and_negotiation();

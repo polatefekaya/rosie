@@ -21,6 +21,7 @@
 #ifndef ROSIE_CORE_UDP_MEDIA_H
 #define ROSIE_CORE_UDP_MEDIA_H
 
+#include "core/rosie_net_profile.h"
 #include "core/rosie_pqc.h"
 #include "core/rosie_tls.h"
 #include "core/rosie_vwp.h"
@@ -240,6 +241,18 @@ uint32_t rosie_udp_send_video_frame_ex2(RosieSocket              fd,
                                         uint32_t                 fec_group,
                                         uint32_t                 target_kbps,
                                         uint32_t                 extra_parity);
+
+uint32_t rosie_udp_send_video_frame_profile(RosieSocket                fd,
+                                            const RosieUdpAddr        *peer,
+                                            const uint8_t              key[ROSIE_AES256_KEY_BYTES],
+                                            uint32_t                   session_id,
+                                            uint64_t                  *tx_seq_io,
+                                            const VwpScreenFrameMsg   *frame,
+                                            uint32_t                   chunk_size,
+                                            uint32_t                   fec_group,
+                                            uint32_t                   target_kbps,
+                                            uint32_t                   extra_parity,
+                                            const RosieNetProfileSpec *profile);
 
 /* Compute XOR parity over `data[0..data_len)` segmented into `chunk_size` blocks. */
 uint32_t rosie_udp_compute_xor_fec(const uint8_t *data,

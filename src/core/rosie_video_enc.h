@@ -109,6 +109,9 @@ typedef struct {
     /* Optional 10-bit P010 toggle (HEVC Main10 / AV1 10-bit). Returns true if active. */
     bool (*set_10bit)(RosieVideoEnc *enc, bool enable_10bit);
 
+    /* Optional data-driven network profile update (LAN / Remote Wi-Fi / Cellular VBV bounds). */
+    void (*set_net_profile)(RosieVideoEnc *enc, uint8_t profile_id);
+
     void (*destroy)(RosieVideoEnc *enc);
 } RosieVideoEncBackend;
 

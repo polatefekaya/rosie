@@ -1,5 +1,6 @@
 /* Pure C17 Low-Latency Live Desktop Screen Streamer Core implementation. */
 #include "core/rosie_screen_stream.h"
+#include "core/rosie_net_profile.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -220,6 +221,21 @@ void rosie_screen_stream_set_10bit(RosieScreenStream *st, bool enable_10bit) {
     }
 }
 
+void rosie_screen_stream_set_net_profile(RosieScreenStream *st, uint8_t profile_id) {
+    if (!st) return;
+    uint8_t norm = (uint8_t)rosie_net_profile_get(profile_id)->id;
+    if (st->net_profile != norm) {
+        st->net_profile = norm;
+        if (st->video_enc) {
+            const RosieVideoEncBackend *vbe = rosie_video_enc_backend();
+            if (vbe && vbe->set_net_profile) {
+                vbe->set_net_profile(st->video_enc, norm);
+            }
+        }
+        st->force_keyframe = true;
+    }
+}
+
 void rosie_screen_stream_request_keyframe(RosieScreenStream *st) {
     if (st) st->force_keyframe = true;
 }
@@ -402,6 +418,9 @@ RosieScreenFrameResult rosie_screen_stream_process_gpu(RosieScreenStream   *st,
                                     br, st->video_impl, sizeof(st->video_impl));
         if (!st->video_enc) return ROSIE_SFRAME_ERROR;
         if (st->hdr10_p010 && vbe->set_10bit) (void)vbe->set_10bit(st->video_enc, true);
+        if (st->net_profile != 0u && vbe->set_net_profile) {
+            vbe->set_net_profile(st->video_enc, st->net_profile);
+        }
         st->video_enc_w     = dw;
         st->video_enc_h     = dh;
         st->video_enc_codec = st->active_codec;
@@ -509,6 +528,9 @@ RosieScreenFrameResult rosie_screen_stream_process(RosieScreenStream *st,
                                             br, st->video_impl, sizeof(st->video_impl));
                 if (st->video_enc) {
                     if (st->hdr10_p010 && vbe->set_10bit) (void)vbe->set_10bit(st->video_enc, true);
+                    if (st->net_profile != 0u && vbe->set_net_profile) {
+                        vbe->set_net_profile(st->video_enc, st->net_profile);
+                    }
                     st->video_enc_w     = dw;
                     st->video_enc_h     = dh;
                     st->video_enc_codec = st->active_codec;

@@ -277,6 +277,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_fec.c \
              src/core/rosie_udp_media.c \
              src/core/rosie_vdisplay.c \
+             src/core/rosie_net_profile.c \
              src/core/rosie_game_input.c \
              src/core/rosie_screen_stream.c \
              src/core/rosie_iot.c \

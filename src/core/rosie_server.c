@@ -4,6 +4,7 @@
 #include "rosie_base.h"
 #include "rosie_codec.h"
 #include "rosie_history.h"
+#include "rosie_net_profile.h"
 #include "rosie_pq_session.h"
 #include "rosie_pqc.h"
 #include "rosie_privacy.h"
@@ -337,6 +338,7 @@ typedef struct {
     RosieUdpFecAdapt       udp_fec_adapt;
     RosieUdpAddr           udp_peer;
     bool                   udp_peer_is_lan;
+    uint8_t                udp_net_profile; /* RosieNetProfileId (0=LAN, 1=Remote Wi-Fi, 2=Hotspot/5G) */
     int64_t                udp_last_lan_us;
     /* Automatic zero-config symmetric LAN-UDP hole-punching (opens ufw/firewalld/Windows/macOS!) */
     RosieUdpAddr           udp_punch_addr;
@@ -464,6 +466,7 @@ struct RosieServer {
         uint32_t          fec_grp;
         uint32_t          target_kbps;
         uint32_t          extra_parity;
+        uint8_t           net_profile;
     } udp_tx_ring[4];
     uint32_t           udp_tx_head;
     uint32_t           udp_tx_tail;
@@ -2783,6 +2786,7 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
             uint16_t vd_cli_w   = 0u;
             uint16_t vd_cli_h   = 0u;
             uint8_t  vd_fps     = 0u;
+            uint8_t  vd_dmode   = 0u;
             rosie_mutex_lock(&srv->screen_mu);
             if (sc.op == (uint8_t)VWP_SCTRL_STOP) {
                 if (cli->screen_active) {
@@ -2800,6 +2804,7 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                 }
                 cli->udp_peer_ready  = false;
                 cli->udp_peer_is_lan = false;
+                cli->udp_net_profile = 0u;
                 cli->udp_last_lan_us = 0;
                 cli->udp_punch_left  = 0;
                 cli->udp_configured  = false;
@@ -2825,10 +2830,13 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                                                       sc.target_fps, sc.quality, auto_q,
                                                       sc.min_bitrate_kbps, sc.max_bitrate_kbps);
                     rosie_screen_stream_set_10bit(&cli->screen_stream, hdr10_p010);
+                    rosie_screen_stream_set_net_profile(&cli->screen_stream, sc.net_profile);
+                    cli->udp_net_profile = cli->screen_stream.net_profile;
                     vd_do_acquire = (sc.win_id == 0u);
                     vd_native     = native_res;
                     vd_max_dim    = sc.max_dim;
                     vd_fps        = sc.target_fps;
+                    vd_dmode      = sc.display_mode;
                     if ((sc.flags & VWP_SCTRL_FLAG_MATCH_ASPECT) != 0u) {
                         vd_cli_w = sc.client_w;
                         vd_cli_h = sc.client_h;
@@ -2865,9 +2873,10 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                     rosie_vdisplay_mgr_release(&srv->vdisplay_mgr);
                 } else if (vd_do_acquire) {
                     RosieVirtualDisplayInfo vinfo;
-                    (void)rosie_vdisplay_mgr_acquire_ex(&srv->vdisplay_mgr, vd_is_new,
-                                                        vd_max_dim, vd_native, vd_fps,
-                                                        vd_cli_w, vd_cli_h, &vinfo);
+                    (void)rosie_vdisplay_mgr_acquire_mode(&srv->vdisplay_mgr, vd_is_new,
+                                                          vd_max_dim, vd_native, vd_fps,
+                                                          vd_cli_w, vd_cli_h,
+                                                          (RosieDisplayMode)vd_dmode, &vinfo);
                 }
                 server_apply_vdisplay_output(srv, rosie_vdisplay_mgr_active_output(&srv->vdisplay_mgr));
                 rosie_mutex_unlock(&srv->vdisplay_mu);
@@ -3021,6 +3030,7 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
             } else {
                 cli->udp_peer_ready  = false;
                 cli->udp_peer_is_lan = false;
+                cli->udp_net_profile = 0u;
                 cli->udp_last_lan_us = 0;
                 cli->udp_punch_left  = 0;
                 cli->udp_configured  = false;
@@ -3391,7 +3401,8 @@ static void pump_udp_rx(RosieServer *srv) {
                 wake_scr = true;
             } else if (auth_h.pkt_type == (uint8_t)ROSIE_UDP_PKT_VIDEO_NACK) {
                 uint16_t fcnt = 0u;
-                if (rosie_udp_decode_video_nack(pt, pt_len, &retx_fseq, &fcnt,
+                if (rosie_net_profile_get(c->udp_net_profile)->enable_arq &&
+                    rosie_udp_decode_video_nack(pt, pt_len, &retx_fseq, &fcnt,
                                                 retx_idx, &retx_mcnt)) {
                     rosie_udp_fec_adapt_on_loss(&c->udp_fec_adapt, rx_now);
                     retx_peer = c->udp_peer;
@@ -3687,6 +3698,7 @@ static void server_udp_tx_main(void *ud) {
         RosieUdpAddr      peer;
         uint8_t           key[ROSIE_AES256_KEY_BYTES];
         uint32_t          sid = 0u, chunk_sz = 0u, fec_grp = 0u, target_kbps = 40000u, extra_parity = 0u;
+        uint8_t           net_profile = 0u;
         bool              have = false;
 
         rosie_mutex_lock(&srv->udp_tx_mu);
@@ -3700,6 +3712,7 @@ static void server_udp_tx_main(void *ud) {
             fec_grp      = srv->udp_tx_ring[slot].fec_grp;
             target_kbps  = srv->udp_tx_ring[slot].target_kbps;
             extra_parity = srv->udp_tx_ring[slot].extra_parity;
+            net_profile  = srv->udp_tx_ring[slot].net_profile;
             rosie_secure_zero(srv->udp_tx_ring[slot].key, sizeof(srv->udp_tx_ring[slot].key));
             memset(&srv->udp_tx_ring[slot].frame, 0, sizeof(srv->udp_tx_ring[slot].frame));
             srv->udp_tx_ring[slot].occupied = false;
@@ -3715,15 +3728,19 @@ static void server_udp_tx_main(void *ud) {
         }
 
         bool is_idr = (frame.flags & VWP_SFRAME_FLAG_KEYFRAME) != 0u;
+        const RosieNetProfileSpec *prof = rosie_net_profile_get(net_profile);
         uint32_t npkts = rosie_udp_video_packet_count_rs_ex(
             frame.data_len, chunk_sz, fec_grp, is_idr, extra_parity);
         uint64_t tx_seq = 0u;
         if (srv->udp_fd != ROSIE_INVALID_SOCKET && npkts > 0u &&
             server_alloc_udp_tx_seq(srv, sid, npkts, &tx_seq)) {
-            (void)rosie_udp_send_video_frame_ex2(srv->udp_fd, &peer, key, sid, &tx_seq,
-                                                 &frame, chunk_sz, fec_grp, target_kbps, extra_parity);
-            /* Zero-copy move into 4-frame ARQ cache so incoming sub-frame NACKs can retransmit in < 2ms! */
-            rosie_udp_retx_cache_put(&retx_cache, sid, chunk_sz, &frame);
+            (void)rosie_udp_send_video_frame_profile(srv->udp_fd, &peer, key, sid, &tx_seq,
+                                                     &frame, chunk_sz, fec_grp, target_kbps,
+                                                     extra_parity, prof);
+            /* Zero-copy move into 4-frame ARQ cache only when profile enables sub-frame ARQ! */
+            if (prof->enable_arq) {
+                rosie_udp_retx_cache_put(&retx_cache, sid, chunk_sz, &frame);
+            }
         }
         rosie_secure_zero(key, sizeof(key));
         vwp_screen_frame_clear(&frame);
@@ -3740,6 +3757,7 @@ static bool server_enqueue_udp_frame(RosieServer             *srv,
                                      uint32_t                 fec_grp,
                                      uint32_t                 target_kbps,
                                      uint32_t                 extra_parity,
+                                     uint8_t                  net_profile,
                                      VwpScreenFrameMsg       *frame_take) {
     /* Strict FIFO serialization: wait briefly for a ring slot instead of EVER racing udp_tx_thread
      * concurrently on the same socket (which sent newer tx_seq ahead of older IDRs and triggered
@@ -3758,6 +3776,7 @@ static bool server_enqueue_udp_frame(RosieServer             *srv,
             srv->udp_tx_ring[slot].fec_grp      = fec_grp;
             srv->udp_tx_ring[slot].target_kbps  = target_kbps;
             srv->udp_tx_ring[slot].extra_parity = extra_parity;
+            srv->udp_tx_ring[slot].net_profile  = net_profile;
             srv->udp_tx_tail++;
             memset(frame_take, 0, sizeof(*frame_take)); /* ownership transferred to udp_tx_thread */
             queued = true;
@@ -3933,11 +3952,12 @@ static void server_screen_main(void *ud) {
                 }
                 rosie_mutex_unlock(&srv->screen_mu);
 
-                /* Step 2: Microsecond lock on srv->mu strictly to snapshot UDP peer & adaptive RS-FEC */
+                /* Step 2: Microsecond lock on srv->mu strictly to snapshot UDP peer & data-driven profile */
                 uint32_t udp_chunk_sz    = ROSIE_UDP_VIDEO_MAX_CHUNK;
                 uint32_t udp_fec_grp     = ROSIE_UDP_FEC_GROUP;
                 uint32_t udp_target_br   = 40000u;
                 uint32_t udp_extra_par   = 0u;
+                uint8_t  udp_net_prof    = 0u;
                 if ((res == ROSIE_SFRAME_KEYFRAME || res == ROSIE_SFRAME_DELTA) &&
                     srv->udp_fd != ROSIE_INVALID_SOCKET &&
                     frame.data_len > 0u &&
@@ -3948,11 +3968,16 @@ static void server_screen_main(void *ud) {
                         ServerClient *c = &srv->clients[k];
                         if (c->in_use && c->conn_id == subs[j].conn_id &&
                             c->udp_configured && c->udp_peer_ready) {
-                            udp_chunk_sz  = rosie_udp_addr_is_lan(&c->udp_peer)
-                                          ? ROSIE_UDP_VIDEO_MAX_CHUNK : ROSIE_UDP_VIDEO_WAN_CHUNK;
+                            const RosieNetProfileSpec *prof = rosie_net_profile_get(c->udp_net_profile);
+                            udp_net_prof  = (uint8_t)prof->id;
+                            uint32_t mtu_chunk = rosie_udp_addr_is_lan(&c->udp_peer)
+                                               ? ROSIE_UDP_VIDEO_MAX_CHUNK : ROSIE_UDP_VIDEO_WAN_CHUNK;
+                            udp_chunk_sz  = (prof->chunk_bytes < mtu_chunk) ? prof->chunk_bytes : mtu_chunk;
                             udp_target_br = c->screen_stream.video_bitrate_kbps > 0
                                           ? (uint32_t)c->screen_stream.video_bitrate_kbps : 40000u;
-                            udp_extra_par = rosie_udp_fec_adapt_extra(&c->udp_fec_adapt, fec_now);
+                            uint32_t adapt_par = rosie_udp_fec_adapt_extra(&c->udp_fec_adapt, fec_now);
+                            udp_extra_par = prof->base_extra_fec + adapt_par;
+                            if (udp_extra_par > 2u) udp_extra_par = 2u;
                             use_udp       = true;
                             udp_peer      = c->udp_peer;
                             udp_sid       = c->udp_session_id;
@@ -3968,7 +3993,7 @@ static void server_screen_main(void *ud) {
                     if (use_udp) {
                         sent_udp = server_enqueue_udp_frame(srv, &udp_peer, udp_key, udp_sid,
                                                             udp_chunk_sz, udp_fec_grp, udp_target_br,
-                                                            udp_extra_par, &frame);
+                                                            udp_extra_par, udp_net_prof, &frame);
                         rosie_secure_zero(udp_key, sizeof(udp_key));
                     }
                     if (!sent_udp && vwp_encode_screen_frame(&wire, frame.frame_seq, &frame)) {

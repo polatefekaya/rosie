@@ -107,6 +107,7 @@ typedef struct {
     uint8_t  active_quality; /* live EWMA-adapted quality */
     bool     native_res;     /* true -> preserve full source resolution without downscaling */
     bool     hdr10_p010;     /* true -> request 10-bit P010 hardware encode (AV1/HEVC Main10) */
+    uint8_t  net_profile;    /* RosieNetProfileId (0=LAN, 1=Remote Wi-Fi, 2=Hotspot/5G) */
     bool     auto_quality;
     bool     force_keyframe;
     uint8_t  idr_flush_pframes; /* send 1 tiny skip P-frame after an IDR so mobile VPUs flush static screens! */
@@ -175,6 +176,7 @@ void rosie_screen_stream_set_codec(RosieScreenStream *st, VwpScreenCodec codec);
 void rosie_screen_stream_set_udp(RosieScreenStream *st, bool udp_mode);
 
 void rosie_screen_stream_set_10bit(RosieScreenStream *st, bool enable_10bit);
+void rosie_screen_stream_set_net_profile(RosieScreenStream *st, uint8_t profile_id);
 
 /* Credit & FPS pacing check: returns true iff sliding window has open credit AND min frame interval passed. */
 bool rosie_screen_stream_can_send(RosieScreenStream *st, uint64_t now_us);

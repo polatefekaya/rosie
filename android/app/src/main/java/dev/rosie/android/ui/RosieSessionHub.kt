@@ -1384,6 +1384,8 @@ class RosieSessionHub(context: Context) {
                 triggerGamepadRumble(padId, lowFreq, highFreq, durationMs)
             },
         )
+        val scInit = liveStreamConfig.normalized()
+        next.setNetProfile(scInit.netProfile.enableArq, scInit.netProfile.graceMs)
         udpClient = next
         next.start()
     }
@@ -1442,7 +1444,16 @@ class RosieSessionHub(context: Context) {
         val hdr10 = p.getBoolean("hdr10_bit", false)
         val keepAwake = p.getBoolean("keep_screen_awake", true)
         val matchAspect = p.getBoolean("match_device_aspect", true)
-        return LiveStreamConfig(resCap, fps, autoBr, minMb, maxMb, scaleMode, hdr10, keepAwake, matchAspect).normalized()
+        val profName = p.getString("net_profile", dev.rosie.android.core.StreamNetProfile.LAN.name)
+        val netProfile = dev.rosie.android.core.StreamNetProfile.entries.firstOrNull { it.name == profName }
+            ?: dev.rosie.android.core.StreamNetProfile.LAN
+        val dmodeName = p.getString("display_mode", dev.rosie.android.core.StreamDisplayMode.MIRROR_AUTO.name)
+        val displayMode = dev.rosie.android.core.StreamDisplayMode.entries.firstOrNull { it.name == dmodeName }
+            ?: dev.rosie.android.core.StreamDisplayMode.MIRROR_AUTO
+        return LiveStreamConfig(
+            resCap, fps, autoBr, minMb, maxMb, scaleMode, hdr10, keepAwake, matchAspect,
+            netProfile, displayMode,
+        ).normalized()
     }
 
     private fun loadSavedCodecChoice(): ScreenCodecChoice {
@@ -1467,6 +1478,8 @@ class RosieSessionHub(context: Context) {
             .putBoolean("hdr10_bit", norm.hdr10Bit)
             .putBoolean("keep_screen_awake", norm.keepScreenAwake)
             .putBoolean("match_device_aspect", norm.matchDeviceAspect)
+            .putString("net_profile", norm.netProfile.name)
+            .putString("display_mode", norm.displayMode.name)
             .putString("codec_choice", codec.name)
             .apply()
     }
@@ -1564,6 +1577,8 @@ class RosieSessionHub(context: Context) {
             maxBitrateKbps = sc.maxBitrateKbps,
             clientW = cliW,
             clientH = cliH,
+            netProfile = sc.netProfile.wireId,
+            displayMode = sc.displayMode.wireId,
         )
         if (ok) {
             client.sendScreenCtrl(op = VwpProtocol.SCTRL_LIST_WINDOWS)
@@ -1595,6 +1610,8 @@ class RosieSessionHub(context: Context) {
                         maxBitrateKbps = sc.maxBitrateKbps,
                         clientW = rw,
                         clientH = rh,
+                        netProfile = sc.netProfile.wireId,
+                        displayMode = sc.displayMode.wireId,
                     )
                 }
             }
@@ -1645,6 +1662,7 @@ class RosieSessionHub(context: Context) {
         screenCodecChoice = nextCodec
         saveStreamSettings(norm, nextCodec)
         hwVideoDecoder.setTargetFps(norm.targetFps)
+        udpClient?.setNetProfile(norm.netProfile.enableArq, norm.netProfile.graceMs)
         if (connected && isScreenStreaming) {
             if (codecChanged) {
                 sendMediaSetupLocked()
@@ -1661,6 +1679,8 @@ class RosieSessionHub(context: Context) {
                 maxBitrateKbps = norm.maxBitrateKbps,
                 clientW = cw,
                 clientH = ch,
+                netProfile = norm.netProfile.wireId,
+                displayMode = norm.displayMode.wireId,
             )
             client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
         }

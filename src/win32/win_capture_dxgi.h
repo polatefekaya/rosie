@@ -22,6 +22,10 @@ typedef struct RosieWinDxgiCapture RosieWinDxgiCapture;
 RosieWinDxgiCapture *rosie_win_dxgi_capture_create(void);
 void                 rosie_win_dxgi_capture_destroy(RosieWinDxgiCapture *cap);
 
+/* Target a specific Windows display device (e.g. "\\\\.\\DISPLAY2" for 2nd-monitor Extend mode);
+ * pass NULL or "" to restore primary monitor (output 0). */
+void rosie_win_dxgi_capture_set_output(RosieWinDxgiCapture *cap, const char *device_name);
+
 /* Acquire latest desktop frame directly as an `ID3D11Texture2D` in GPU VRAM.
  * Caller releases `*out` with `rosie_gpu_frame_release(out)`. */
 bool rosie_win_dxgi_capture_grab_gpu(RosieWinDxgiCapture *cap,

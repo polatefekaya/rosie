@@ -402,6 +402,13 @@ class UdpVideoReassembler(
     private val nackScratch = IntArray(RosieUdpCrypto.NACK_MAX_INDICES)
     private var highestSeenSeq: Int = -1
     private var lastCompletedSeq: Int = -1
+    @Volatile private var arqEnabled: Boolean = true
+    @Volatile private var graceWindowMs: Long = outOfOrderGraceMs
+
+    fun setNetProfile(enableArq: Boolean, graceMs: Long) {
+        arqEnabled = enableArq
+        graceWindowMs = graceMs.coerceIn(10L, 250L)
+    }
 
     fun reset() {
         for (i in slots.indices) slots[i] = null
@@ -410,6 +417,7 @@ class UdpVideoReassembler(
     }
 
     private fun maybeRequestMissingFrags(s: FrameSlot, nowMs: Long, superseded: Boolean) {
+        if (!arqEnabled) return
         if (s.receivedCount >= s.fragCount || s.nackAttempts >= 2) return
         if (s.lastNackMs > 0L && (nowMs - s.lastNackMs) < 7L) return
         // When superseded by the next frame, scan all frag indices; while in-flight, only scan
@@ -496,7 +504,7 @@ class UdpVideoReassembler(
         var oldestExpired = -1
         for (i in slots.indices) {
             val s = slots[i] ?: continue
-            if (s.supersededAtMs > 0L && (nowMs - s.supersededAtMs) >= outOfOrderGraceMs) {
+            if (s.supersededAtMs > 0L && (nowMs - s.supersededAtMs) >= graceWindowMs) {
                 slots[i] = null
                 if (s.seq > oldestExpired) oldestExpired = s.seq
             }
@@ -951,6 +959,10 @@ class RosieUdpMediaClient(
 
     val isReady: Boolean get() = readyFlag.get()
     val isDirectLan: Boolean get() = directLanFlag.get()
+
+    fun setNetProfile(enableArq: Boolean, graceMs: Long) {
+        reassembler.setNetProfile(enableArq, graceMs)
+    }
 
     fun telemetry(): UdpMediaTelemetry = UdpMediaTelemetry(
         fecRecoveredCount = fecRecoveredCounter.get(),

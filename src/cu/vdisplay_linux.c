@@ -39,6 +39,9 @@ struct RosieLinuxVDisplay {
     int32_t                    cur_w;
     int32_t                    cur_h;
     int32_t                    cur_hz;
+    int32_t                    cur_pos_dir; /* 0=auto/headless, +1=extend right, -1=extend left */
+    int32_t                    last_phys_w;
+    char                       last_awake_phys[64];
     RosieVirtualDisplayBackend vtable;
 };
 
@@ -232,7 +235,9 @@ static bool apply_x11_mode_locked(RosieLinuxVDisplay *vd,
                                   const char         *out_name,
                                   int32_t             width,
                                   int32_t             height,
-                                  int32_t             refresh_hz) {
+                                  int32_t             refresh_hz,
+                                  int32_t             pos_dir,
+                                  const char         *awake_phys) {
     char mode_name[64], timings[128];
     if (!rosie_vdisplay_build_x11_modeline(width, height, refresh_hz,
                                            mode_name, sizeof(mode_name),
@@ -262,7 +267,18 @@ static bool apply_x11_mode_locked(RosieLinuxVDisplay *vd,
     const char *add_argv[] = { "xrandr", "--addmode", out_name, mode_name, NULL };
     if (!spawn_quiet(add_argv)) return false;
 
-    const char *set_argv[] = { "xrandr", "--output", out_name, "--mode", mode_name, NULL };
+    const char *set_argv[10];
+    int sargc = 0;
+    set_argv[sargc++] = "xrandr";
+    set_argv[sargc++] = "--output";
+    set_argv[sargc++] = out_name;
+    set_argv[sargc++] = "--mode";
+    set_argv[sargc++] = mode_name;
+    if (pos_dir != 0 && awake_phys && output_name_safe(awake_phys)) {
+        set_argv[sargc++] = (pos_dir > 0) ? "--right-of" : "--left-of";
+        set_argv[sargc++] = awake_phys;
+    }
+    set_argv[sargc] = NULL;
     if (!spawn_quiet(set_argv)) return false;
 
     /* Remove previous Rosie-created X11 mode if resizing live */
@@ -280,25 +296,30 @@ static bool apply_mode_locked(RosieLinuxVDisplay *vd,
                               const char         *out_name,
                               int32_t             width,
                               int32_t             height,
-                              int32_t             refresh_hz) {
+                              int32_t             refresh_hz,
+                              int32_t             pos_dir) {
     if (!output_name_safe(out_name)) return false;
     if (vd->comp == LVD_COMP_HYPRLAND) {
+        const char *pos_str = (pos_dir > 0) ? "auto-right" : (pos_dir < 0 ? "auto-left" : "auto");
         char lua_expr[256];
         snprintf(lua_expr, sizeof(lua_expr),
-                 "hl.monitor({ output = '%s', mode = '%dx%d@%d', position = 'auto', scale = 1 })",
-                 out_name, (int)width, (int)height, (int)refresh_hz);
+                 "hl.monitor({ output = '%s', mode = '%dx%d@%d', position = '%s', scale = 1 })",
+                 out_name, (int)width, (int)height, (int)refresh_hz, pos_str);
         const char *lua_argv[] = { "hyprctl", "eval", lua_expr, NULL };
         bool ok = hyprctl_reply_ok(lua_argv);
         if (!ok) {
             char rule[128];
-            snprintf(rule, sizeof(rule), "%s,%dx%d@%d,auto,1",
-                     out_name, (int)width, (int)height, (int)refresh_hz);
+            snprintf(rule, sizeof(rule), "%s,%dx%d@%d,%s,1",
+                     out_name, (int)width, (int)height, (int)refresh_hz, pos_str);
             const char *kw_argv[] = { "hyprctl", "keyword", "monitor", rule, NULL };
             ok = hyprctl_reply_ok(kw_argv);
         }
         if (!ok) return false;
-        const char *focus_argv[] = { "hyprctl", "dispatch", "focusmonitor", out_name, NULL };
-        (void)spawn_quiet(focus_argv);
+        /* Only steal monitor focus when headless; in 2nd-screen Extend mode keep physical desktop focus intact! */
+        if (pos_dir == 0) {
+            const char *focus_argv[] = { "hyprctl", "dispatch", "focusmonitor", out_name, NULL };
+            (void)spawn_quiet(focus_argv);
+        }
         return true;
     }
     if (vd->comp == LVD_COMP_SWAY) {
@@ -306,21 +327,30 @@ static bool apply_mode_locked(RosieLinuxVDisplay *vd,
         snprintf(mode, sizeof(mode), "%dx%d@%dHz", (int)width, (int)height, (int)refresh_hz);
         const char *mode_argv[] = { "swaymsg", "output", out_name, "mode", mode, NULL };
         if (!spawn_quiet(mode_argv)) return false;
-        const char *focus_argv[] = { "swaymsg", "focus", "output", out_name, NULL };
-        (void)spawn_quiet(focus_argv);
+        if (pos_dir != 0) {
+            char xbuf[32];
+            int32_t px = (pos_dir > 0) ? (vd->last_phys_w > 0 ? vd->last_phys_w : 1920) : -width;
+            snprintf(xbuf, sizeof(xbuf), "%d", (int)px);
+            const char *pos_argv[] = { "swaymsg", "output", out_name, "pos", xbuf, "0", NULL };
+            (void)spawn_quiet(pos_argv);
+        } else {
+            const char *focus_argv[] = { "swaymsg", "focus", "output", out_name, NULL };
+            (void)spawn_quiet(focus_argv);
+        }
         return true;
     }
     if (vd->comp == LVD_COMP_X11) {
-        return apply_x11_mode_locked(vd, out_name, width, height, refresh_hz);
+        return apply_x11_mode_locked(vd, out_name, width, height, refresh_hz, pos_dir, vd->last_awake_phys);
     }
     return false;
 }
 
-static bool lvd_ensure_virtual(void                    *ctx,
-                               int32_t                  width,
-                               int32_t                  height,
-                               int32_t                  refresh_hz,
-                               RosieVirtualDisplayInfo *out) {
+static bool lvd_ensure_virtual_at(void                    *ctx,
+                                  int32_t                  width,
+                                  int32_t                  height,
+                                  int32_t                  refresh_hz,
+                                  int32_t                  pos_dir,
+                                  RosieVirtualDisplayInfo *out) {
     RosieLinuxVDisplay *vd = (RosieLinuxVDisplay *)ctx;
     if (out) memset(out, 0, sizeof(*out));
     if (!vd || vd->comp == LVD_COMP_NONE) return false;
@@ -330,8 +360,10 @@ static bool lvd_ensure_virtual(void                    *ctx,
     RosieMonitorProbeResult pr;
     char x11_cand[64] = "";
     (void)probe_locked(vd, &pr, x11_cand, sizeof(x11_cand));
+    if (pr.phys_w > 0) vd->last_phys_w = pr.phys_w;
+    if (pr.awake_physical[0]) rosie_strlcpy(vd->last_awake_phys, pr.awake_physical, sizeof(vd->last_awake_phys));
 
-    if (pr.state == ROSIE_DISPLAY_AWAKE) {
+    if (pos_dir == 0 && pr.state == ROSIE_DISPLAY_AWAKE) {
         pthread_mutex_unlock(&vd->mu);
         return false;
     }
@@ -346,6 +378,7 @@ static bool lvd_ensure_virtual(void                    *ctx,
         vd->cur_w                 = width;
         vd->cur_h                 = height;
         vd->cur_hz                = refresh_hz;
+        vd->cur_pos_dir           = pos_dir;
         if (out) {
             rosie_strlcpy(out->output_name, vd->owned_name, sizeof(out->output_name));
             out->width      = width;
@@ -353,7 +386,8 @@ static bool lvd_ensure_virtual(void                    *ctx,
             out->refresh_hz = refresh_hz;
             out->is_virtual = true;
         }
-        fprintf(stderr, "rosie-vdisplay: GNOME/KDE Portal virtual display armed (%s)\n", vd->owned_name);
+        fprintf(stderr, "rosie-vdisplay: GNOME/KDE Portal virtual display armed (%s, pos=%d)\n",
+                vd->owned_name, (int)pos_dir);
         pthread_mutex_unlock(&vd->mu);
         return true;
     }
@@ -361,7 +395,8 @@ static bool lvd_ensure_virtual(void                    *ctx,
     /* Linux X11 (XFCE/i3/Cinnamon/MATE): bind CVT-RB virtual mode onto VIRTUAL1/disconnected output */
     if (vd->comp == LVD_COMP_X11) {
         const char *target = vd->owned_name[0] ? vd->owned_name : x11_cand;
-        if (!target || !*target || !apply_x11_mode_locked(vd, target, width, height, refresh_hz)) {
+        if (!target || !*target ||
+            !apply_x11_mode_locked(vd, target, width, height, refresh_hz, pos_dir, vd->last_awake_phys)) {
             pthread_mutex_unlock(&vd->mu);
             return false;
         }
@@ -370,6 +405,7 @@ static bool lvd_ensure_virtual(void                    *ctx,
         vd->cur_w          = width;
         vd->cur_h          = height;
         vd->cur_hz         = refresh_hz;
+        vd->cur_pos_dir    = pos_dir;
         if (out) {
             rosie_strlcpy(out->output_name, target, sizeof(out->output_name));
             out->width      = width;
@@ -377,15 +413,15 @@ static bool lvd_ensure_virtual(void                    *ctx,
             out->refresh_hz = refresh_hz;
             out->is_virtual = true;
         }
-        fprintf(stderr, "rosie-vdisplay: active X11 virtual output %s (%dx%d@%dHz)\n",
-                target, (int)width, (int)height, (int)refresh_hz);
+        fprintf(stderr, "rosie-vdisplay: active X11 virtual output %s (%dx%d@%dHz, pos=%d)\n",
+                target, (int)width, (int)height, (int)refresh_hz, (int)pos_dir);
         pthread_mutex_unlock(&vd->mu);
         return true;
     }
 
-    /* Hyprland / Sway native headless output creation */
+    /* Hyprland / Sway native headless/extend output creation */
     char target[64] = "";
-    if (vd->owned_name[0] && pr.state == ROSIE_DISPLAY_VIRTUAL) {
+    if (vd->owned_name[0] && (pr.state == ROSIE_DISPLAY_VIRTUAL || pr.existing_headless[0])) {
         rosie_strlcpy(target, vd->owned_name, sizeof(target));
     } else if (pr.existing_headless[0]) {
         rosie_strlcpy(target, pr.existing_headless, sizeof(target));
@@ -419,15 +455,16 @@ static bool lvd_ensure_virtual(void                    *ctx,
         vd->owned_by_rosie = true;
     }
 
-    if (!apply_mode_locked(vd, target, width, height, refresh_hz)) {
+    if (!apply_mode_locked(vd, target, width, height, refresh_hz, pos_dir)) {
         pthread_mutex_unlock(&vd->mu);
         return false;
     }
     rosie_sleep_ms(80);
 
-    vd->cur_w  = width;
-    vd->cur_h  = height;
-    vd->cur_hz = refresh_hz;
+    vd->cur_w       = width;
+    vd->cur_h       = height;
+    vd->cur_hz      = refresh_hz;
+    vd->cur_pos_dir = pos_dir;
 
     if (out) {
         rosie_strlcpy(out->output_name, target, sizeof(out->output_name));
@@ -436,10 +473,18 @@ static bool lvd_ensure_virtual(void                    *ctx,
         out->refresh_hz = refresh_hz;
         out->is_virtual = true;
     }
-    fprintf(stderr, "rosie-vdisplay: active headless virtual output %s (%dx%d@%dHz, owned=%d)\n",
-            target, (int)width, (int)height, (int)refresh_hz, vd->owned_by_rosie ? 1 : 0);
+    fprintf(stderr, "rosie-vdisplay: active virtual output %s (%dx%d@%dHz, pos=%d, owned=%d)\n",
+            target, (int)width, (int)height, (int)refresh_hz, (int)pos_dir, vd->owned_by_rosie ? 1 : 0);
     pthread_mutex_unlock(&vd->mu);
     return true;
+}
+
+static bool lvd_ensure_virtual(void                    *ctx,
+                               int32_t                  width,
+                               int32_t                  height,
+                               int32_t                  refresh_hz,
+                               RosieVirtualDisplayInfo *out) {
+    return lvd_ensure_virtual_at(ctx, width, height, refresh_hz, 0, out);
 }
 
 static bool lvd_set_mode(void                    *ctx,
@@ -472,7 +517,7 @@ static bool lvd_set_mode(void                    *ctx,
         pthread_mutex_unlock(&vd->mu);
         return false;
     }
-    bool ok = apply_mode_locked(vd, vd->owned_name, width, height, refresh_hz);
+    bool ok = apply_mode_locked(vd, vd->owned_name, width, height, refresh_hz, vd->cur_pos_dir);
     if (ok) {
         rosie_sleep_ms(60);
         vd->cur_w  = width;
@@ -515,6 +560,7 @@ static void lvd_release_virtual(void *ctx) {
     vd->cur_w                 = 0;
     vd->cur_h                 = 0;
     vd->cur_hz                = 0;
+    vd->cur_pos_dir           = 0;
     pthread_mutex_unlock(&vd->mu);
 }
 
@@ -523,11 +569,12 @@ RosieLinuxVDisplay *rosie_linux_vdisplay_create(void) {
     if (!vd) return NULL;
     pthread_mutex_init(&vd->mu, NULL);
     vd->comp = detect_compositor();
-    vd->vtable.name            = "linux-vdisplay";
-    vd->vtable.probe_state     = lvd_probe_state;
-    vd->vtable.ensure_virtual  = lvd_ensure_virtual;
-    vd->vtable.set_mode        = lvd_set_mode;
-    vd->vtable.release_virtual = lvd_release_virtual;
+    vd->vtable.name              = "linux-vdisplay";
+    vd->vtable.probe_state       = lvd_probe_state;
+    vd->vtable.ensure_virtual    = lvd_ensure_virtual;
+    vd->vtable.ensure_virtual_at = lvd_ensure_virtual_at;
+    vd->vtable.set_mode          = lvd_set_mode;
+    vd->vtable.release_virtual   = lvd_release_virtual;
     vd->vtable.ctx             = vd;
     return vd;
 }

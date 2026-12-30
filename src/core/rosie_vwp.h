@@ -528,6 +528,8 @@ typedef struct {
     uint32_t max_bitrate_kbps; /* VWP1.5 optional: adaptive ceiling / fixed target (0 = server default) */
     uint16_t client_w;         /* VWP1.6 optional: client viewport width in px for native aspect virtual display */
     uint16_t client_h;         /* VWP1.6 optional: client viewport height in px for native aspect virtual display */
+    uint8_t  net_profile;      /* VWP1.7 optional: RosieNetProfileId (0=LAN, 1=Remote Wi-Fi, 2=Cellular/Hotspot) */
+    uint8_t  display_mode;     /* VWP1.7 optional: RosieDisplayMode (0=Mirror/Auto, 1=Extend Right, 2=Extend Left) */
 } VwpScreenCtrlMsg;
 
 typedef struct {

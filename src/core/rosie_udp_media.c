@@ -780,28 +780,32 @@ uint32_t rosie_udp_retx_send_missing(const RosieUdpRetxCache *c,
     return batch.total_sent;
 }
 
-uint32_t rosie_udp_send_video_frame_ex2(RosieSocket              fd,
-                                        const RosieUdpAddr      *peer,
-                                        const uint8_t            key[ROSIE_AES256_KEY_BYTES],
-                                        uint32_t                 session_id,
-                                        uint64_t                *tx_seq_io,
-                                        const VwpScreenFrameMsg *f,
-                                        uint32_t                 chunk_size,
-                                        uint32_t                 fec_group,
-                                        uint32_t                 target_kbps,
-                                        uint32_t                 extra_parity) {
+uint32_t rosie_udp_send_video_frame_profile(RosieSocket                fd,
+                                            const RosieUdpAddr        *peer,
+                                            const uint8_t              key[ROSIE_AES256_KEY_BYTES],
+                                            uint32_t                   session_id,
+                                            uint64_t                  *tx_seq_io,
+                                            const VwpScreenFrameMsg   *f,
+                                            uint32_t                   chunk_size,
+                                            uint32_t                   fec_group,
+                                            uint32_t                   target_kbps,
+                                            uint32_t                   extra_parity,
+                                            const RosieNetProfileSpec *profile) {
     if (fd == ROSIE_INVALID_SOCKET || !peer || !peer->valid || !key || !tx_seq_io || !f ||
         !f->data || f->data_len == 0u) {
         return 0u;
     }
-    uint32_t csz = clamp_chunk_size(chunk_size);
+    const RosieNetProfileSpec *prof = profile ? profile
+        : rosie_net_profile_get(rosie_udp_addr_is_lan(peer)
+                                ? (uint8_t)ROSIE_NET_PROF_LAN
+                                : (uint8_t)ROSIE_NET_PROF_REMOTE_WIFI);
+    uint32_t csz = clamp_chunk_size(chunk_size > 0u ? chunk_size : prof->chunk_bytes);
     uint32_t grp = clamp_fec_group(fec_group);
     uint32_t frag_cnt = (f->data_len + csz - 1u) / csz;
     if (frag_cnt == 0u || frag_cnt > ROSIE_UDP_VIDEO_MAX_FRAGS) return 0u;
 
     bool is_idr = (f->flags & VWP_SFRAME_FLAG_KEYFRAME) != 0u;
     uint32_t total_pkts = rosie_udp_video_packet_count_rs_ex(f->data_len, csz, grp, is_idr, extra_parity);
-    bool is_lan = rosie_udp_addr_is_lan(peer);
 
     RosieAeadCtx *aead = rosie_aead_new(key);
     if (!aead) return 0u;
@@ -835,16 +839,12 @@ uint32_t rosie_udp_send_video_frame_ex2(RosieSocket              fd,
     }
 
     if (total_pkts > 4u) {
-        /* Smooth Wi-Fi-friendly 2-packet pacing (~120 Mbps LAN / ~60 Mbps WAN) so router &
-         * tablet Wi-Fi TX/RX rings NEVER tail-drop large IDRs or motion bursts! */
+        /* Data-driven pacing strictly from `RosieNetProfileSpec` table (zero hardcoded magic numbers!). */
         uint32_t batches = (total_pkts + 1u) / 2u;
-        uint64_t wire_bps = is_lan ? 120000000ULL : 60000000ULL;
-        if (is_lan && target_kbps >= 150000u) wire_bps = 180000000ULL;
+        uint64_t wire_bps = rosie_net_profile_wire_bps(prof, target_kbps);
         uint64_t bytes_per_batch = (uint64_t)(csz + 96u) * 2ULL;
         uint64_t gap_ns = (bytes_per_batch * 8ULL * 1000000000ULL) / wire_bps;
-        uint64_t max_spread_ns = is_idr
-            ? (is_lan ? 11000000ULL : 14000000ULL)
-            : (is_lan ?  4200000ULL :  5600000ULL);
+        uint64_t max_spread_ns = is_idr ? prof->idr_max_spread_ns : prof->p_max_spread_ns;
         if (batches > 1u && gap_ns * (uint64_t)batches > max_spread_ns) {
             gap_ns = max_spread_ns / (uint64_t)batches;
         }
@@ -902,6 +902,21 @@ uint32_t rosie_udp_send_video_frame_ex2(RosieSocket              fd,
     (void)udp_batch_flush(&batch);
     rosie_aead_free(aead);
     return batch.total_sent;
+}
+
+uint32_t rosie_udp_send_video_frame_ex2(RosieSocket              fd,
+                                        const RosieUdpAddr      *peer,
+                                        const uint8_t            key[ROSIE_AES256_KEY_BYTES],
+                                        uint32_t                 session_id,
+                                        uint64_t                *tx_seq_io,
+                                        const VwpScreenFrameMsg *f,
+                                        uint32_t                 chunk_size,
+                                        uint32_t                 fec_group,
+                                        uint32_t                 target_kbps,
+                                        uint32_t                 extra_parity) {
+    return rosie_udp_send_video_frame_profile(fd, peer, key, session_id, tx_seq_io, f,
+                                              chunk_size, fec_group, target_kbps, extra_parity,
+                                              NULL);
 }
 
 uint32_t rosie_udp_send_video_frame_ex(RosieSocket              fd,
