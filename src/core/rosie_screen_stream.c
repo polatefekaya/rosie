@@ -1,0 +1,356 @@
+/* Pure C17 Low-Latency Live Desktop Screen Streamer Core implementation. */
+#include "core/rosie_screen_stream.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+static uint64_t hash_tile_32x32(const uint8_t *rgba, int32_t w, int32_t h,
+                                int32_t tx, int32_t ty) {
+    int32_t x0 = tx * ROSIE_SSTREAM_TILE_PX;
+    int32_t y0 = ty * ROSIE_SSTREAM_TILE_PX;
+    int32_t x1 = x0 + ROSIE_SSTREAM_TILE_PX;
+    int32_t y1 = y0 + ROSIE_SSTREAM_TILE_PX;
+    if (x1 > w) x1 = w;
+    if (y1 > h) y1 = h;
+
+    /* Fast 64-bit word FNV-1a over RGBA pixels (2 pixels per multiply -> 2x faster, zero UB). */
+    uint64_t hval = 14695981039346656037ULL;
+    size_t stride = (size_t)w * 4u;
+    for (int32_t y = y0; y < y1; y++) {
+        const uint8_t *row = rgba + (size_t)y * stride + (size_t)x0 * 4u;
+        int32_t count = x1 - x0;
+        int32_t i = 0;
+        for (; i + 1 < count; i += 2) {
+            uint64_t pair = 0u;
+            memcpy(&pair, row, 8u);
+            hval ^= pair;
+            hval *= 1099511628211ULL;
+            row += 8;
+        }
+        if (i < count) {
+            uint32_t px = 0u;
+            memcpy(&px, row, 4u);
+            hval ^= (uint64_t)px;
+            hval *= 1099511628211ULL;
+        }
+    }
+    return hval;
+}
+
+void rosie_screen_calc_dims(int32_t src_w, int32_t src_h, uint16_t max_dim,
+                            int32_t *out_w, int32_t *out_h) {
+    if (!out_w || !out_h) return;
+    if (src_w <= 0 || src_h <= 0) {
+        *out_w = 0;
+        *out_h = 0;
+        return;
+    }
+    int32_t limit = (max_dim >= 320u && max_dim <= 2560u) ? (int32_t)max_dim : (int32_t)ROSIE_SSTREAM_DEFAULT_DIM;
+    int32_t dw = src_w;
+    int32_t dh = src_h;
+    if (src_w > limit || src_h > limit) {
+        if (src_w >= src_h) {
+            dw = limit;
+            dh = (int32_t)(((int64_t)src_h * (int64_t)limit + src_w / 2) / src_w);
+        } else {
+            dh = limit;
+            dw = (int32_t)(((int64_t)src_w * (int64_t)limit + src_h / 2) / src_h);
+        }
+    }
+    /* Round to even dimensions >= 16 for crisp 4:2:0 JPEG subsampling */
+    if (dw < 16) dw = (src_w < 16) ? src_w : 16;
+    if (dh < 16) dh = (src_h < 16) ? src_h : 16;
+    if (dw > 16) dw &= ~1;
+    if (dh > 16) dh &= ~1;
+    *out_w = dw;
+    *out_h = dh;
+}
+
+void rosie_screen_stream_init(RosieScreenStream *st, const RosieScreenEncoder *encoder_opt) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    st->encoder        = encoder_opt ? encoder_opt : rosie_screen_encoder_fast();
+    st->max_dim        = ROSIE_SSTREAM_DEFAULT_DIM;
+    st->target_fps     = ROSIE_SSTREAM_DEFAULT_FPS;
+    st->target_quality = ROSIE_SSTREAM_DEFAULT_QUAL;
+    st->active_quality = ROSIE_SSTREAM_DEFAULT_QUAL;
+    st->auto_quality   = true;
+    st->force_keyframe = true;
+    st->next_seq       = 1u;
+}
+
+void rosie_screen_stream_clear(RosieScreenStream *st) {
+    if (!st) return;
+    free(st->scaled_rgba);
+    free(st->tile_hashes);
+    free(st->patch_rgba);
+    memset(st, 0, sizeof(*st));
+}
+
+void rosie_screen_stream_configure(RosieScreenStream *st,
+                                   uint16_t           max_dim,
+                                   uint8_t            target_fps,
+                                   uint8_t            quality,
+                                   bool               auto_quality) {
+    if (!st) return;
+    if (max_dim >= 320u && max_dim <= 2560u && max_dim != st->max_dim) {
+        st->max_dim = max_dim;
+        st->force_keyframe = true;
+    }
+    if (target_fps >= 5u && target_fps <= 60u) {
+        st->target_fps = target_fps;
+    }
+    if (quality >= 25u && quality <= 92u) {
+        st->target_quality = quality;
+        st->active_quality = quality;
+    }
+    st->auto_quality = auto_quality;
+}
+
+void rosie_screen_stream_request_keyframe(RosieScreenStream *st) {
+    if (st) st->force_keyframe = true;
+}
+
+bool rosie_screen_stream_can_send(RosieScreenStream *st, uint64_t now_us) {
+    if (!st) return false;
+    uint8_t fps = st->target_fps ? st->target_fps : (uint8_t)ROSIE_SSTREAM_DEFAULT_FPS;
+    uint64_t min_interval_us = 1000000ULL / (uint64_t)fps;
+    if (st->last_sent_us > 0u && now_us >= st->last_sent_us &&
+        (now_us - st->last_sent_us) < min_interval_us) {
+        return false;
+    }
+
+    uint32_t in_flight = (st->last_sent_seq >= st->last_acked_seq)
+                       ? (st->last_sent_seq - st->last_acked_seq)
+                       : 0u;
+    if (in_flight >= ROSIE_SSTREAM_MAX_IN_FLIGHT) {
+        /* Stale-ACK recovery guard (500 ms): prevents permanent deadlock if a Wi-Fi ACK drops. */
+        if (st->last_sent_us > 0u && now_us >= st->last_sent_us &&
+            (now_us - st->last_sent_us) >= 500000ULL) {
+            st->last_acked_seq = st->last_sent_seq;
+            return true;
+        }
+        st->stats.frames_dropped_backpressure++;
+        return false;
+    }
+    return true;
+}
+
+void rosie_screen_stream_on_ack(RosieScreenStream *st, const VwpScreenAckMsg *ack, uint64_t now_us) {
+    if (!st || !ack) return;
+    if (ack->acked_seq > st->last_acked_seq && ack->acked_seq <= st->last_sent_seq) {
+        st->last_acked_seq = ack->acked_seq;
+    }
+    st->last_ack_us = now_us;
+
+    if (ack->flags & 1u) {
+        st->force_keyframe = true;
+    }
+
+    /* Update EWMA decode & RTT telemetry */
+    double dec = (double)ack->decode_us;
+    if (dec > 0.0) {
+        st->stats.ewma_decode_us = (st->stats.ewma_decode_us <= 0.0)
+                                 ? dec : (0.75 * st->stats.ewma_decode_us + 0.25 * dec);
+    }
+
+    uint64_t sent_t = st->sent_ts_ring[ack->acked_seq & 7u];
+    if (sent_t > 0u && now_us >= sent_t && (now_us - sent_t) < 2000000ULL) {
+        double rtt = (double)(now_us - sent_t);
+        st->stats.ewma_rtt_us = (st->stats.ewma_rtt_us <= 0.0)
+                              ? rtt : (0.60 * st->stats.ewma_rtt_us + 0.40 * rtt);
+
+        /* Smooth latency-driven adaptive quality (keeps glass-to-glass snappy on Wi-Fi) */
+        if (st->auto_quality) {
+            if (st->stats.ewma_rtt_us > 55000.0 && st->active_quality > 45u) {
+                uint8_t step = (st->stats.ewma_rtt_us > 100000.0) ? 8u : 4u;
+                st->active_quality = (st->active_quality > 45u + step) ? (uint8_t)(st->active_quality - step) : 45u;
+            } else if (st->stats.ewma_rtt_us < 30000.0 && st->active_quality < st->target_quality) {
+                uint8_t next_q = (uint8_t)(st->active_quality + 3u);
+                st->active_quality = next_q > st->target_quality ? st->target_quality : next_q;
+            }
+        }
+    }
+}
+
+RosieScreenFrameResult rosie_screen_stream_process(RosieScreenStream *st,
+                                                   const uint8_t     *src_rgba,
+                                                   int32_t            src_w,
+                                                   int32_t            src_h,
+                                                   int32_t            src_stride,
+                                                   int32_t            src_origin_x,
+                                                   int32_t            src_origin_y,
+                                                   bool               has_cursor,
+                                                   uint16_t           cursor_x_norm,
+                                                   uint16_t           cursor_y_norm,
+                                                   uint64_t           now_us,
+                                                   VwpScreenFrameMsg *frame_out) {
+    if (!st || !st->encoder || !st->encoder->encode_rgba || !src_rgba || !frame_out) {
+        return ROSIE_SFRAME_ERROR;
+    }
+    memset(frame_out, 0, sizeof(*frame_out));
+    if (src_w <= 0 || src_h <= 0 || src_stride < src_w * 4) return ROSIE_SFRAME_ERROR;
+
+    st->last_src_x = src_origin_x;
+    st->last_src_y = src_origin_y;
+    st->last_src_w = src_w;
+    st->last_src_h = src_h;
+
+    int32_t dw = 0, dh = 0;
+    rosie_screen_calc_dims(src_w, src_h, st->max_dim, &dw, &dh);
+    if (dw <= 0 || dh <= 0) return ROSIE_SFRAME_ERROR;
+
+    int32_t cols = (dw + ROSIE_SSTREAM_TILE_PX - 1) / ROSIE_SSTREAM_TILE_PX;
+    int32_t rows = (dh + ROSIE_SSTREAM_TILE_PX - 1) / ROSIE_SSTREAM_TILE_PX;
+    bool dims_changed = (dw != st->stream_w || dh != st->stream_h || !st->scaled_rgba || !st->tile_hashes);
+
+    if (dims_changed) {
+        uint8_t  *nb = (uint8_t *)malloc((size_t)dw * (size_t)dh * 4u);
+        uint64_t *nh = (uint64_t *)calloc((size_t)cols * (size_t)rows, sizeof(uint64_t));
+        if (!nb || !nh) {
+            free(nb);
+            free(nh);
+            return ROSIE_SFRAME_ERROR;
+        }
+        free(st->scaled_rgba);
+        free(st->tile_hashes);
+        st->scaled_rgba    = nb;
+        st->tile_hashes    = nh;
+        st->stream_w       = dw;
+        st->stream_h       = dh;
+        st->tile_cols      = cols;
+        st->tile_rows      = rows;
+        st->force_keyframe = true;
+    }
+
+    uint64_t t0 = (uint64_t)rosie_time_monotonic_us();
+    if (!rosie_rgba_downscale(src_rgba, src_w, src_h, src_stride, st->scaled_rgba, dw, dh)) {
+        return ROSIE_SFRAME_ERROR;
+    }
+
+    /* 32x32 tile FNV-1a diffing */
+    int32_t min_tx = cols, min_ty = rows, max_tx = -1, max_ty = -1;
+    int32_t dirty_tiles = 0;
+    for (int32_t ty = 0; ty < rows; ty++) {
+        for (int32_t tx = 0; tx < cols; tx++) {
+            uint64_t h = hash_tile_32x32(st->scaled_rgba, dw, dh, tx, ty);
+            size_t idx = (size_t)ty * (size_t)cols + (size_t)tx;
+            if (dims_changed || st->tile_hashes[idx] != h) {
+                st->tile_hashes[idx] = h;
+                dirty_tiles++;
+                if (tx < min_tx) min_tx = tx;
+                if (ty < min_ty) min_ty = ty;
+                if (tx > max_tx) max_tx = tx;
+                if (ty > max_ty) max_ty = ty;
+            }
+        }
+    }
+
+    if (dirty_tiles == 0 && !st->force_keyframe && st->stats.keyframes_sent > 0u) {
+        st->stats.frames_skipped_static++;
+        return ROSIE_SFRAME_UNCHANGED;
+    }
+
+    bool send_delta = false;
+    int32_t rx = 0, ry = 0, rw = dw, rh = dh;
+    if (!st->force_keyframe && st->stats.keyframes_sent > 0u && dirty_tiles > 0) {
+        rx = min_tx * ROSIE_SSTREAM_TILE_PX;
+        ry = min_ty * ROSIE_SSTREAM_TILE_PX;
+        int32_t rx1 = (max_tx + 1) * ROSIE_SSTREAM_TILE_PX;
+        int32_t ry1 = (max_ty + 1) * ROSIE_SSTREAM_TILE_PX;
+        if (rx1 > dw) rx1 = dw;
+        if (ry1 > dh) ry1 = dh;
+        rw = rx1 - rx;
+        rh = ry1 - ry;
+        uint64_t dirty_area  = (uint64_t)rw * (uint64_t)rh;
+        uint64_t stream_area = (uint64_t)dw * (uint64_t)dh;
+        if (dirty_area * 100ULL <= stream_area * 48ULL && rw >= 16 && rh >= 16) {
+            send_delta = true;
+        } else {
+            rx = 0; ry = 0; rw = dw; rh = dh;
+        }
+    }
+
+    const uint8_t *enc_ptr    = st->scaled_rgba;
+    int32_t        enc_stride = dw * 4;
+    if (send_delta) {
+        size_t need = (size_t)rw * (size_t)rh * 4u;
+        if (need > st->patch_cap) {
+            uint8_t *np = (uint8_t *)realloc(st->patch_rgba, need);
+            if (!np) return ROSIE_SFRAME_ERROR;
+            st->patch_rgba = np;
+            st->patch_cap  = need;
+        }
+        size_t src_s = (size_t)dw * 4u;
+        size_t dst_s = (size_t)rw * 4u;
+        for (int32_t y = 0; y < rh; y++) {
+            memcpy(st->patch_rgba + (size_t)y * dst_s,
+                   st->scaled_rgba + (size_t)(ry + y) * src_s + (size_t)rx * 4u,
+                   dst_s);
+        }
+        enc_ptr    = st->patch_rgba;
+        enc_stride = rw * 4;
+    }
+
+    uint8_t *encoded = NULL;
+    size_t   enc_len = 0u;
+    if (!st->encoder->encode_rgba(st->encoder->ctx, enc_ptr, rw, rh, enc_stride,
+                                  (int)st->active_quality, &encoded, &enc_len) ||
+        !encoded || enc_len == 0u || enc_len > VWP_MAX_FRAME_BYTES - 128u) {
+        free(encoded);
+        return ROSIE_SFRAME_ERROR;
+    }
+
+    uint64_t t1 = (uint64_t)rosie_time_monotonic_us();
+    uint32_t enc_us = (t1 >= t0) ? (uint32_t)(t1 - t0) : 0u;
+
+    uint32_t fseq = st->next_seq++;
+    st->last_sent_seq = fseq;
+    st->last_sent_us  = now_us;
+    st->sent_ts_ring[fseq & 7u] = now_us;
+    st->force_keyframe = false;
+
+    st->stats.frames_encoded++;
+    if (send_delta) st->stats.deltas_sent++;
+    else            st->stats.keyframes_sent++;
+    st->stats.total_bytes_sent += (uint64_t)enc_len;
+    st->stats.ewma_encode_us = (st->stats.ewma_encode_us <= 0.0)
+                             ? (double)enc_us
+                             : (0.75 * st->stats.ewma_encode_us + 0.25 * (double)enc_us);
+
+    frame_out->frame_seq     = fseq;
+    frame_out->flags         = (uint8_t)((send_delta ? VWP_SFRAME_FLAG_DELTA : VWP_SFRAME_FLAG_KEYFRAME) |
+                                         (has_cursor ? VWP_SFRAME_FLAG_HAS_CURSOR : 0u));
+    frame_out->codec         = st->encoder->codec_id;
+    frame_out->src_w         = (uint16_t)(src_w > 65535 ? 65535 : src_w);
+    frame_out->src_h         = (uint16_t)(src_h > 65535 ? 65535 : src_h);
+    frame_out->stream_w      = (uint16_t)dw;
+    frame_out->stream_h      = (uint16_t)dh;
+    frame_out->rect_x        = (uint16_t)rx;
+    frame_out->rect_y        = (uint16_t)ry;
+    frame_out->rect_w        = (uint16_t)rw;
+    frame_out->rect_h        = (uint16_t)rh;
+    frame_out->cursor_x      = cursor_x_norm > 10000u ? 10000u : cursor_x_norm;
+    frame_out->cursor_y      = cursor_y_norm > 10000u ? 10000u : cursor_y_norm;
+    frame_out->capture_ts_us = now_us;
+    frame_out->encode_us     = enc_us;
+    frame_out->data          = encoded;
+    frame_out->data_len      = (uint32_t)enc_len;
+
+    return send_delta ? ROSIE_SFRAME_DELTA : ROSIE_SFRAME_KEYFRAME;
+}
+
+int32_t rosie_remote_norm_to_px(uint16_t norm_0_10000, int32_t origin, int32_t span) {
+    if (span <= 1) return origin;
+    uint32_t n = norm_0_10000 > 10000u ? 10000u : (uint32_t)norm_0_10000;
+    int64_t off = ((int64_t)n * (int64_t)(span - 1) + 5000LL) / 10000LL;
+    return origin + (int32_t)off;
+}
+
+uint16_t rosie_remote_px_to_norm(int32_t px, int32_t origin, int32_t span) {
+    if (span <= 1) return 0u;
+    int64_t rel = (int64_t)px - (int64_t)origin;
+    if (rel <= 0) return 0u;
+    if (rel >= (int64_t)(span - 1)) return 10000u;
+    return (uint16_t)((rel * 10000LL + (span - 1) / 2) / (int64_t)(span - 1));
+}

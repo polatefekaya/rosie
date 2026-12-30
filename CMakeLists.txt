@@ -87,6 +87,8 @@ set(ROSIE_CORE_SRCS
     src/core/rosie_sqlite_stores.c
     src/core/rosie_embedder.c
     src/core/rosie_kg_extract.c
+    src/core/rosie_jpeg.c
+    src/core/rosie_screen_stream.c
     src/core/rosie_iot.c
     src/core/rosie_action_bus.c
     src/core/rosie_hub_model.c

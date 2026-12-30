@@ -342,7 +342,7 @@ bool vwp_encode_hello(VwpBuf *out, uint32_t seq, const VwpHelloMsg *m) {
            put_u8(out, m->status) &&
            put_u8(out, m->caps) &&
            put_u8(out, m->cleanup_mode) &&
-           put_u8(out, 0) &&
+           put_u8(out, m->ext_caps) &&
            put_str_u16(out, m->model) &&
            put_str_u8(out, m->primary_lang) &&
            put_str_u8(out, m->secondary_lang) &&
@@ -712,6 +712,93 @@ bool vwp_encode_vault_blob_resp(VwpBuf *out, uint32_t seq, const VwpVaultBlobRes
            (m->data_len == 0u || put_bytes(out, m->data, m->data_len));
 }
 
+void vwp_screen_frame_clear(VwpScreenFrameMsg *m) {
+    if (!m) return;
+    free(m->data);
+    m->data     = NULL;
+    m->data_len = 0u;
+}
+
+bool vwp_encode_screen_ctrl(VwpBuf *out, uint32_t seq, const VwpScreenCtrlMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_SCREEN_CTRL, 0, seq) &&
+           put_u8(out, m->op) &&
+           put_u8(out, m->target_fps) &&
+           put_u8(out, m->quality) &&
+           put_u8(out, m->flags) &&
+           put_u16(out, m->max_dim) &&
+           put_u64(out, m->win_id);
+}
+
+bool vwp_encode_screen_frame(VwpBuf *out, uint32_t seq, const VwpScreenFrameMsg *m) {
+    if (!m) return false;
+    if (m->data_len > 0u && !m->data) return false;
+    if (m->data_len > VWP_MAX_FRAME_BYTES - 128u) return false;
+    return put_header(out, VWP_MSG_SCREEN_FRAME, 0, seq) &&
+           put_u32(out, m->frame_seq) &&
+           put_u8(out, m->flags) &&
+           put_u8(out, m->codec) &&
+           put_u16(out, m->src_w) &&
+           put_u16(out, m->src_h) &&
+           put_u16(out, m->stream_w) &&
+           put_u16(out, m->stream_h) &&
+           put_u16(out, m->rect_x) &&
+           put_u16(out, m->rect_y) &&
+           put_u16(out, m->rect_w) &&
+           put_u16(out, m->rect_h) &&
+           put_u16(out, m->cursor_x) &&
+           put_u16(out, m->cursor_y) &&
+           put_u64(out, m->capture_ts_us) &&
+           put_u32(out, m->encode_us) &&
+           put_u32(out, m->data_len) &&
+           (m->data_len == 0u || put_bytes(out, m->data, m->data_len));
+}
+
+bool vwp_encode_screen_ack(VwpBuf *out, uint32_t seq, const VwpScreenAckMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_SCREEN_ACK, 0, seq) &&
+           put_u32(out, m->acked_seq) &&
+           put_u32(out, m->decode_us) &&
+           put_u8(out, m->suggested_fps) &&
+           put_u8(out, m->flags);
+}
+
+bool vwp_encode_remote_input(VwpBuf *out, uint32_t seq, const VwpRemoteInputMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_REMOTE_INPUT, 0, seq) &&
+           put_u32(out, m->req_id) &&
+           put_u8(out, m->kind) &&
+           put_u8(out, m->button) &&
+           put_u16(out, m->x_norm) &&
+           put_u16(out, m->y_norm) &&
+           put_u16(out, m->x2_norm) &&
+           put_u16(out, m->y2_norm) &&
+           put_u16(out, (uint16_t)m->dx) &&
+           put_u16(out, (uint16_t)m->dy) &&
+           put_u64(out, m->win_id) &&
+           put_str_u16(out, m->text);
+}
+
+bool vwp_encode_screen_windows(VwpBuf *out, uint32_t seq, const VwpScreenWindowsMsg *m) {
+    if (!m) return false;
+    uint16_t cnt = m->count > VWP_SCREEN_MAX_WINDOWS ? (uint16_t)VWP_SCREEN_MAX_WINDOWS : m->count;
+    if (!put_header(out, VWP_MSG_SCREEN_WINDOWS, 0, seq) || !put_u16(out, cnt)) return false;
+    for (uint16_t i = 0u; i < cnt; i++) {
+        const VwpScreenWindowItem *it = &m->items[i];
+        if (!put_u64(out, it->win_id) ||
+            !put_u8(out, it->focused ? 1u : 0u) ||
+            !put_u16(out, (uint16_t)it->x) ||
+            !put_u16(out, (uint16_t)it->y) ||
+            !put_u16(out, it->w) ||
+            !put_u16(out, it->h) ||
+            !put_str_u8(out, it->app_id) ||
+            !put_str_u8(out, it->title)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* ---------- Decoders ---------- */
 
 bool vwp_decode_auth(const uint8_t *payload, size_t len, VwpAuthMsg *out) {
@@ -726,11 +813,10 @@ bool vwp_decode_hello(const uint8_t *payload, size_t len, VwpHelloMsg *out) {
     if (!out || (!payload && len > 0)) return false;
     memset(out, 0, sizeof(*out));
     VwpReader r = { .p = payload, .pos = 0, .len = len };
-    uint8_t reserved = 0;
     return get_u8(&r, &out->status) &&
            get_u8(&r, &out->caps) &&
            get_u8(&r, &out->cleanup_mode) &&
-           get_u8(&r, &reserved) &&
+           get_u8(&r, &out->ext_caps) &&
            get_str_u16_fixed(&r, out->model, sizeof(out->model)) &&
            get_str_u8_fixed(&r, out->primary_lang, sizeof(out->primary_lang)) &&
            get_str_u8_fixed(&r, out->secondary_lang, sizeof(out->secondary_lang)) &&
@@ -1205,6 +1291,118 @@ bool vwp_decode_vault_blob_resp(const uint8_t *payload, size_t len, VwpVaultBlob
         }
         memcpy(out->data, r.p + r.pos, dlen);
         out->data_len = dlen;
+    }
+    return true;
+}
+
+bool vwp_decode_screen_ctrl(const uint8_t *payload, size_t len, VwpScreenCtrlMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    return get_u8(&r, &out->op) &&
+           get_u8(&r, &out->target_fps) &&
+           get_u8(&r, &out->quality) &&
+           get_u8(&r, &out->flags) &&
+           get_u16(&r, &out->max_dim) &&
+           get_u64(&r, &out->win_id);
+}
+
+bool vwp_decode_screen_frame(const uint8_t *payload, size_t len, VwpScreenFrameMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint32_t dlen = 0u;
+    if (!get_u32(&r, &out->frame_seq) ||
+        !get_u8(&r, &out->flags) ||
+        !get_u8(&r, &out->codec) ||
+        !get_u16(&r, &out->src_w) ||
+        !get_u16(&r, &out->src_h) ||
+        !get_u16(&r, &out->stream_w) ||
+        !get_u16(&r, &out->stream_h) ||
+        !get_u16(&r, &out->rect_x) ||
+        !get_u16(&r, &out->rect_y) ||
+        !get_u16(&r, &out->rect_w) ||
+        !get_u16(&r, &out->rect_h) ||
+        !get_u16(&r, &out->cursor_x) ||
+        !get_u16(&r, &out->cursor_y) ||
+        !get_u64(&r, &out->capture_ts_us) ||
+        !get_u32(&r, &out->encode_us) ||
+        !get_u32(&r, &dlen) ||
+        dlen > VWP_MAX_FRAME_BYTES - 128u ||
+        r.pos + (size_t)dlen > r.len) {
+        vwp_screen_frame_clear(out);
+        return false;
+    }
+    if (dlen > 0u) {
+        out->data = (uint8_t *)malloc(dlen);
+        if (!out->data) {
+            vwp_screen_frame_clear(out);
+            return false;
+        }
+        memcpy(out->data, r.p + r.pos, dlen);
+        out->data_len = dlen;
+    }
+    return true;
+}
+
+bool vwp_decode_screen_ack(const uint8_t *payload, size_t len, VwpScreenAckMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    return get_u32(&r, &out->acked_seq) &&
+           get_u32(&r, &out->decode_us) &&
+           get_u8(&r, &out->suggested_fps) &&
+           get_u8(&r, &out->flags);
+}
+
+bool vwp_decode_remote_input(const uint8_t *payload, size_t len, VwpRemoteInputMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint16_t dx_u = 0u, dy_u = 0u;
+    if (!get_u32(&r, &out->req_id) ||
+        !get_u8(&r, &out->kind) ||
+        !get_u8(&r, &out->button) ||
+        !get_u16(&r, &out->x_norm) ||
+        !get_u16(&r, &out->y_norm) ||
+        !get_u16(&r, &out->x2_norm) ||
+        !get_u16(&r, &out->y2_norm) ||
+        !get_u16(&r, &dx_u) ||
+        !get_u16(&r, &dy_u) ||
+        !get_u64(&r, &out->win_id) ||
+        !get_str_u16_fixed(&r, out->text, sizeof(out->text))) {
+        return false;
+    }
+    out->dx = (int16_t)dx_u;
+    out->dy = (int16_t)dy_u;
+    return true;
+}
+
+bool vwp_decode_screen_windows(const uint8_t *payload, size_t len, VwpScreenWindowsMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint16_t cnt = 0u;
+    if (!get_u16(&r, &cnt) || cnt > VWP_SCREEN_MAX_WINDOWS) return false;
+    out->count = cnt;
+    for (uint16_t i = 0u; i < cnt; i++) {
+        VwpScreenWindowItem *it = &out->items[i];
+        uint8_t foc = 0u;
+        uint16_t xu = 0u, yu = 0u;
+        if (!get_u64(&r, &it->win_id) ||
+            !get_u8(&r, &foc) ||
+            !get_u16(&r, &xu) ||
+            !get_u16(&r, &yu) ||
+            !get_u16(&r, &it->w) ||
+            !get_u16(&r, &it->h) ||
+            !get_str_u8_fixed(&r, it->app_id, sizeof(it->app_id)) ||
+            !get_str_u8_fixed(&r, it->title, sizeof(it->title))) {
+            memset(out, 0, sizeof(*out));
+            return false;
+        }
+        it->focused = (foc != 0u);
+        it->x = (int16_t)xu;
+        it->y = (int16_t)yu;
     }
     return true;
 }

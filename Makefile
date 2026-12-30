@@ -127,6 +127,10 @@ ifeq ($(shell pkg-config --exists opus && echo yes),yes)
   NET_CFLAGS += -DROSIE_HAS_OPUS=1 $(patsubst -I%,-isystem %,$(shell pkg-config --cflags opus))
   NET_LIBS   += $(shell pkg-config --libs opus)
 endif
+ifeq ($(shell pkg-config --exists libturbojpeg && echo yes),yes)
+  NET_CFLAGS += -DROSIE_HAS_TURBOJPEG=1 $(patsubst -I%,-isystem %,$(shell pkg-config --cflags libturbojpeg))
+  NET_LIBS   += $(shell pkg-config --libs libturbojpeg)
+endif
 EXTRA_CFLAGS += $(NET_CFLAGS)
 EXTRA_LIBS   += $(NET_LIBS)
 
@@ -246,6 +250,8 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_sqlite_stores.c \
              src/core/rosie_embedder.c \
              src/core/rosie_kg_extract.c \
+             src/core/rosie_jpeg.c \
+             src/core/rosie_screen_stream.c \
              src/core/rosie_iot.c \
              src/core/rosie_action_bus.c \
              src/core/rosie_http.c \
@@ -658,6 +664,8 @@ test: $(TP_LIB)
 	ASAN_OPTIONS=detect_leaks=1 ./build/rosie-unified-db-tests
 	$(CC) $(CORE_TEST_CFLAGS) tests/test_slice2_semantic.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-slice2-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
 	ASAN_OPTIONS=detect_leaks=1 ./build/rosie-slice2-tests
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_screen_stream.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-screen-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	ASAN_OPTIONS=detect_leaks=1 ./build/rosie-screen-tests
 	$(CC) $(TEST_CFLAGS) $(TEST_SRCS) $(TP_LIB) -o $(TEST_BIN) $(TEST_LIBS)
 	ASAN_OPTIONS=detect_leaks=0 ./$(TEST_BIN)
 
@@ -782,6 +790,7 @@ win32-check: $(TP_WIN_LIB)
 	$(MINGW_CC) $(WIN_CFLAGS) tests/test_vault_store.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_WIN_LIB) -o build/win32/rosie_vault_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
 	$(MINGW_CC) $(WIN_CFLAGS) tests/test_unified_db.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_WIN_LIB) -o build/win32/rosie_unified_db_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
 	$(MINGW_CC) $(WIN_CFLAGS) tests/test_slice2_semantic.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_WIN_LIB) -o build/win32/rosie_slice2_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
+	$(MINGW_CC) $(WIN_CFLAGS) tests/test_screen_stream.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_WIN_LIB) -o build/win32/rosie_screen_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_gpu.cpp -o build/win32/win_gpu.o
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_uia.cpp -o build/win32/win_uia.o
 	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o build/win32/win_uia.o $(TP_WIN_LIB) -o build/win32/rosie.exe $(WIN_LIBS)

@@ -1,0 +1,161 @@
+/* Pure C17 Low-Latency Live Desktop Screen Streamer Core (`src/core/rosie_screen_stream.{h,c}`).
+ *
+ * ZERO GLib / ZERO GTK / ZERO Wayland / ZERO Win32 GUI headers — compiles identically across
+ * Linux, Windows (MinGW), macOS, and ASan/UBSan unit tests.
+ *
+ * Key Low-Latency Engineering Features:
+ *   1. 32x32 tile FNV-1a delta diffing -> 0 bytes/sec when screen is static!
+ *   2. 16-px MCU-aligned tight dirty bounding-rect patch encoding (`VWP_SFRAME_FLAG_DELTA`)
+ *      when < 48% of the screen changed -> ~4-15 KB/frame and sub-millisecond encode/decode!
+ *   3. Credit-based sliding window (max 2 frames in flight, latest-frame-wins, stale-ACK
+ *      auto-recovery) so slow Wi-Fi never builds latency queues!
+ *   4. EWMA latency-driven adaptive JPEG quality (45..82) & dynamic FPS pacing!
+ *   5. Exact fixed-point `0..10000` normalized coordinate mapper for zero-drift remote input!
+ */
+#ifndef ROSIE_CORE_SCREEN_STREAM_H
+#define ROSIE_CORE_SCREEN_STREAM_H
+
+#include "core/rosie_base.h"
+#include "core/rosie_jpeg.h"
+#include "core/rosie_vwp.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ROSIE_SSTREAM_TILE_PX        32
+#define ROSIE_SSTREAM_MAX_IN_FLIGHT  2u
+#define ROSIE_SSTREAM_DEFAULT_DIM    1280u
+#define ROSIE_SSTREAM_DEFAULT_FPS    24u
+#define ROSIE_SSTREAM_DEFAULT_QUAL   72u
+
+typedef enum {
+    ROSIE_SFRAME_ERROR     = -1,
+    ROSIE_SFRAME_UNCHANGED = 0, /* 0 changed pixels -> emit nothing (0 bytes/sec!) */
+    ROSIE_SFRAME_KEYFRAME  = 1, /* Full scaled frame encoded */
+    ROSIE_SFRAME_DELTA     = 2  /* Tight dirty-rect patch encoded */
+} RosieScreenFrameResult;
+
+/* Platform-agnostic Live Screen Capture Vtable (Linux Wayland Retina/grim | Win32 BitBlt/DXGI). */
+typedef struct {
+    const char *name;
+    bool (*capture_rgba)(void     *ctx,
+                         uint64_t  win_id,
+                         uint8_t **rgba_out,     /* Caller frees with free() */
+                         int32_t  *w_out,
+                         int32_t  *h_out,
+                         int32_t  *stride_out,
+                         int32_t  *origin_x_out, /* Virtual desktop origin X */
+                         int32_t  *origin_y_out, /* Virtual desktop origin Y */
+                         bool     *has_cursor_out,
+                         uint16_t *cursor_x_norm_out,
+                         uint16_t *cursor_y_norm_out);
+    bool (*list_windows)(void *ctx, VwpScreenWindowsMsg *out);
+    void *ctx;
+} RosieScreenCaptureBackend;
+
+typedef struct {
+    uint64_t frames_encoded;
+    uint64_t keyframes_sent;
+    uint64_t deltas_sent;
+    uint64_t frames_skipped_static;
+    uint64_t frames_dropped_backpressure;
+    uint64_t total_bytes_sent;
+    double   ewma_encode_us;
+    double   ewma_decode_us;
+    double   ewma_rtt_us;
+} RosieScreenStreamStats;
+
+typedef struct {
+    const RosieScreenEncoder *encoder;
+    uint16_t max_dim;        /* target longest edge in px (640..1920) */
+    uint8_t  target_fps;     /* requested ceiling FPS (5..60) */
+    uint8_t  target_quality; /* requested ceiling JPEG quality (35..90) */
+    uint8_t  active_quality; /* live EWMA-adapted quality */
+    bool     auto_quality;
+    bool     force_keyframe;
+
+    /* Last scaled frame state for 32x32 tile delta diffing */
+    uint8_t  *scaled_rgba;
+    int32_t   stream_w;
+    int32_t   stream_h;
+    uint64_t *tile_hashes;
+    int32_t   tile_cols;
+    int32_t   tile_rows;
+
+    /* Scratch buffer for dirty patch extraction (reused across frames -> 0 per-frame churn!) */
+    uint8_t  *patch_rgba;
+    size_t    patch_cap;
+
+    /* Credit-based latest-frame-wins pacing state */
+    uint32_t next_seq;
+    uint32_t last_sent_seq;
+    uint32_t last_acked_seq;
+    uint64_t last_sent_us;
+    uint64_t last_ack_us;
+    uint64_t sent_ts_ring[8]; /* monotonic send time per (seq & 7) for exact RTT */
+
+    /* Last source capture geometry (used for exact remote-input coordinate mapping!) */
+    int32_t  last_src_x;
+    int32_t  last_src_y;
+    int32_t  last_src_w;
+    int32_t  last_src_h;
+
+    RosieScreenStreamStats stats;
+} RosieScreenStream;
+
+/* Initialize streamer (`encoder_opt == NULL` uses `rosie_screen_encoder_fast()`). */
+void rosie_screen_stream_init(RosieScreenStream *st, const RosieScreenEncoder *encoder_opt);
+void rosie_screen_stream_clear(RosieScreenStream *st);
+
+/* Apply client `VWP_MSG_SCREEN_CTRL` configuration (resets keyframe if max_dim changed). */
+void rosie_screen_stream_configure(RosieScreenStream *st,
+                                   uint16_t           max_dim,
+                                   uint8_t            target_fps,
+                                   uint8_t            quality,
+                                   bool               auto_quality);
+
+/* Request immediate keyframe on next encode (e.g. client reconnect / window switch). */
+void rosie_screen_stream_request_keyframe(RosieScreenStream *st);
+
+/* Credit & FPS pacing check: returns true iff sliding window has open credit AND min frame interval passed. */
+bool rosie_screen_stream_can_send(RosieScreenStream *st, uint64_t now_us);
+
+/* Process client `VWP_MSG_SCREEN_ACK`: advances credit window & adapts JPEG quality via EWMA latency. */
+void rosie_screen_stream_on_ack(RosieScreenStream *st, const VwpScreenAckMsg *ack, uint64_t now_us);
+
+/* Compute even-aligned scaled stream dimensions fitting within `max_dim`. */
+void rosie_screen_calc_dims(int32_t src_w, int32_t src_h, uint16_t max_dim,
+                            int32_t *out_w, int32_t *out_h);
+
+/* Process one raw RGBA capture frame -> downscale -> 32x32 tile diff -> Keyframe or Delta JPEG.
+ * On `ROSIE_SFRAME_KEYFRAME` or `ROSIE_SFRAME_DELTA`, `frame_out->data` is malloc'd (free via
+ * `vwp_screen_frame_clear(frame_out)`). On `ROSIE_SFRAME_UNCHANGED`, zero bytes are allocated. */
+RosieScreenFrameResult rosie_screen_stream_process(RosieScreenStream *st,
+                                                   const uint8_t     *src_rgba,
+                                                   int32_t            src_w,
+                                                   int32_t            src_h,
+                                                   int32_t            src_stride,
+                                                   int32_t            src_origin_x,
+                                                   int32_t            src_origin_y,
+                                                   bool               has_cursor,
+                                                   uint16_t           cursor_x_norm,
+                                                   uint16_t           cursor_y_norm,
+                                                   uint64_t           now_us,
+                                                   VwpScreenFrameMsg *frame_out);
+
+/* Exact fixed-point coordinate conversion (`0..10000` -> `[origin, origin + span - 1]`). */
+int32_t rosie_remote_norm_to_px(uint16_t norm_0_10000, int32_t origin, int32_t span);
+
+/* Convert a desktop pixel coordinate back to `0..10000` normalized fixed-point. */
+uint16_t rosie_remote_px_to_norm(int32_t px, int32_t origin, int32_t span);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ROSIE_CORE_SCREEN_STREAM_H */

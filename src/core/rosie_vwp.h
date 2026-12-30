@@ -49,6 +49,10 @@ typedef enum {
 #define VWP_CAP_AGENT (1u << 6)
 #define VWP_CAP_CHAT  (1u << 7)
 
+/* Extended capability bitmask in HELLO.ext_caps (byte 3, backward-compatible with VWP1.2) */
+#define VWP_EXT_CAP_SCREEN       (1u << 0) /* Low-latency live desktop screen streaming */
+#define VWP_EXT_CAP_REMOTE_INPUT (1u << 1) /* Direct normalized remote pointer/keyboard control */
+
 /* Milestone 66: VWP1.2 Hybrid PQ-E2EE wire sizes (matches rosie_pqc.h) */
 #define VWP_PQ_PK_BYTES      1216u /* X25519 (32) + ML-KEM-768 ek (1184) */
 #define VWP_PQ_CT_BYTES      1120u /* X25519 (32) + ML-KEM-768 ct (1088) */
@@ -112,7 +116,46 @@ typedef enum {
     /* Slice 1: Server-Centric Drop-Vault Binary Chunked Transfer (0 base64 overhead!) */
     VWP_MSG_VAULT_BLOB_REQ  = 0x23,
     VWP_MSG_VAULT_BLOB_RESP = 0x24,
+    /* Slice 4: Low-Latency Live Desktop Screen Sharing & Direct Remote Input (VWP1.3) */
+    VWP_MSG_SCREEN_CTRL     = 0x25,
+    VWP_MSG_SCREEN_FRAME    = 0x26,
+    VWP_MSG_SCREEN_ACK      = 0x27,
+    VWP_MSG_REMOTE_INPUT    = 0x28,
+    VWP_MSG_SCREEN_WINDOWS  = 0x29,
 } VwpMsgType;
+
+typedef enum {
+    VWP_SCTRL_START         = 1,
+    VWP_SCTRL_STOP          = 2,
+    VWP_SCTRL_KEYFRAME      = 3,
+    VWP_SCTRL_CONFIG        = 4,
+    VWP_SCTRL_LIST_WINDOWS  = 5,
+    VWP_SCTRL_SELECT_WINDOW = 6,
+} VwpScreenCtrlOp;
+
+#define VWP_SFRAME_FLAG_KEYFRAME     (1u << 0)
+#define VWP_SFRAME_FLAG_DELTA        (1u << 1)
+#define VWP_SFRAME_FLAG_HAS_CURSOR   (1u << 2)
+#define VWP_SFRAME_FLAG_PRIVACY_MASK (1u << 3)
+
+typedef enum {
+    VWP_SCODEC_JPEG = 1,
+} VwpScreenCodec;
+
+typedef enum {
+    VWP_RINPUT_MOVE        = 1,
+    VWP_RINPUT_CLICK       = 2,
+    VWP_RINPUT_DBLCLICK    = 3,
+    VWP_RINPUT_RIGHTCLICK  = 4,
+    VWP_RINPUT_DRAG        = 5,
+    VWP_RINPUT_SCROLL      = 6,
+    VWP_RINPUT_TYPE_UTF8   = 7,
+    VWP_RINPUT_KEY_COMBO   = 8,
+    VWP_RINPUT_FOCUS_WIN   = 9,
+    VWP_RINPUT_RELEASE_ALL = 10,
+} VwpRemoteInputKind;
+
+#define VWP_SCREEN_MAX_WINDOWS 32u
 
 typedef enum {
     VWP_VBLOB_PUT_INIT   = 1,
@@ -193,6 +236,7 @@ typedef struct {
     uint8_t status;         /* VwpAuthStatus */
     uint8_t caps;           /* VWP_CAP_* */
     uint8_t cleanup_mode;   /* RosieCleanupMode */
+    uint8_t ext_caps;       /* VWP_EXT_CAP_* (byte 3, 0 on legacy VWP1.2 peers) */
     char    model[64];
     char    primary_lang[16];
     char    secondary_lang[16];
@@ -432,7 +476,76 @@ typedef struct {
     uint32_t data_len;
 } VwpVaultBlobRespMsg;
 
+/* ---------- Slice 4 (VWP1.3): Low-Latency Screen Stream & Direct Remote Input ---------- */
+
+typedef struct {
+    uint8_t  op;            /* VwpScreenCtrlOp */
+    uint8_t  target_fps;    /* 1..60 (0 = server default) */
+    uint8_t  quality;       /* 10..95 (0 = auto) */
+    uint8_t  flags;         /* bit0: auto_quality, bit1: include_cursor */
+    uint16_t max_dim;       /* max stream edge in px (e.g. 960, 1280, 1440; 0 = default 1280) */
+    uint64_t win_id;        /* 0 = full primary display, >0 = specific toplevel window */
+} VwpScreenCtrlMsg;
+
+typedef struct {
+    uint32_t frame_seq;     /* monotonic stream frame sequence */
+    uint8_t  flags;         /* VWP_SFRAME_FLAG_* */
+    uint8_t  codec;         /* VwpScreenCodec */
+    uint16_t src_w;         /* desktop/window source width in px */
+    uint16_t src_h;         /* desktop/window source height in px */
+    uint16_t stream_w;      /* scaled stream width in px */
+    uint16_t stream_h;      /* scaled stream height in px */
+    uint16_t rect_x;        /* dirty patch X inside stream_w (0 for keyframe) */
+    uint16_t rect_y;        /* dirty patch Y inside stream_h (0 for keyframe) */
+    uint16_t rect_w;        /* dirty patch width (stream_w for keyframe) */
+    uint16_t rect_h;        /* dirty patch height (stream_h for keyframe) */
+    uint16_t cursor_x;      /* normalized cursor X (0..10000) */
+    uint16_t cursor_y;      /* normalized cursor Y (0..10000) */
+    uint64_t capture_ts_us; /* server monotonic capture timestamp (us) */
+    uint32_t encode_us;     /* server encode time (us) for client telemetry */
+    uint8_t *data;          /* heap-allocated encoded bytes (freed by vwp_screen_frame_clear) */
+    uint32_t data_len;
+} VwpScreenFrameMsg;
+
+typedef struct {
+    uint32_t acked_seq;     /* last decoded frame_seq */
+    uint32_t decode_us;     /* client decode+composite time (us) */
+    uint8_t  suggested_fps; /* optional client pacing hint (0 = unchanged) */
+    uint8_t  flags;         /* bit0: request_keyframe */
+} VwpScreenAckMsg;
+
+typedef struct {
+    uint32_t req_id;
+    uint8_t  kind;          /* VwpRemoteInputKind */
+    uint8_t  button;        /* 1=left, 2=middle, 3=right */
+    uint16_t x_norm;        /* 0..10000 normalized X */
+    uint16_t y_norm;        /* 0..10000 normalized Y */
+    uint16_t x2_norm;       /* 0..10000 drag end X */
+    uint16_t y2_norm;       /* 0..10000 drag end Y */
+    int16_t  dx;            /* scroll delta X or relative cursor dx */
+    int16_t  dy;            /* scroll delta Y or relative cursor dy */
+    uint64_t win_id;        /* target window ID (0 = active capture target / desktop) */
+    char     text[256];     /* UTF-8 text (TYPE_UTF8) or combo (KEY_COMBO e.g. "Ctrl+C") */
+} VwpRemoteInputMsg;
+
+typedef struct {
+    uint64_t win_id;
+    bool     focused;
+    int16_t  x;
+    int16_t  y;
+    uint16_t w;
+    uint16_t h;
+    char     app_id[64];
+    char     title[128];
+} VwpScreenWindowItem;
+
+typedef struct {
+    uint16_t            count;
+    VwpScreenWindowItem items[VWP_SCREEN_MAX_WINDOWS];
+} VwpScreenWindowsMsg;
+
 /* Clear heap fields of decoded messages */
+void vwp_screen_frame_clear(VwpScreenFrameMsg *m);
 void vwp_start_clear(VwpStartMsg *m);
 void vwp_preview_clear(VwpPreviewMsg *m);
 void vwp_final_clear(VwpFinalMsg *m);
@@ -493,6 +606,11 @@ bool vwp_encode_vault_query(VwpBuf *out, uint32_t seq, const VwpVaultQueryMsg *m
 bool vwp_encode_vault_resp(VwpBuf *out, uint32_t seq, const VwpVaultRespMsg *m);
 bool vwp_encode_vault_blob_req(VwpBuf *out, uint32_t seq, const VwpVaultBlobReqMsg *m);
 bool vwp_encode_vault_blob_resp(VwpBuf *out, uint32_t seq, const VwpVaultBlobRespMsg *m);
+bool vwp_encode_screen_ctrl(VwpBuf *out, uint32_t seq, const VwpScreenCtrlMsg *m);
+bool vwp_encode_screen_frame(VwpBuf *out, uint32_t seq, const VwpScreenFrameMsg *m);
+bool vwp_encode_screen_ack(VwpBuf *out, uint32_t seq, const VwpScreenAckMsg *m);
+bool vwp_encode_remote_input(VwpBuf *out, uint32_t seq, const VwpRemoteInputMsg *m);
+bool vwp_encode_screen_windows(VwpBuf *out, uint32_t seq, const VwpScreenWindowsMsg *m);
 
 /* ---------- Decoders (accept payload after 8-byte header, or full frame for FINAL) ---------- */
 bool vwp_decode_auth(const uint8_t *payload, size_t len, VwpAuthMsg *out);
@@ -527,6 +645,11 @@ bool vwp_decode_vault_query(const uint8_t *payload, size_t len, VwpVaultQueryMsg
 bool vwp_decode_vault_resp(const uint8_t *payload, size_t len, VwpVaultRespMsg *out);
 bool vwp_decode_vault_blob_req(const uint8_t *payload, size_t len, VwpVaultBlobReqMsg *out);
 bool vwp_decode_vault_blob_resp(const uint8_t *payload, size_t len, VwpVaultBlobRespMsg *out);
+bool vwp_decode_screen_ctrl(const uint8_t *payload, size_t len, VwpScreenCtrlMsg *out);
+bool vwp_decode_screen_frame(const uint8_t *payload, size_t len, VwpScreenFrameMsg *out);
+bool vwp_decode_screen_ack(const uint8_t *payload, size_t len, VwpScreenAckMsg *out);
+bool vwp_decode_remote_input(const uint8_t *payload, size_t len, VwpRemoteInputMsg *out);
+bool vwp_decode_screen_windows(const uint8_t *payload, size_t len, VwpScreenWindowsMsg *out);
 
 #ifdef __cplusplus
 }
