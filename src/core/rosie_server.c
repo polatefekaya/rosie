@@ -2618,6 +2618,12 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                         if (!cli->screen_active) {
                             cli->screen_active = true;
                             atomic_fetch_add(&srv->screen_subs, 1);
+                            if (!srv->hooks.transcribe_audio) {
+                                fprintf(stderr, "rosie: live screen stream started (%s, win=%llu, %upx @ %ufps)\n",
+                                        cli->peer_ip, (unsigned long long)sc.win_id,
+                                        (unsigned)sc.max_dim, (unsigned)sc.target_fps);
+                                fflush(stderr);
+                            }
                         }
                     }
                 } else if (sc.op == (uint8_t)VWP_SCTRL_KEYFRAME) {

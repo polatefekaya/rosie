@@ -3477,7 +3477,6 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
         } else {
             hud_sync_wake_listener(h);
         }
-        hud_sync_network_server(h);
 
         /* Initialize Milestone 12 Local Meeting Engine + Ambient Corner HUD + Call Auto-Nudge */
         h->meeting     = vox_meeting_engine_new(&h->cfg, &h->paths);
@@ -3513,6 +3512,7 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
         rosie_linux_agent_set_meeting_host(h->agent, hud_meeting_is_active_fn, hud_meeting_voice_action_cb, h);
         rosie_linux_agent_set_meeting_companion_cb(h->agent, hud_meeting_snap_json_cb, hud_meeting_companion_op_cb, h);
         hud_sync_agent_live_flags(h);
+        hud_sync_network_server(h);
         hud_sync_remote_client(h);
     }
 }

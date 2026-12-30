@@ -123,6 +123,8 @@ struct RosieLinuxAgent {
     RosieCuRetina              *stream_retina;
     bool                        stream_retina_tried;
     uint64_t                    stream_bound_win;
+    int32_t                     stream_last_w;
+    int32_t                     stream_last_h;
     RosieScreenCaptureBackend   stream_cap_be;
     RosieCuTileEngine           tiles;
     bool                        tiles_inited;
@@ -8111,17 +8113,25 @@ static bool linux_stream_capture_rgba(void     *ctx,
     }
 
     bool got = false;
+    bool retina_ok = false;
     if (la->stream_retina && rbe && rbe->acquire_tiles && rbe->read_roi_rgba) {
+        bool just_bound = false;
         if (la->stream_bound_win != win_id && rbe->bind_target) {
             if (rbe->bind_target(la->stream_retina, win_id)) {
                 la->stream_bound_win = win_id;
+                la->stream_last_w = 0;
+                la->stream_last_h = 0;
+                just_bound = true;
             }
         }
         RosieCuFrameMeta meta;
         memset(&meta, 0, sizeof(meta));
-        static RosieCuTileHash s_tiles[8192];
-        if (rbe->acquire_tiles(la->stream_retina, 45u, &meta, s_tiles, 8192u) &&
+        static RosieCuTileHash s_tiles[16384];
+        uint32_t wait_ms = (just_bound || la->stream_last_w <= 0) ? 220u : 55u;
+        if (rbe->acquire_tiles(la->stream_retina, wait_ms, &meta, s_tiles, 16384u) &&
             meta.width > 0 && meta.height > 0) {
+            la->stream_last_w = meta.width;
+            la->stream_last_h = meta.height;
             RosieCuRect full = { 0, 0, meta.width, meta.height };
             RosieCuRoiImage roi;
             memset(&roi, 0, sizeof(roi));
@@ -8131,13 +8141,29 @@ static bool linux_stream_capture_rgba(void     *ctx,
                 *h_out      = roi.height;
                 *stride_out = roi.stride;
                 got = true;
+                retina_ok = true;
+            }
+        } else if (la->stream_last_w > 0 && la->stream_last_h > 0) {
+            /* Static Wayland desktop (no compositor damage within wait_ms): return cached
+             * RGBA frame instantly so we NEVER spawn grim on idle screens AND still satisfy
+             * on-demand keyframe requests immediately! */
+            RosieCuRect full = { 0, 0, la->stream_last_w, la->stream_last_h };
+            RosieCuRoiImage roi;
+            memset(&roi, 0, sizeof(roi));
+            if (rbe->read_roi_rgba(la->stream_retina, full, &roi) && roi.rgba) {
+                *rgba_out   = roi.rgba;
+                *w_out      = roi.width;
+                *h_out      = roi.height;
+                *stride_out = roi.stride;
+                got = true;
+                retina_ok = true;
             }
         }
     }
     pthread_mutex_unlock(&la->stream_cap_mu);
 
-    /* Fallback for X11 or Wayland compositors without ext-image-copy-capture-v1 */
-    if (!got) {
+    /* Fallback ONLY for X11 or Wayland compositors without ext-image-copy-capture-v1 */
+    if (!got && !retina_ok) {
         const RosieScreenBackend *sbe = rosie_screen_backend();
         if (sbe && sbe->capture_active_window) {
             RosieScreenImage simg;
