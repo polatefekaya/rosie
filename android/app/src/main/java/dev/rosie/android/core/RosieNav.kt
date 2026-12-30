@@ -6,7 +6,7 @@ package dev.rosie.android.core
  * Pure Kotlin (ZERO Android imports) so the exact same route graph, back-stack semantics,
  * and deep-navigation rules translate 1:1 to SwiftUI when building the iOS companion.
  */
-enum class DesktopTab { AGENT, LAPEL_MIC }
+enum class DesktopTab { LIVE_SCREEN, AGENT, LAPEL_MIC }
 
 enum class MeetingTab { LIVE, VAULT, TASKS }
 
@@ -21,7 +21,7 @@ sealed class RosieRoute {
     data object VoiceLive : RosieRoute()
 
     // Focused Workspace Screens (opened from Slide-Over Drawer)
-    data class DesktopControl(val initialTab: DesktopTab = DesktopTab.AGENT) : RosieRoute()
+    data class DesktopControl(val initialTab: DesktopTab = DesktopTab.LIVE_SCREEN) : RosieRoute()
     data class Meetings(val initialTab: MeetingTab = MeetingTab.LIVE) : RosieRoute()
     data class MeetingDetail(val meetingId: String) : RosieRoute()
     data object Workflows : RosieRoute()

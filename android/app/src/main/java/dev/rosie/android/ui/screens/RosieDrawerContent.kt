@@ -204,13 +204,18 @@ fun RosieDrawerContent(
                             label = "Desktop Control",
                             dotColor = when {
                                 state.pendingApproval != null -> c.amber
-                                state.isAgentActive -> c.sage
+                                state.isScreenStreaming || state.isAgentActive -> c.sage
                                 else -> null
                             },
                             active = state.nav.current is RosieRoute.DesktopControl,
                             onClick = {
                                 onCloseDrawer()
-                                controller.openWorkspace(RosieRoute.DesktopControl(DesktopTab.AGENT))
+                                val targetTab = if (state.pendingApproval != null || state.isAgentActive) {
+                                    DesktopTab.AGENT
+                                } else {
+                                    DesktopTab.LIVE_SCREEN
+                                }
+                                controller.openWorkspace(RosieRoute.DesktopControl(targetTab))
                             },
                         )
                         DrawerWorkspaceItem(

@@ -1,11 +1,13 @@
 package dev.rosie.android.ui.screens
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +30,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,8 +39,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import dev.rosie.android.core.DesktopTab
 import dev.rosie.android.core.RosieIconId
 import dev.rosie.android.core.RosieRoute
@@ -46,7 +55,10 @@ import dev.rosie.android.net.VwpProtocol
 import dev.rosie.android.ui.RosieAppController
 import dev.rosie.android.ui.RosieSessionHub
 import dev.rosie.android.ui.RosieUiState
+import dev.rosie.android.ui.components.LiveScreenMiniPip
+import dev.rosie.android.ui.components.LiveScreenWorkspace
 import dev.rosie.android.ui.components.RosieBadge
+import dev.rosie.android.ui.components.RosieChip
 import dev.rosie.android.ui.components.RosieGroupedSection
 import dev.rosie.android.ui.components.RosieIconCircleButton
 import dev.rosie.android.ui.components.RosieMascotHost
@@ -62,10 +74,22 @@ import dev.rosie.android.ui.theme.RosieDimens
 import dev.rosie.android.ui.theme.RosieIcon
 import dev.rosie.android.ui.theme.RosieType
 
+private val AGENT_QUICK_PROMPTS = listOf(
+    "Summarize the active window",
+    "Organize my open browser tabs",
+    "Check terminal output for errors",
+)
+
 /**
- * Focused Desktop Control workspace:
- *  - `Agent` tab: live desktop agent telemetry, Tier-2 approval review, Pause/Resume/Stop, and Run/Steer prompt
- *  - `Lapel Mic` tab: explicit opt-in wireless dictation straight into the active desktop window (`VWP_FLAG_DESKTOP_MIC`)
+ * Unified Next-Gen Desktop Control Workspace:
+ *  - `Live Screen` tab: low-latency VWP1.3 live desktop monitor with Direct Touch, Trackpad,
+ *    Pinch-to-Zoom, Window Picker, Shortcut Strip, Remote Keyboard, and Immersive Fullscreen.
+ *  - `Agent` tab: autonomous desktop agent with toggleable Live PiP watch mode, real-time Step
+ *    Activity Feed, Tier-2 approval review, Pause/Resume/Stop, and text/voice Run & Steer.
+ *  - `Lapel Mic` tab: explicit opt-in wireless dictation straight into the active desktop window.
+ *
+ * Strictly 0% idle desktop CPU: live screen streaming automatically stops the instant you leave
+ * Live Screen / PiP or background the app.
  */
 @Composable
 fun DesktopControlScreen(
@@ -77,7 +101,39 @@ fun DesktopControlScreen(
     onRequestMicAndRun: (() -> Unit) -> Unit,
 ) {
     val c = LocalRosieColors.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
     var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
+    var agentPipEnabled by rememberSaveable { mutableStateOf(false) }
+    var appInForeground by remember { mutableStateOf(true) }
+
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> appInForeground = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> appInForeground = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
+    val shouldStream = isScreenActive && appInForeground && state.connected &&
+        (tab == DesktopTab.LIVE_SCREEN || (tab == DesktopTab.AGENT && agentPipEnabled))
+
+    DisposableEffect(shouldStream, state.connected) {
+        if (shouldStream) {
+            controller.hub.startScreenStream()
+        } else {
+            controller.hub.stopScreenStream()
+        }
+        onDispose {
+            controller.hub.stopScreenStream()
+        }
+    }
+
+    val maxContentWidth = if (tab == DesktopTab.LIVE_SCREEN) 1180.dp else RosieDimens.MaxReadingWidth
 
     Column(
         modifier = Modifier
@@ -108,34 +164,56 @@ fun DesktopControlScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 RosieSegmentedPill(
-                    labels = listOf("Agent", "Lapel Mic"),
-                    selectedIndex = if (tab == DesktopTab.LAPEL_MIC) 1 else 0,
-                    onSelect = { tab = if (it == 1) DesktopTab.LAPEL_MIC else DesktopTab.AGENT },
+                    labels = listOf("Live Screen", "Agent", "Lapel Mic"),
+                    selectedIndex = when (tab) {
+                        DesktopTab.LIVE_SCREEN -> 0
+                        DesktopTab.AGENT -> 1
+                        DesktopTab.LAPEL_MIC -> 2
+                    },
+                    onSelect = { idx ->
+                        tab = when (idx) {
+                            0 -> DesktopTab.LIVE_SCREEN
+                            1 -> DesktopTab.AGENT
+                            else -> DesktopTab.LAPEL_MIC
+                        }
+                    },
                     fillWidth = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
 
-        RosieResponsiveFrame(maxWidth = RosieDimens.MaxReadingWidth, modifier = Modifier.weight(1f)) {
+        RosieResponsiveFrame(maxWidth = maxContentWidth, modifier = Modifier.weight(1f)) {
             val reduceMotion = LocalRosieReduceMotion.current
             AnimatedContent(
                 targetState = tab,
                 transitionSpec = {
                     val dur = if (reduceMotion) 70 else 190
-                    fadeIn(tween(dur)) togetherWith fadeOut(tween(dur - 30))
+                    fadeIn(tween(dur)) togetherWith fadeOut(tween((dur - 30).coerceAtLeast(40)))
                 },
                 label = "desktopTab",
             ) { activeTab ->
-                if (activeTab == DesktopTab.AGENT) {
-                    AgentControlBody(
+                when (activeTab) {
+                    DesktopTab.LIVE_SCREEN -> LiveScreenWorkspace(
+                        state = state,
+                        controller = controller,
+                        isScreenActive = isScreenActive && appInForeground,
+                        onRequestMicAndRun = onRequestMicAndRun,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+
+                    DesktopTab.AGENT -> AgentControlBody(
                         state = state,
                         controller = controller,
                         isScreenActive = isScreenActive,
+                        pipEnabled = agentPipEnabled,
+                        onTogglePip = { agentPipEnabled = !agentPipEnabled },
+                        onExpandLive = { tab = DesktopTab.LIVE_SCREEN },
+                        onRequestMicAndRun = onRequestMicAndRun,
                         modifier = Modifier.fillMaxSize(),
                     )
-                } else {
-                    LapelMicBody(
+
+                    DesktopTab.LAPEL_MIC -> LapelMicBody(
                         state = state,
                         controller = controller,
                         isScreenActive = isScreenActive,
@@ -153,6 +231,10 @@ private fun AgentControlBody(
     state: RosieUiState,
     controller: RosieAppController,
     isScreenActive: Boolean,
+    pipEnabled: Boolean,
+    onTogglePip: () -> Unit,
+    onExpandLive: () -> Unit,
+    onRequestMicAndRun: (() -> Unit) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val c = LocalRosieColors.current
@@ -184,8 +266,17 @@ private fun AgentControlBody(
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = RosieDimens.Gutter, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            // Optional Live PiP Monitor so you can watch Rosie work in real time
+            AnimatedVisibility(visible = pipEnabled && state.connected) {
+                LiveScreenMiniPip(
+                    compositor = controller.hub.screenCompositor,
+                    rttMs = state.rttMs,
+                    onExpand = onExpandLive,
+                )
+            }
+
             // Live Agent Status Card
             RosieGroupedSection {
                 Column(
@@ -194,18 +285,20 @@ private fun AgentControlBody(
                         .padding(18.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    RosieMascotHost(
-                        state = agentMascotState,
-                        paletteName = state.cfg.palette,
-                        personality = state.cfg.mascotPersonality,
-                        colorMode = state.cfg.mascotColorMode,
-                        privacyHalo = if (state.pendingApproval != null) VwpProtocol.HALO_APPROVAL else state.privacyHalo,
-                        drawHalo = false,
-                        radiusFraction = 0.41f,
-                        active = isScreenActive,
-                        modifier = Modifier.size(86.dp),
-                    )
-                    Spacer(Modifier.height(10.dp))
+                    if (!pipEnabled) {
+                        RosieMascotHost(
+                            state = agentMascotState,
+                            paletteName = state.cfg.palette,
+                            personality = state.cfg.mascotPersonality,
+                            colorMode = state.cfg.mascotColorMode,
+                            privacyHalo = if (state.pendingApproval != null) VwpProtocol.HALO_APPROVAL else state.privacyHalo,
+                            drawHalo = false,
+                            radiusFraction = 0.41f,
+                            active = isScreenActive,
+                            modifier = Modifier.size(84.dp),
+                        )
+                        Spacer(Modifier.height(10.dp))
+                    }
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -238,16 +331,27 @@ private fun AgentControlBody(
                     } else if (!state.isAgentActive) {
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "Describe a desktop or browser task below to start Rosie.",
+                            text = "Describe a desktop or browser task below to let Rosie handle it.",
                             style = RosieType.Subtitle,
                             color = c.inkSecondary,
                             textAlign = TextAlign.Center,
                         )
                     }
 
-                    if (state.isAgentActive) {
-                        Spacer(Modifier.height(16.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Spacer(Modifier.height(14.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (state.connected) {
+                            RosieChip(
+                                text = if (pipEnabled) "Hide Live View" else "Watch Live",
+                                icon = RosieIconId.EYE,
+                                selected = pipEnabled,
+                                onClick = onTogglePip,
+                            )
+                        }
+                        if (state.isAgentActive) {
                             val isPaused = snap.state == VwpProtocol.AGENT_PAUSED
                             RosieSecondaryButton(
                                 text = if (isPaused) "Resume" else "Pause",
@@ -263,6 +367,24 @@ private fun AgentControlBody(
                                 onClick = { controller.hub.sendAgentCommand("stop") },
                             )
                         }
+                    }
+                }
+            }
+
+            // Quick Task Starters when Idle
+            if (!state.isAgentActive && state.connected) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    AGENT_QUICK_PROMPTS.forEach { preset ->
+                        RosieChip(
+                            text = preset,
+                            selected = false,
+                            onClick = { prompt = preset },
+                        )
                     }
                 }
             }
@@ -305,6 +427,62 @@ private fun AgentControlBody(
                 }
             }
 
+            // Real-Time Step Activity Feed
+            if (state.agentStepLog.isNotEmpty()) {
+                RosieGroupedSection(title = "Activity feed") {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        state.agentStepLog.asReversed().take(10).forEach { entry ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = c.composer,
+                                ) {
+                                    Text(
+                                        text = if (entry.step > 0) "#${entry.step}" else "•",
+                                        style = RosieType.MonoCaption,
+                                        color = c.accent,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = entry.summary,
+                                        style = RosieType.Subtitle,
+                                        color = c.inkPrimary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (entry.channel.isNotBlank()) {
+                                        Text(
+                                            text = "${VwpProtocol.agentStateName(entry.state)} · ${entry.channel}",
+                                            style = RosieType.Caption,
+                                            color = c.inkMuted,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            RosieChip(
+                                text = "Clear log",
+                                selected = false,
+                                onClick = { controller.hub.clearAgentStepLog() },
+                            )
+                        }
+                    }
+                }
+            }
+
             if (snap.lastNotice.isNotBlank()) {
                 RosieGroupedSection(title = "Latest update") {
                     Text(
@@ -317,7 +495,7 @@ private fun AgentControlBody(
             }
         }
 
-        // Run / Steer Capsule at Bottom
+        // Run / Steer Capsule at Bottom (with Voice Steer shortcut!)
         Surface(
             shape = RoundedCornerShape(RosieDimens.RadiusComposer),
             color = c.composer,
@@ -346,7 +524,20 @@ private fun AgentControlBody(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
+                RosieIconCircleButton(
+                    icon = RosieIconId.MIC,
+                    contentDescription = "Voice command",
+                    containerColor = c.elevated,
+                    size = 38.dp,
+                    iconSize = 18.dp,
+                    onClick = {
+                        onRequestMicAndRun {
+                            controller.push(RosieRoute.VoiceLive)
+                        }
+                    },
+                )
+                Spacer(Modifier.width(6.dp))
                 Surface(
                     onClick = {
                         val p = prompt.trim()
@@ -382,6 +573,7 @@ private fun LapelMicBody(
     modifier: Modifier = Modifier,
 ) {
     val c = LocalRosieColors.current
+    val clipboard = LocalClipboardManager.current
     val isDictating = state.micTarget == RosieSessionHub.MicTarget.REMOTE_DICTATE
     val preview = state.livePreview?.words?.joinToString(" ") { it.text }?.trim().orEmpty()
 
@@ -444,12 +636,31 @@ private fun LapelMicBody(
             }
         } else if (state.lastRemoteDictation.isNotBlank()) {
             RosieGroupedSection(title = "Last typed on desktop") {
-                Text(
-                    text = state.lastRemoteDictation,
-                    style = RosieType.Prose,
-                    color = c.inkSecondary,
-                    modifier = Modifier.padding(16.dp),
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = state.lastRemoteDictation,
+                        style = RosieType.Prose,
+                        color = c.inkSecondary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    RosieIconCircleButton(
+                        icon = RosieIconId.COPY,
+                        contentDescription = "Copy text",
+                        containerColor = c.elevated,
+                        size = 34.dp,
+                        iconSize = 16.dp,
+                        onClick = {
+                            clipboard.setText(AnnotatedString(state.lastRemoteDictation))
+                            controller.showToast("Copied")
+                        },
+                    )
+                }
             }
         }
 

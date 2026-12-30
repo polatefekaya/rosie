@@ -73,4 +73,12 @@ enum class RosieIconId(val svgPaths: List<String>, val filled: Boolean = false) 
     CHECK_BOX(listOf("M5 5H19V19H5Z", "M8.5 12L11 14.5L15.8 9.5")),
     BOX_EMPTY(listOf("M5 5H19V19H5Z")),
     SHARE(listOf("M12 15V4", "M8 8L12 4L16 8", "M5 14V19A1 1 0 0 0 6 20H18A1 1 0 0 0 19 19V14")),
+
+    // Live Screen & Remote Input Icons
+    FULLSCREEN(listOf("M4 9V4H9", "M15 4H20V9", "M20 15V20H15", "M9 20H4V15")),
+    EXIT_FULLSCREEN(listOf("M9 4V9H4", "M20 9H15V4", "M15 20V15H20", "M4 15H9V20")),
+    CURSOR(listOf("M5 4L10.5 19L13 13L19 10.5Z")),
+    LAYERS(listOf("M12 4L3 9L12 14L21 9Z", "M3 14L12 19L21 14")),
+    TRACKPAD(listOf("M5 4H19A2 2 0 0 1 21 6V18A2 2 0 0 1 19 20H5A2 2 0 0 1 3 18V6A2 2 0 0 1 5 4Z", "M3 14.5H21", "M12 14.5V20")),
+    EYE(listOf("M2.5 12C4.8 7.6 8.2 5.5 12 5.5C15.8 5.5 19.2 7.6 21.5 12C19.2 16.4 15.8 18.5 12 18.5C8.2 18.5 4.8 16.4 2.5 12Z", "M12 9A3 3 0 1 0 12 15A3 3 0 1 0 12 9Z")),
 }
