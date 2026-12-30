@@ -274,6 +274,9 @@ private fun AgentControlBody(
             AnimatedVisibility(visible = pipEnabled && state.connected) {
                 LiveScreenMiniPip(
                     compositor = controller.hub.screenCompositor,
+                    hwDecoder = controller.hub.hwVideoDecoder,
+                    negotiatedCodec = state.negotiatedScreenCodec,
+                    isUdpActive = state.isUdpMediaActive,
                     rttMs = state.rttMs,
                     onExpand = onExpandLive,
                 )

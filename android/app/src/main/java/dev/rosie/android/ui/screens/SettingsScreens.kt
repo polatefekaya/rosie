@@ -254,7 +254,25 @@ fun ServerSettingsScreen(
                     ) {
                         RosieBadge(text = "TLS 1.3 · PQ-E2EE", tint = c.sage, background = c.sage.copy(alpha = 0.14f))
                         if (state.supportsLiveScreen) {
-                            RosieBadge(text = "Live Screen VWP1.3", tint = c.accent, background = c.accentSoft)
+                            RosieBadge(text = "Live Screen VWP1.4", tint = c.accent, background = c.accentSoft)
+                        }
+                        if (state.hello?.hasExtCap(VwpProtocol.EXT_CAP_AV1) == true) {
+                            RosieBadge(text = "AV1 HW", tint = c.sage, background = c.sage.copy(alpha = 0.14f))
+                        }
+                        if (state.hello?.hasExtCap(VwpProtocol.EXT_CAP_HEVC) == true) {
+                            RosieBadge(text = "H.265 HW", tint = c.sage, background = c.sage.copy(alpha = 0.14f))
+                        }
+                        if (state.hello?.hasExtCap(VwpProtocol.EXT_CAP_H264) == true) {
+                            RosieBadge(text = "H.264 HW")
+                        }
+                        if (state.supportsUdpMedia) {
+                            RosieBadge(text = "AEAD-UDP", tint = c.accent, background = c.accentSoft)
+                        }
+                        if (state.supportsDesktopAudio) {
+                            RosieBadge(text = "Desktop Audio")
+                        }
+                        if (state.supportsClipboard) {
+                            RosieBadge(text = "Clipboard Sync")
                         }
                         if (state.supportsRemoteInput) {
                             RosieBadge(text = "Remote Input", tint = c.accent, background = c.accentSoft)

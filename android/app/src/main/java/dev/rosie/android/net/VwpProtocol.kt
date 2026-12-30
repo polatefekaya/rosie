@@ -30,6 +30,12 @@ object VwpProtocol {
     // Extended capability bitmask in HELLO.extCaps (byte 3, backward-compatible with VWP1.2)
     const val EXT_CAP_SCREEN: Int = 1 shl 0
     const val EXT_CAP_REMOTE_INPUT: Int = 1 shl 1
+    const val EXT_CAP_H264: Int = 1 shl 2
+    const val EXT_CAP_HEVC: Int = 1 shl 3
+    const val EXT_CAP_AV1: Int = 1 shl 4
+    const val EXT_CAP_UDP_MEDIA: Int = 1 shl 5
+    const val EXT_CAP_DESKTOP_AUDIO: Int = 1 shl 6
+    const val EXT_CAP_CLIPBOARD: Int = 1 shl 7
 
     // Satellite hardware capabilities (SAT_HELLO)
     const val SAT_CAP_MIC: Int = 1 shl 0
@@ -89,6 +95,9 @@ object VwpProtocol {
     const val MSG_SCREEN_ACK: Int = 0x27
     const val MSG_REMOTE_INPUT: Int = 0x28
     const val MSG_SCREEN_WINDOWS: Int = 0x29
+    const val MSG_MEDIA_SETUP: Int = 0x2A
+    const val MSG_SCREEN_AUDIO: Int = 0x2B
+    const val MSG_CLIPBOARD: Int = 0x2C
 
     // Screen control ops (mirrors VwpScreenCtrlOp)
     const val SCTRL_START: Int = 1
@@ -98,12 +107,33 @@ object VwpProtocol {
     const val SCTRL_LIST_WINDOWS: Int = 5
     const val SCTRL_SELECT_WINDOW: Int = 6
 
-    // Screen frame flags & codecs
+    const val SCTRL_FLAG_AUTO_QUALITY: Int = 1 shl 0
+    const val SCTRL_FLAG_WANT_AUDIO: Int = 1 shl 1
+    const val SCTRL_FLAG_WANT_UDP: Int = 1 shl 2
+
+    // Screen frame flags & codecs (mirrors VwpScreenCodec)
     const val SFRAME_FLAG_KEYFRAME: Int = 1 shl 0
     const val SFRAME_FLAG_DELTA: Int = 1 shl 1
     const val SFRAME_FLAG_HAS_CURSOR: Int = 1 shl 2
     const val SFRAME_FLAG_PRIVACY_MASK: Int = 1 shl 3
+    const val SCODEC_AUTO: Int = 0
     const val SCODEC_JPEG: Int = 1
+    const val SCODEC_H264: Int = 2
+    const val SCODEC_HEVC: Int = 3
+    const val SCODEC_AV1: Int = 4
+
+    const val SCODEC_BIT_JPEG: Int = 1 shl 0
+    const val SCODEC_BIT_H264: Int = 1 shl 1
+    const val SCODEC_BIT_HEVC: Int = 1 shl 2
+    const val SCODEC_BIT_AV1: Int = 1 shl 3
+
+    const val MSETUP_FLAG_WANT_UDP: Int = 1 shl 0
+    const val MSETUP_FLAG_WANT_AUDIO: Int = 1 shl 1
+    const val MSETUP_FLAG_IS_REPLY: Int = 1 shl 7
+
+    const val CLIP_SET_HOST: Int = 1
+    const val CLIP_GET_HOST: Int = 2
+    const val CLIP_HOST_TEXT: Int = 3
 
     // Direct remote input kinds (mirrors VwpRemoteInputKind)
     const val RINPUT_MOVE: Int = 1
@@ -116,6 +146,8 @@ object VwpProtocol {
     const val RINPUT_KEY_COMBO: Int = 8
     const val RINPUT_FOCUS_WIN: Int = 9
     const val RINPUT_RELEASE_ALL: Int = 10
+    const val RINPUT_POINTER_DOWN: Int = 11
+    const val RINPUT_POINTER_UP: Int = 12
 
     const val SCREEN_MAX_WINDOWS: Int = 32
 
@@ -496,6 +528,41 @@ object VwpProtocol {
         val appId: String,
         val title: String,
     )
+
+    data class MediaSetupMsg(
+        val codecMask: Int = SCODEC_BIT_JPEG,
+        val codecPref: Int = SCODEC_AUTO,
+        val flags: Int = 0,
+        val audioCodec: Int = 2,
+        val udpPort: Int = 0,
+        val udpSessionId: Int = 0,
+        val udpKey: ByteArray = ByteArray(32),
+    ) {
+        val wantUdp: Boolean get() = (flags and MSETUP_FLAG_WANT_UDP) != 0
+        val wantAudio: Boolean get() = (flags and MSETUP_FLAG_WANT_AUDIO) != 0
+        val isReply: Boolean get() = (flags and MSETUP_FLAG_IS_REPLY) != 0
+    }
+
+    data class ScreenAudioMsg(
+        val audioSeq: Int,
+        val sampleRate: Int,
+        val channels: Int,
+        val codec: Int,
+        val data: ByteArray,
+    )
+
+    data class ClipboardMsg(
+        val op: Int,
+        val text: String = "",
+    )
+
+    fun screenCodecName(codec: Int): String = when (codec) {
+        SCODEC_AV1 -> "AV1"
+        SCODEC_HEVC -> "H.265"
+        SCODEC_H264 -> "H.264"
+        SCODEC_JPEG -> "JPEG"
+        else -> "Auto"
+    }
 
     private fun utf8(s: String?): ByteArray = (s ?: "").toByteArray(StandardCharsets.UTF_8)
 
@@ -912,6 +979,43 @@ object VwpProtocol {
             bb.put(ab.size.toByte()).put(ab)
             bb.put(tb.size.toByte()).put(tb)
         }
+        return bb.array()
+    }
+
+    fun encodeMediaSetup(seq: Int, m: MediaSetupMsg): ByteArray {
+        val key = ByteArray(32)
+        if (m.udpKey.isNotEmpty()) {
+            System.arraycopy(m.udpKey, 0, key, 0, minOf(m.udpKey.size, 32))
+        }
+        val bb = alloc(MSG_MEDIA_SETUP, 0, seq, 42)
+        bb.put(m.codecMask.toByte())
+        bb.put(m.codecPref.toByte())
+        bb.put(m.flags.toByte())
+        bb.put(m.audioCodec.toByte())
+        bb.putShort(m.udpPort.toShort())
+        bb.putInt(m.udpSessionId)
+        bb.put(key)
+        return bb.array()
+    }
+
+    fun encodeScreenAudio(seq: Int, m: ScreenAudioMsg): ByteArray {
+        val db = m.data
+        val bb = alloc(MSG_SCREEN_AUDIO, 0, seq, 12 + db.size)
+        bb.putInt(m.audioSeq)
+        bb.putShort(m.sampleRate.toShort())
+        bb.put(m.channels.toByte())
+        bb.put(m.codec.toByte())
+        bb.putInt(db.size)
+        if (db.isNotEmpty()) bb.put(db)
+        return bb.array()
+    }
+
+    fun encodeClipboard(seq: Int, m: ClipboardMsg): ByteArray {
+        val tb = utf8Max(m.text, 65536)
+        val bb = alloc(MSG_CLIPBOARD, 0, seq, 5 + tb.size)
+        bb.put(m.op.toByte())
+        bb.putInt(tb.size)
+        if (tb.isNotEmpty()) bb.put(tb)
         return bb.array()
     }
 
@@ -1371,5 +1475,52 @@ object VwpProtocol {
             list.add(ScreenWindowItem(winId, focused, x, y, w, h, appId, title))
         }
         return list
+    }
+
+    fun decodeMediaSetup(frame: ByteArray): MediaSetupMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 42) return null
+        val codecMask = bb.get().toInt() and 0xFF
+        val codecPref = bb.get().toInt() and 0xFF
+        val flags = bb.get().toInt() and 0xFF
+        val audioCodec = bb.get().toInt() and 0xFF
+        val udpPort = bb.short.toInt() and 0xFFFF
+        val udpSid = bb.int
+        val key = ByteArray(32)
+        bb.get(key)
+        return MediaSetupMsg(
+            codecMask = codecMask,
+            codecPref = codecPref,
+            flags = flags,
+            audioCodec = audioCodec,
+            udpPort = udpPort,
+            udpSessionId = udpSid,
+            udpKey = key,
+        )
+    }
+
+    fun decodeScreenAudio(frame: ByteArray): ScreenAudioMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 12) return null
+        val audioSeq = bb.int
+        val sampleRate = bb.short.toInt() and 0xFFFF
+        val channels = bb.get().toInt() and 0xFF
+        val codec = bb.get().toInt() and 0xFF
+        val dlen = bb.int
+        if (dlen < 0 || dlen > 65536 || bb.remaining() < dlen) return null
+        val data = ByteArray(dlen)
+        if (dlen > 0) bb.get(data)
+        return ScreenAudioMsg(audioSeq, sampleRate, channels, codec, data)
+    }
+
+    fun decodeClipboard(frame: ByteArray): ClipboardMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 5) return null
+        val op = bb.get().toInt() and 0xFF
+        val tlen = bb.int
+        if (tlen < 0 || tlen > 65536 || bb.remaining() < tlen) return null
+        val b = ByteArray(tlen)
+        if (tlen > 0) bb.get(b)
+        return ClipboardMsg(op = op, text = String(b, StandardCharsets.UTF_8))
     }
 }

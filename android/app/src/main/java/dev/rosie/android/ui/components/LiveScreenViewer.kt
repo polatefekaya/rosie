@@ -1,6 +1,9 @@
 package dev.rosie.android.ui.components
 
+import android.graphics.SurfaceTexture
 import android.os.SystemClock
+import android.view.Surface
+import android.view.TextureView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -55,23 +58,30 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import dev.rosie.android.core.NormPoint
 import dev.rosie.android.core.RemoteInputMath
 import dev.rosie.android.core.RemotePointerMode
 import dev.rosie.android.core.RosieIconId
+import dev.rosie.android.core.ScreenCodecChoice
 import dev.rosie.android.core.ScreenPreset
+import dev.rosie.android.data.HardwareVideoDecoder
+import dev.rosie.android.data.HwVideoTelemetry
 import dev.rosie.android.data.ScreenFrameSnap
 import dev.rosie.android.data.ScreenStreamCompositor
 import dev.rosie.android.mascot.MascotState
@@ -83,6 +93,7 @@ import dev.rosie.android.ui.theme.LocalRosieReduceMotion
 import dev.rosie.android.ui.theme.RosieDimens
 import dev.rosie.android.ui.theme.RosieIcon
 import dev.rosie.android.ui.theme.RosieType
+import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -107,11 +118,14 @@ private val QUICK_SHORTCUTS: List<Pair<String, String>> = listOf(
 )
 
 /**
- * High-refresh zero-border Live Desktop Screen Viewer with Direct Touch, Trackpad Mode,
- * Pinch-to-Zoom/Pan, Window Picker, Keyboard/Shortcut Bar, and Immersive Fullscreen mode.
- *
- * Frame updates flow directly from `ScreenStreamCompositor` into the leaf Canvas composable
- * so 24-30 FPS frames NEVER recompose the surrounding screen or controls.
+ * High-refresh zero-border Live Desktop Screen Viewer with:
+ *  - Zero-copy hardware `MediaCodec` (`AV1` / `H.265` / `H.264`) rendered onto a GPU `TextureView`
+ *    + automatic `JPEG-Delta` Canvas fallback.
+ *  - Authenticated AEAD-UDP fast lane (60 Hz live pointer dragging & sub-frame latency).
+ *  - Direct Touch with live real-time dragging (`POINTER_DOWN` -> `MOVE` -> `POINTER_UP`),
+ *    Trackpad Mode (single clean cursor, zero double-cursor overlap), Pinch-to-Zoom/Pan,
+ *    Live Desktop Audio toggle, Bidirectional Clipboard Sync, Window Picker, Shortcut Strip,
+ *    and Auto-Hiding Immersive Fullscreen mode.
  */
 @Composable
 fun LiveScreenWorkspace(
@@ -123,10 +137,12 @@ fun LiveScreenWorkspace(
 ) {
     val c = LocalRosieColors.current
     val haptic = LocalHapticFeedback.current
+    val reduceMotion = LocalRosieReduceMotion.current
 
     var pointerMode by remember { mutableStateOf(RemotePointerMode.DIRECT) }
     var isFullscreen by remember { mutableStateOf(false) }
     var showWindowPicker by remember { mutableStateOf(false) }
+    var showCodecPicker by remember { mutableStateOf(false) }
     var showKeyboardBar by remember { mutableStateOf(false) }
     var keyboardDraft by remember { mutableStateOf("") }
 
@@ -140,6 +156,22 @@ fun LiveScreenWorkspace(
     val triggerRipple = { pt: NormPoint, rightClick: Boolean ->
         rippleSeq++
         tapRipple = TapRippleEvent(pt.x, pt.y, rightClick, rippleSeq)
+    }
+
+    val togglePointerMode = {
+        if (pointerMode == RemotePointerMode.DIRECT) {
+            // Seed Trackpad virtual cursor from latest real desktop cursor so it never jumps
+            val hw = controller.hub.hwVideoDecoder.current()
+            val jp = controller.hub.screenCompositor.current()
+            val sx = hw?.takeIf { it.hasCursor }?.cursorXNorm ?: jp?.takeIf { it.hasCursor }?.cursorXNorm
+            val sy = hw?.takeIf { it.hasCursor }?.cursorYNorm ?: jp?.takeIf { it.hasCursor }?.cursorYNorm
+            if (sx != null && sy != null && sx in 0..10000 && sy in 0..10000) {
+                virtualCursor = NormPoint(sx, sy)
+            }
+            pointerMode = RemotePointerMode.TRACKPAD
+        } else {
+            pointerMode = RemotePointerMode.DIRECT
+        }
     }
 
     Column(
@@ -167,6 +199,10 @@ fun LiveScreenWorkspace(
             } else {
                 LiveScreenCanvas(
                     compositor = controller.hub.screenCompositor,
+                    hwDecoder = controller.hub.hwVideoDecoder,
+                    negotiatedCodec = state.negotiatedScreenCodec,
+                    isUdpActive = state.isUdpMediaActive,
+                    attachHwSurface = !isFullscreen,
                     rttMs = state.rttMs,
                     pointerMode = pointerMode,
                     zoom = zoom,
@@ -192,6 +228,14 @@ fun LiveScreenWorkspace(
                         virtualCursor = pt
                         controller.hub.sendRemoteMove(pt.x, pt.y)
                     },
+                    onPointerDown = { pt, btn ->
+                        virtualCursor = pt
+                        controller.hub.sendRemotePointerDown(pt.x, pt.y, btn)
+                    },
+                    onPointerUp = { pt, btn ->
+                        virtualCursor = pt
+                        controller.hub.sendRemotePointerUp(pt.x, pt.y, btn)
+                    },
                     onClick = { pt ->
                         virtualCursor = pt
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -209,10 +253,6 @@ fun LiveScreenWorkspace(
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         triggerRipple(pt, true)
                         controller.hub.sendRemoteRightClick(pt.x, pt.y)
-                    },
-                    onDrag = { p1, p2 ->
-                        virtualCursor = p2
-                        controller.hub.sendRemoteDrag(p1.x, p1.y, p2.x, p2.y)
                     },
                     onScroll = { pt, dx, dy ->
                         controller.hub.sendRemoteScroll(pt.x, pt.y, dx, dy)
@@ -234,8 +274,8 @@ fun LiveScreenWorkspace(
         // Trackpad dedicated quick-click strip (only visible in Trackpad mode)
         AnimatedVisibility(
             visible = pointerMode == RemotePointerMode.TRACKPAD && state.connected,
-            enter = fadeIn(tween(150)),
-            exit = fadeOut(tween(120)),
+            enter = fadeIn(tween(if (reduceMotion) 60 else 150)),
+            exit = fadeOut(tween(if (reduceMotion) 60 else 120)),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -275,8 +315,8 @@ fun LiveScreenWorkspace(
         // Expandable Remote UTF-8 Keyboard Input Capsule
         AnimatedVisibility(
             visible = showKeyboardBar && state.connected,
-            enter = fadeIn(tween(160)),
-            exit = fadeOut(tween(120)),
+            enter = fadeIn(tween(if (reduceMotion) 60 else 160)),
+            exit = fadeOut(tween(if (reduceMotion) 60 else 120)),
         ) {
             RemoteKeyboardBar(
                 value = keyboardDraft,
@@ -298,7 +338,7 @@ fun LiveScreenWorkspace(
             )
         }
 
-        // Compact Control Strip: Mode + Quality Preset + Keyboard + Windows + Voice Steer
+        // Compact Control Strip: Mode + Codec + Audio + Clipboard + Keyboard + Windows + Presets + Dictate
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -310,14 +350,39 @@ fun LiveScreenWorkspace(
                 text = if (pointerMode == RemotePointerMode.DIRECT) "Direct Touch" else "Trackpad",
                 icon = if (pointerMode == RemotePointerMode.DIRECT) RosieIconId.CURSOR else RosieIconId.TRACKPAD,
                 selected = pointerMode == RemotePointerMode.TRACKPAD,
-                onClick = {
-                    pointerMode = if (pointerMode == RemotePointerMode.DIRECT) {
-                        RemotePointerMode.TRACKPAD
-                    } else {
-                        RemotePointerMode.DIRECT
-                    }
-                },
+                onClick = togglePointerMode,
             )
+            RosieChip(
+                text = if (state.screenCodecChoice == ScreenCodecChoice.AUTO) {
+                    "Auto (${VwpProtocol.screenCodecName(state.negotiatedScreenCodec)})"
+                } else {
+                    state.screenCodecChoice.label
+                },
+                selected = state.negotiatedScreenCodec != VwpProtocol.SCODEC_JPEG,
+                onClick = { showCodecPicker = true },
+            )
+            if (state.supportsDesktopAudio) {
+                RosieChip(
+                    text = if (state.desktopAudioEnabled) "Audio On" else "Audio",
+                    icon = if (state.desktopAudioEnabled) RosieIconId.VOLUME_ON else RosieIconId.VOLUME_OFF,
+                    selected = state.desktopAudioEnabled,
+                    onClick = { controller.hub.toggleDesktopAudio() },
+                )
+            }
+            if (state.supportsClipboard) {
+                RosieChip(
+                    text = "Copy PC",
+                    icon = RosieIconId.COPY,
+                    selected = false,
+                    onClick = { controller.hub.requestDesktopClipboard() },
+                )
+                RosieChip(
+                    text = "Paste PC",
+                    icon = RosieIconId.SHARE,
+                    selected = false,
+                    onClick = { controller.hub.sendClipboardToDesktop() },
+                )
+            }
             RosieChip(
                 text = "Type",
                 icon = RosieIconId.KEYBOARD,
@@ -353,12 +418,12 @@ fun LiveScreenWorkspace(
             )
         }
 
-        // Tactile Shortcut Keys Strip (Esc, Tab, Enter, Ctrl+C/V/Z, Alt+Tab, Super)
+        // Tactile Shortcut Keys Strip with clean bottom clearance above gesture bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(bottom = 10.dp),
+                .padding(bottom = 14.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -383,9 +448,19 @@ fun LiveScreenWorkspace(
         }
     }
 
-    // Immersive Edge-to-Edge Fullscreen Remote Desktop Dialog
+    // Immersive Edge-to-Edge Fullscreen Remote Desktop Dialog (Auto-Hiding HUD!)
     if (isFullscreen) {
         var fsShowTools by remember { mutableStateOf(false) }
+        var hudVisible by remember { mutableStateOf(true) }
+        var chromeTouchSeq by remember { mutableLongStateOf(0L) }
+
+        LaunchedEffect(isFullscreen, hudVisible, fsShowTools, chromeTouchSeq) {
+            if (hudVisible && !fsShowTools) {
+                delay(3200L)
+                hudVisible = false
+            }
+        }
+
         Dialog(
             onDismissRequest = { isFullscreen = false },
             properties = DialogProperties(
@@ -401,6 +476,10 @@ fun LiveScreenWorkspace(
             ) {
                 LiveScreenCanvas(
                     compositor = controller.hub.screenCompositor,
+                    hwDecoder = controller.hub.hwVideoDecoder,
+                    negotiatedCodec = state.negotiatedScreenCodec,
+                    isUdpActive = state.isUdpMediaActive,
+                    attachHwSurface = true,
                     rttMs = state.rttMs,
                     pointerMode = pointerMode,
                     zoom = zoom,
@@ -409,7 +488,7 @@ fun LiveScreenWorkspace(
                     virtualCursor = virtualCursor,
                     tapRipple = tapRipple,
                     interactive = true,
-                    showOverlayChrome = true,
+                    showOverlayChrome = hudVisible,
                     isFullscreen = true,
                     activeWinLabel = activeWindowLabel(state.screenWindows, state.activeScreenWinId),
                     onZoomPanChanged = { z, px, py ->
@@ -421,10 +500,19 @@ fun LiveScreenWorkspace(
                         zoom = 1f
                         panX = 0f
                         panY = 0f
+                        chromeTouchSeq++
                     },
                     onMove = { pt ->
                         virtualCursor = pt
                         controller.hub.sendRemoteMove(pt.x, pt.y)
+                    },
+                    onPointerDown = { pt, btn ->
+                        virtualCursor = pt
+                        controller.hub.sendRemotePointerDown(pt.x, pt.y, btn)
+                    },
+                    onPointerUp = { pt, btn ->
+                        virtualCursor = pt
+                        controller.hub.sendRemotePointerUp(pt.x, pt.y, btn)
                     },
                     onClick = { pt ->
                         virtualCursor = pt
@@ -444,15 +532,15 @@ fun LiveScreenWorkspace(
                         triggerRipple(pt, true)
                         controller.hub.sendRemoteRightClick(pt.x, pt.y)
                     },
-                    onDrag = { p1, p2 ->
-                        virtualCursor = p2
-                        controller.hub.sendRemoteDrag(p1.x, p1.y, p2.x, p2.y)
-                    },
                     onScroll = { pt, dx, dy ->
                         controller.hub.sendRemoteScroll(pt.x, pt.y, dx, dy)
                     },
-                    onRequestKeyframe = { controller.hub.requestScreenKeyframe() },
+                    onRequestKeyframe = {
+                        chromeTouchSeq++
+                        controller.hub.requestScreenKeyframe()
+                    },
                     onOpenWindows = {
+                        chromeTouchSeq++
                         controller.hub.requestScreenWindows()
                         showWindowPicker = true
                     },
@@ -460,111 +548,177 @@ fun LiveScreenWorkspace(
                     modifier = Modifier.fillMaxSize(),
                 )
 
-                // Collapsible Bottom Floating Toolbar in Fullscreen
-                Column(
+                // Subtle corner reveal pill when HUD auto-hides so Waybar stays 100% unobstructed
+                AnimatedVisibility(
+                    visible = !hudVisible,
+                    enter = fadeIn(tween(if (reduceMotion) 60 else 180)),
+                    exit = fadeOut(tween(if (reduceMotion) 60 else 120)),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .navigationBarsPadding()
+                        .padding(end = 14.dp, bottom = 18.dp),
+                ) {
+                    Surface(
+                        onClick = {
+                            hudVisible = true
+                            chromeTouchSeq++
+                        },
+                        shape = CircleShape,
+                        color = Color(0x7A12131A),
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            RosieIcon(
+                                id = RosieIconId.MORE_HORIZ,
+                                tint = c.inkPrimary.copy(alpha = 0.78f),
+                                size = 18.dp,
+                            )
+                        }
+                    }
+                }
+
+                // Auto-Hiding Bottom Floating Toolbar in Fullscreen (clears gesture bar cleanly!)
+                AnimatedVisibility(
+                    visible = hudVisible,
+                    enter = fadeIn(tween(if (reduceMotion) 60 else 180)),
+                    exit = fadeOut(tween(if (reduceMotion) 60 else 180)),
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .navigationBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 18.dp),
                 ) {
-                    AnimatedVisibility(visible = fsShowTools) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            RemoteKeyboardBar(
-                                value = keyboardDraft,
-                                onValueChange = { keyboardDraft = it },
-                                onSend = {
-                                    if (keyboardDraft.isNotEmpty()) {
-                                        controller.hub.sendRemoteTypeText(keyboardDraft)
-                                        keyboardDraft = ""
-                                    }
-                                },
-                                onSendEnter = {
-                                    if (keyboardDraft.isNotEmpty()) {
-                                        controller.hub.sendRemoteTypeText(keyboardDraft)
-                                        keyboardDraft = ""
-                                    }
-                                    controller.hub.sendRemoteKeyCombo("Return")
-                                },
-                            )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                QUICK_SHORTCUTS.forEach { (label, combo) ->
-                                    Surface(
-                                        onClick = { controller.hub.sendRemoteKeyCombo(combo) },
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = Color(0xCC181A22),
-                                    ) {
-                                        Text(
-                                            text = label,
-                                            style = RosieType.MonoCaption,
-                                            color = c.inkPrimary,
-                                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                                        )
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AnimatedVisibility(visible = fsShowTools) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                RemoteKeyboardBar(
+                                    value = keyboardDraft,
+                                    onValueChange = { keyboardDraft = it },
+                                    onSend = {
+                                        if (keyboardDraft.isNotEmpty()) {
+                                            controller.hub.sendRemoteTypeText(keyboardDraft)
+                                            keyboardDraft = ""
+                                        }
+                                    },
+                                    onSendEnter = {
+                                        if (keyboardDraft.isNotEmpty()) {
+                                            controller.hub.sendRemoteTypeText(keyboardDraft)
+                                            keyboardDraft = ""
+                                        }
+                                        controller.hub.sendRemoteKeyCombo("Return")
+                                    },
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    QUICK_SHORTCUTS.forEach { (label, combo) ->
+                                        Surface(
+                                            onClick = {
+                                                chromeTouchSeq++
+                                                controller.hub.sendRemoteKeyCombo(combo)
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = Color(0xCC181A22),
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                style = RosieType.MonoCaption,
+                                                color = c.inkPrimary,
+                                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    Surface(
-                        shape = CircleShape,
-                        color = Color(0xCC14151C),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        Surface(
+                            shape = CircleShape,
+                            color = Color(0xD614151C),
                         ) {
-                            RosieIconCircleButton(
-                                icon = if (pointerMode == RemotePointerMode.DIRECT) RosieIconId.CURSOR else RosieIconId.TRACKPAD,
-                                contentDescription = "Toggle pointer mode",
-                                containerColor = if (pointerMode == RemotePointerMode.TRACKPAD) c.accentSoft else Color.Transparent,
-                                tint = if (pointerMode == RemotePointerMode.TRACKPAD) c.accent else c.inkPrimary,
-                                size = 36.dp,
-                                iconSize = 18.dp,
-                                onClick = {
-                                    pointerMode = if (pointerMode == RemotePointerMode.DIRECT) {
-                                        RemotePointerMode.TRACKPAD
-                                    } else {
-                                        RemotePointerMode.DIRECT
-                                    }
-                                },
-                            )
-                            RosieIconCircleButton(
-                                icon = RosieIconId.KEYBOARD,
-                                contentDescription = "Toggle keyboard & shortcuts",
-                                containerColor = if (fsShowTools) c.accentSoft else Color.Transparent,
-                                tint = if (fsShowTools) c.accent else c.inkPrimary,
-                                size = 36.dp,
-                                iconSize = 18.dp,
-                                onClick = { fsShowTools = !fsShowTools },
-                            )
-                            RosieIconCircleButton(
-                                icon = RosieIconId.LAYERS,
-                                contentDescription = "Windows",
-                                containerColor = Color.Transparent,
-                                size = 36.dp,
-                                iconSize = 18.dp,
-                                onClick = {
-                                    controller.hub.requestScreenWindows()
-                                    showWindowPicker = true
-                                },
-                            )
-                            RosieIconCircleButton(
-                                icon = RosieIconId.EXIT_FULLSCREEN,
-                                contentDescription = "Exit fullscreen",
-                                containerColor = Color.Transparent,
-                                size = 36.dp,
-                                iconSize = 18.dp,
-                                onClick = { isFullscreen = false },
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                RosieIconCircleButton(
+                                    icon = if (pointerMode == RemotePointerMode.DIRECT) RosieIconId.CURSOR else RosieIconId.TRACKPAD,
+                                    contentDescription = "Toggle pointer mode",
+                                    containerColor = if (pointerMode == RemotePointerMode.TRACKPAD) c.accentSoft else Color.Transparent,
+                                    tint = if (pointerMode == RemotePointerMode.TRACKPAD) c.accent else c.inkPrimary,
+                                    size = 36.dp,
+                                    iconSize = 18.dp,
+                                    onClick = {
+                                        chromeTouchSeq++
+                                        togglePointerMode()
+                                    },
+                                )
+                                if (state.supportsDesktopAudio) {
+                                    RosieIconCircleButton(
+                                        icon = if (state.desktopAudioEnabled) RosieIconId.VOLUME_ON else RosieIconId.VOLUME_OFF,
+                                        contentDescription = "Toggle desktop audio",
+                                        containerColor = if (state.desktopAudioEnabled) c.accentSoft else Color.Transparent,
+                                        tint = if (state.desktopAudioEnabled) c.accent else c.inkPrimary,
+                                        size = 36.dp,
+                                        iconSize = 18.dp,
+                                        onClick = {
+                                            chromeTouchSeq++
+                                            controller.hub.toggleDesktopAudio()
+                                        },
+                                    )
+                                }
+                                if (state.supportsClipboard) {
+                                    RosieIconCircleButton(
+                                        icon = RosieIconId.COPY,
+                                        contentDescription = "Copy desktop clipboard",
+                                        containerColor = Color.Transparent,
+                                        size = 36.dp,
+                                        iconSize = 18.dp,
+                                        onClick = {
+                                            chromeTouchSeq++
+                                            controller.hub.requestDesktopClipboard()
+                                        },
+                                    )
+                                }
+                                RosieIconCircleButton(
+                                    icon = RosieIconId.KEYBOARD,
+                                    contentDescription = "Toggle keyboard & shortcuts",
+                                    containerColor = if (fsShowTools) c.accentSoft else Color.Transparent,
+                                    tint = if (fsShowTools) c.accent else c.inkPrimary,
+                                    size = 36.dp,
+                                    iconSize = 18.dp,
+                                    onClick = {
+                                        chromeTouchSeq++
+                                        fsShowTools = !fsShowTools
+                                    },
+                                )
+                                RosieIconCircleButton(
+                                    icon = RosieIconId.LAYERS,
+                                    contentDescription = "Windows",
+                                    containerColor = Color.Transparent,
+                                    size = 36.dp,
+                                    iconSize = 18.dp,
+                                    onClick = {
+                                        chromeTouchSeq++
+                                        controller.hub.requestScreenWindows()
+                                        showWindowPicker = true
+                                    },
+                                )
+                                RosieIconCircleButton(
+                                    icon = RosieIconId.EXIT_FULLSCREEN,
+                                    contentDescription = "Exit fullscreen",
+                                    containerColor = Color.Transparent,
+                                    size = 36.dp,
+                                    iconSize = 18.dp,
+                                    onClick = { isFullscreen = false },
+                                )
+                            }
                         }
                     }
                 }
@@ -590,6 +744,20 @@ fun LiveScreenWorkspace(
             },
         )
     }
+
+    // Hardware Video Codec Picker Modal
+    if (showCodecPicker) {
+        CodecPickerDialog(
+            selected = state.screenCodecChoice,
+            negotiatedCodec = state.negotiatedScreenCodec,
+            hello = state.hello,
+            onDismiss = { showCodecPicker = false },
+            onSelect = { choice ->
+                controller.hub.setScreenCodecChoice(choice)
+                showCodecPicker = false
+            },
+        )
+    }
 }
 
 /**
@@ -599,6 +767,9 @@ fun LiveScreenWorkspace(
 @Composable
 fun LiveScreenMiniPip(
     compositor: ScreenStreamCompositor,
+    hwDecoder: HardwareVideoDecoder,
+    negotiatedCodec: Int,
+    isUdpActive: Boolean,
     rttMs: Double,
     onExpand: () -> Unit,
     modifier: Modifier = Modifier,
@@ -614,6 +785,10 @@ fun LiveScreenMiniPip(
     ) {
         LiveScreenCanvas(
             compositor = compositor,
+            hwDecoder = hwDecoder,
+            negotiatedCodec = negotiatedCodec,
+            isUdpActive = isUdpActive,
+            attachHwSurface = true,
             rttMs = rttMs,
             pointerMode = RemotePointerMode.DIRECT,
             zoom = 1f,
@@ -628,10 +803,11 @@ fun LiveScreenMiniPip(
             onZoomPanChanged = { _, _, _ -> },
             onResetZoom = {},
             onMove = {},
+            onPointerDown = { _, _ -> },
+            onPointerUp = { _, _ -> },
             onClick = {},
             onDoubleClick = {},
             onRightClick = {},
-            onDrag = { _, _ -> },
             onScroll = { _, _, _ -> },
             onRequestKeyframe = {},
             onOpenWindows = {},
@@ -658,12 +834,19 @@ fun LiveScreenMiniPip(
 }
 
 /**
- * Isolated leaf Canvas composable that subscribes directly to `ScreenStreamCompositor`.
- * Zero parent recompositions on every frame!
+ * Isolated leaf viewport composable hosting both:
+ *  1. Zero-copy GPU `TextureView` driven directly by `HardwareVideoDecoder` (`AV1`/`HEVC`/`H.264`),
+ *  2. `ScreenStreamCompositor` JPEG-Delta `Canvas` fallback.
+ *
+ * Frame updates never recompose parent screens!
  */
 @Composable
 private fun LiveScreenCanvas(
     compositor: ScreenStreamCompositor,
+    hwDecoder: HardwareVideoDecoder,
+    negotiatedCodec: Int,
+    isUdpActive: Boolean,
+    attachHwSurface: Boolean,
     rttMs: Double,
     pointerMode: RemotePointerMode,
     zoom: Float,
@@ -678,10 +861,11 @@ private fun LiveScreenCanvas(
     onZoomPanChanged: (Float, Float, Float) -> Unit,
     onResetZoom: () -> Unit,
     onMove: (NormPoint) -> Unit,
+    onPointerDown: (NormPoint, Int) -> Unit,
+    onPointerUp: (NormPoint, Int) -> Unit,
     onClick: (NormPoint) -> Unit,
     onDoubleClick: (NormPoint) -> Unit,
     onRightClick: (NormPoint) -> Unit,
-    onDrag: (NormPoint, NormPoint) -> Unit,
     onScroll: (NormPoint, Int, Int) -> Unit,
     onRequestKeyframe: () -> Unit,
     onOpenWindows: () -> Unit,
@@ -689,30 +873,50 @@ private fun LiveScreenCanvas(
     modifier: Modifier = Modifier,
 ) {
     val c = LocalRosieColors.current
+    val density = LocalDensity.current
     val reduceMotion = LocalRosieReduceMotion.current
 
-    var snap by remember { mutableStateOf(compositor.current()) }
+    var jpegSnap by remember { mutableStateOf(compositor.current()) }
+    var hwSnap by remember { mutableStateOf(hwDecoder.current()) }
     var viewW by remember { mutableIntStateOf(0) }
     var viewH by remember { mutableIntStateOf(0) }
+    var trackpadGliding by remember { mutableStateOf(false) }
 
     DisposableEffect(compositor) {
-        val listener: (ScreenFrameSnap?) -> Unit = { next -> snap = next }
+        val listener: (ScreenFrameSnap?) -> Unit = { next -> jpegSnap = next }
         compositor.addListener(listener)
         onDispose { compositor.removeListener(listener) }
     }
+
+    DisposableEffect(hwDecoder) {
+        val listener: (HwVideoTelemetry?) -> Unit = { next -> hwSnap = next }
+        hwDecoder.addListener(listener)
+        onDispose { hwDecoder.removeListener(listener) }
+    }
+
+    val isHwCodec = negotiatedCodec == VwpProtocol.SCODEC_AV1 ||
+        negotiatedCodec == VwpProtocol.SCODEC_HEVC ||
+        negotiatedCodec == VwpProtocol.SCODEC_H264
+    val useHwPath = isHwCodec && (hwSnap != null || jpegSnap == null)
+
+    val streamW = if (useHwPath) (hwSnap?.streamW ?: 1280) else (jpegSnap?.streamW ?: 0)
+    val streamH = if (useHwPath) (hwSnap?.streamH ?: 720) else (jpegSnap?.streamH ?: 0)
+    val hasLiveVideo = if (useHwPath) hwSnap != null else jpegSnap != null
 
     // Smooth tap-ripple animation (0f -> 1f)
     val rippleProgress = remember { Animatable(1f) }
     LaunchedEffect(tapRipple?.seq) {
         if (tapRipple != null) {
             rippleProgress.snapTo(0f)
-            rippleProgress.animateTo(1f, tween(if (reduceMotion) 120 else 320))
+            rippleProgress.animateTo(1f, tween(if (reduceMotion) 120 else 300))
         }
     }
 
     val latestState = remember {
         object {
-            var snap: ScreenFrameSnap? = null
+            var streamW: Int = 0
+            var streamH: Int = 0
+            var hasVideo: Boolean = false
             var mode: RemotePointerMode = RemotePointerMode.DIRECT
             var zoom: Float = 1f
             var panX: Float = 0f
@@ -723,7 +927,9 @@ private fun LiveScreenCanvas(
             var lastMoveSentMs: Long = 0L
         }
     }
-    latestState.snap = snap
+    latestState.streamW = streamW
+    latestState.streamH = streamH
+    latestState.hasVideo = hasLiveVideo
     latestState.mode = pointerMode
     latestState.zoom = zoom
     latestState.panX = panX
@@ -736,7 +942,9 @@ private fun LiveScreenCanvas(
         Modifier.pointerInput(Unit) {
             awaitEachGesture {
                 val firstDown = awaitFirstDown(requireUnconsumed = false)
-                val s0 = latestState.snap ?: return@awaitEachGesture
+                if (!latestState.hasVideo || latestState.streamW <= 0 || latestState.streamH <= 0) {
+                    return@awaitEachGesture
+                }
                 val vw = size.width.toFloat()
                 val vh = size.height.toFloat()
                 if (vw <= 1f || vh <= 1f) return@awaitEachGesture
@@ -746,8 +954,10 @@ private fun LiveScreenCanvas(
                 var movedDist = 0f
                 var multiTouch = false
                 var longPressFired = false
-                var dragStartNorm: NormPoint? = RemoteInputMath.viewToNorm(
-                    downPos.x, downPos.y, vw, vh, s0.streamW, s0.streamH,
+                var liveDragging = false
+                var lastDragNorm: NormPoint? = null
+                val dragStartNorm: NormPoint? = RemoteInputMath.viewToNorm(
+                    downPos.x, downPos.y, vw, vh, latestState.streamW, latestState.streamH,
                     latestState.zoom, latestState.panX, latestState.panY,
                 )
                 var prevPos = downPos
@@ -758,8 +968,12 @@ private fun LiveScreenCanvas(
                     val event = awaitPointerEvent(PointerEventPass.Main)
                     val pressed = event.changes.filter { it.pressed }
                     if (pressed.isEmpty()) {
-                        // Finger lifted -> resolve tap / double-tap / drag-end
-                        if (!multiTouch && !longPressFired) {
+                        trackpadGliding = false
+                        if (liveDragging) {
+                            val endPt = lastDragNorm ?: dragStartNorm
+                            if (endPt != null) onPointerUp(endPt, 1)
+                            liveDragging = false
+                        } else if (!multiTouch && !longPressFired) {
                             val now = SystemClock.uptimeMillis()
                             if (movedDist < 18f) {
                                 val targetPt = if (latestState.mode == RemotePointerMode.TRACKPAD) {
@@ -782,22 +996,19 @@ private fun LiveScreenCanvas(
                                         onClick(targetPt)
                                     }
                                 }
-                            } else if (latestState.mode == RemotePointerMode.DIRECT && latestState.zoom <= 1.06f) {
-                                val endNorm = RemoteInputMath.viewToNorm(
-                                    prevPos.x, prevPos.y, vw, vh, s0.streamW, s0.streamH,
-                                    latestState.zoom, latestState.panX, latestState.panY,
-                                    clampToEdges = true,
-                                )
-                                if (dragStartNorm != null && endNorm != null) {
-                                    onDrag(dragStartNorm, endNorm)
-                                }
                             }
                         }
                         break
                     }
 
                     if (pressed.size >= 2) {
+                        if (liveDragging) {
+                            val endPt = lastDragNorm ?: dragStartNorm
+                            if (endPt != null) onPointerUp(endPt, 1)
+                            liveDragging = false
+                        }
                         multiTouch = true
+                        trackpadGliding = false
                         val zFactor = event.calculateZoom()
                         val pan = event.calculatePan()
                         val pinching = abs(zFactor - 1f) > 0.015f
@@ -806,7 +1017,7 @@ private fun LiveScreenCanvas(
                             val (cpx, cpy) = RemoteInputMath.clampPan(
                                 latestState.panX + pan.x,
                                 latestState.panY + pan.y,
-                                vw, vh, s0.streamW, s0.streamH, nextZoom,
+                                vw, vh, latestState.streamW, latestState.streamH, nextZoom,
                             )
                             onZoomPanChanged(nextZoom, cpx, cpy)
                         } else {
@@ -824,7 +1035,6 @@ private fun LiveScreenCanvas(
                                 } else {
                                     dragStartNorm ?: NormPoint(5000, 5000)
                                 }
-                                // Natural touch scroll direction
                                 onScroll(pt, -sx, -sy)
                             }
                         }
@@ -838,7 +1048,7 @@ private fun LiveScreenCanvas(
 
                         // Long press -> Right Click (when stationary for >= 420ms)
                         val heldMs = SystemClock.uptimeMillis() - downTimeMs
-                        if (!longPressFired && movedDist < 16f && heldMs >= 420L) {
+                        if (!longPressFired && !liveDragging && movedDist < 16f && heldMs >= 420L) {
                             longPressFired = true
                             val pt = if (latestState.mode == RemotePointerMode.TRACKPAD) {
                                 latestState.cursor
@@ -848,14 +1058,15 @@ private fun LiveScreenCanvas(
                             if (pt != null) onRightClick(pt)
                         }
 
-                        if (movedDist >= 8f && !longPressFired) {
+                        if (movedDist >= 10f && !longPressFired) {
                             if (latestState.mode == RemotePointerMode.TRACKPAD) {
+                                trackpadGliding = true
                                 val nextCur = RemoteInputMath.trackpadStep(
                                     latestState.cursor.x, latestState.cursor.y, dx, dy, vw, vh,
                                 )
                                 latestState.cursor = nextCur
                                 val now = SystemClock.uptimeMillis()
-                                if (now - latestState.lastMoveSentMs >= 16L) {
+                                if (now - latestState.lastMoveSentMs >= 14L) {
                                     latestState.lastMoveSentMs = now
                                     onMove(nextCur)
                                 }
@@ -864,9 +1075,28 @@ private fun LiveScreenCanvas(
                                 val (cpx, cpy) = RemoteInputMath.clampPan(
                                     latestState.panX + dx,
                                     latestState.panY + dy,
-                                    vw, vh, s0.streamW, s0.streamH, latestState.zoom,
+                                    vw, vh, latestState.streamW, latestState.streamH, latestState.zoom,
                                 )
                                 onZoomPanChanged(latestState.zoom, cpx, cpy)
+                            } else if (dragStartNorm != null) {
+                                // Direct touch when unzoomed -> LIVE REAL-TIME DRAGGING!
+                                val curNorm = RemoteInputMath.viewToNorm(
+                                    cur.x, cur.y, vw, vh, latestState.streamW, latestState.streamH,
+                                    latestState.zoom, latestState.panX, latestState.panY,
+                                    clampToEdges = true,
+                                )
+                                if (curNorm != null) {
+                                    if (!liveDragging) {
+                                        liveDragging = true
+                                        onPointerDown(dragStartNorm, 1)
+                                    }
+                                    lastDragNorm = curNorm
+                                    val now = SystemClock.uptimeMillis()
+                                    if (now - latestState.lastMoveSentMs >= 14L) {
+                                        latestState.lastMoveSentMs = now
+                                        onMove(curNorm)
+                                    }
+                                }
                             }
                             pressed.first().consume()
                         }
@@ -884,8 +1114,68 @@ private fun LiveScreenCanvas(
             }
             .then(gestureModifier),
     ) {
-        val currentSnap = snap
-        if (currentSnap == null) {
+        // Layer 1: Zero-copy GPU TextureView when hardware AV1/HEVC/H.264 is active
+        if (isHwCodec && attachHwSurface) {
+            val baseRect = if (viewW > 0 && viewH > 0 && streamW > 0 && streamH > 0) {
+                RemoteInputMath.fittedRect(viewW.toFloat(), viewH.toFloat(), streamW, streamH, 1f, 0f, 0f)
+            } else {
+                null
+            }
+            val tvWidthDp = with(density) { (baseRect?.width ?: viewW.toFloat()).coerceAtLeast(1f).toDp() }
+            val tvHeightDp = with(density) { (baseRect?.height ?: viewH.toFloat()).coerceAtLeast(1f).toDp() }
+
+            var ownedSurface by remember { mutableStateOf<Surface?>(null) }
+            DisposableEffect(hwDecoder, attachHwSurface) {
+                onDispose {
+                    hwDecoder.attachSurface(null)
+                    ownedSurface?.release()
+                    ownedSurface = null
+                }
+            }
+
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center,
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        TextureView(ctx).apply {
+                            isOpaque = true
+                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                    ownedSurface?.release()
+                                    val s = Surface(st)
+                                    ownedSurface = s
+                                    hwDecoder.attachSurface(s)
+                                }
+
+                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+
+                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                    hwDecoder.attachSurface(null)
+                                    ownedSurface?.release()
+                                    ownedSurface = null
+                                    return true
+                                }
+
+                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .size(tvWidthDp, tvHeightDp)
+                        .graphicsLayer {
+                            scaleX = zoom
+                            scaleY = zoom
+                            translationX = panX
+                            translationY = panY
+                        },
+                )
+            }
+        }
+
+        // Layer 2: JPEG-Delta Bitmap Canvas (fallback) + Transparent Overlay (Tap Ripple & Trackpad Ring)
+        if (!hasLiveVideo) {
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
@@ -897,8 +1187,10 @@ private fun LiveScreenCanvas(
                         color = c.inkPrimary,
                     )
                     Spacer(Modifier.height(4.dp))
+                    val codecTag = VwpProtocol.screenCodecName(negotiatedCodec)
+                    val laneTag = if (isUdpActive) "AEAD-UDP" else "PQ-E2EE"
                     Text(
-                        text = "Waiting for first keyframe over PQ-E2EE",
+                        text = "Waiting for $codecTag keyframe over $laneTag",
                         style = RosieType.Caption,
                         color = c.inkMuted,
                     )
@@ -906,56 +1198,59 @@ private fun LiveScreenCanvas(
             }
         } else {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val rect = RemoteInputMath.fittedRect(
-                    size.width, size.height, currentSnap.streamW, currentSnap.streamH, zoom, panX, panY,
-                ) ?: return@Canvas
-
-                drawImage(
-                    image = currentSnap.bitmap.asImageBitmap(),
-                    dstOffset = IntOffset(rect.left.roundToInt(), rect.top.roundToInt()),
-                    dstSize = IntSize(rect.width.roundToInt().coerceAtLeast(1), rect.height.roundToInt().coerceAtLeast(1)),
-                    filterQuality = FilterQuality.Medium,
-                )
-
-                // Draw crisp desktop cursor overlay
-                val drawXNorm = if (pointerMode == RemotePointerMode.TRACKPAD) {
-                    virtualCursor.x
-                } else if (currentSnap.hasCursor) {
-                    currentSnap.cursorXNorm
-                } else -1
-                val drawYNorm = if (pointerMode == RemotePointerMode.TRACKPAD) {
-                    virtualCursor.y
-                } else if (currentSnap.hasCursor) {
-                    currentSnap.cursorYNorm
-                } else -1
-
-                if (drawXNorm in 0..10000 && drawYNorm in 0..10000) {
-                    val pos = RemoteInputMath.normToView(
-                        drawXNorm, drawYNorm, size.width, size.height,
-                        currentSnap.streamW, currentSnap.streamH, zoom, panX, panY,
-                    )
-                    if (pos != null) {
-                        val pt = Offset(pos.first, pos.second)
-                        val r = if (pointerMode == RemotePointerMode.TRACKPAD) 7.dp.toPx() else 5.dp.toPx()
-                        drawCircle(color = Color.Black.copy(alpha = 0.65f), radius = r + 2.dp.toPx(), center = pt)
-                        drawCircle(color = c.accent, radius = r, center = pt)
-                        drawCircle(color = Color.White, radius = r * 0.42f, center = pt)
+                // Draw JPEG bitmap ONLY when using the JPEG-Delta fallback path
+                if (!useHwPath) {
+                    val jp = jpegSnap
+                    if (jp != null) {
+                        val rect = RemoteInputMath.fittedRect(
+                            size.width, size.height, jp.streamW, jp.streamH, zoom, panX, panY,
+                        )
+                        if (rect != null) {
+                            drawImage(
+                                image = jp.bitmap.asImageBitmap(),
+                                dstOffset = IntOffset(rect.left.roundToInt(), rect.top.roundToInt()),
+                                dstSize = IntSize(
+                                    rect.width.roundToInt().coerceAtLeast(1),
+                                    rect.height.roundToInt().coerceAtLeast(1),
+                                ),
+                                filterQuality = FilterQuality.Medium,
+                            )
+                        }
                     }
                 }
 
-                // Draw animated tap ripple at exact clicked desktop coordinate
+                // Single clean cursor: NEVER draw a duplicate dot in Direct Touch mode!
+                // In Trackpad mode, show a subtle precision ring ONLY while actively gliding.
+                if (pointerMode == RemotePointerMode.TRACKPAD && trackpadGliding && streamW > 0 && streamH > 0) {
+                    val pos = RemoteInputMath.normToView(
+                        virtualCursor.x, virtualCursor.y, size.width, size.height,
+                        streamW, streamH, zoom, panX, panY,
+                    )
+                    if (pos != null) {
+                        val pt = Offset(pos.first, pos.second)
+                        val r = 9.dp.toPx()
+                        drawCircle(
+                            color = c.accent.copy(alpha = 0.72f),
+                            radius = r,
+                            center = pt,
+                            style = Stroke(width = 1.8.dp.toPx()),
+                        )
+                    }
+                }
+
+                // Brief animated tap ripple at clicked desktop coordinate
                 val rp = tapRipple
                 val prog = rippleProgress.value
-                if (rp != null && prog < 0.99f) {
+                if (rp != null && prog < 0.99f && streamW > 0 && streamH > 0) {
                     val pos = RemoteInputMath.normToView(
                         rp.xNorm, rp.yNorm, size.width, size.height,
-                        currentSnap.streamW, currentSnap.streamH, zoom, panX, panY,
+                        streamW, streamH, zoom, panX, panY,
                     )
                     if (pos != null) {
                         val col = if (rp.isRightClick) c.amber else c.accent
-                        val rad = (8f + prog * 22f).dp.toPx()
+                        val rad = (7f + prog * 20f).dp.toPx()
                         drawCircle(
-                            color = col.copy(alpha = (1f - prog) * 0.42f),
+                            color = col.copy(alpha = (1f - prog) * 0.40f),
                             radius = rad,
                             center = Offset(pos.first, pos.second),
                         )
@@ -964,94 +1259,177 @@ private fun LiveScreenCanvas(
             }
         }
 
-        if (showOverlayChrome) {
-            val topPadMod = if (isFullscreen) Modifier.statusBarsPadding() else Modifier
+        // Layer 3: Auto-hiding top telemetry HUD & quick viewport buttons
+        AnimatedVisibility(
+            visible = showOverlayChrome,
+            enter = fadeIn(tween(if (reduceMotion) 60 else 180)),
+            exit = fadeOut(tween(if (reduceMotion) 60 else 180)),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                val topPadMod = if (isFullscreen) Modifier.statusBarsPadding() else Modifier
 
-            // Top-left compact telemetry HUD pill (tap to force keyframe)
-            Surface(
-                onClick = onRequestKeyframe,
-                shape = CircleShape,
-                color = Color(0xBD101118),
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .then(topPadMod)
-                    .padding(10.dp),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                // Top-left compact telemetry HUD pill (tap to force keyframe)
+                Surface(
+                    onClick = onRequestKeyframe,
+                    shape = CircleShape,
+                    color = Color(0xBD101118),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .then(topPadMod)
+                        .padding(10.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(if (currentSnap != null) c.sage else c.amber),
-                    )
-                    val hudText = if (currentSnap != null) {
-                        val fps = currentSnap.fps.roundToInt().coerceAtLeast(0)
-                        val kbps = currentSnap.kbPerSec.roundToInt().coerceAtLeast(0)
-                        val tag = if (currentSnap.lastWasDelta) "Δ" else "KF"
-                        "$fps fps · ${rttMs.toInt()} ms · ${kbps} KB/s · $tag"
-                    } else {
-                        "LIVE · ${rttMs.toInt()} ms"
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(if (hasLiveVideo) c.sage else c.amber),
+                        )
+                        val lane = if (isUdpActive) "UDP" else "TCP"
+                        val hudText = if (useHwPath && hwSnap != null) {
+                            val s = hwSnap!!
+                            val cname = VwpProtocol.screenCodecName(s.codec)
+                            val fps = s.fps.roundToInt().coerceAtLeast(0)
+                            val kbps = s.kbPerSec.roundToInt().coerceAtLeast(0)
+                            "$cname · $lane · $fps fps · ${rttMs.toInt()} ms · $kbps KB/s"
+                        } else if (jpegSnap != null) {
+                            val s = jpegSnap!!
+                            val fps = s.fps.roundToInt().coerceAtLeast(0)
+                            val kbps = s.kbPerSec.roundToInt().coerceAtLeast(0)
+                            val tag = if (s.lastWasDelta) "Δ" else "KF"
+                            "JPEG · $lane · $fps fps · ${rttMs.toInt()} ms · $kbps KB/s · $tag"
+                        } else {
+                            "LIVE · ${VwpProtocol.screenCodecName(negotiatedCodec)} · ${rttMs.toInt()} ms"
+                        }
+                        Text(
+                            text = hudText,
+                            style = RosieType.MonoCaption,
+                            color = c.inkPrimary.copy(alpha = 0.92f),
+                            maxLines = 1,
+                        )
                     }
-                    Text(
-                        text = hudText,
-                        style = RosieType.MonoCaption,
-                        color = c.inkPrimary.copy(alpha = 0.92f),
-                        maxLines = 1,
+                }
+
+                // Top-right quick viewport controls (Zoom reset, Windows, Fullscreen)
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .then(topPadMod)
+                        .padding(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (zoom > 1.05f) {
+                        Surface(
+                            onClick = onResetZoom,
+                            shape = CircleShape,
+                            color = Color(0xBD101118),
+                        ) {
+                            Text(
+                                text = "${"%.1f".format(zoom)}×",
+                                style = RosieType.MonoCaption,
+                                color = c.accent,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                    if (activeWinLabel.isNotBlank() && activeWinLabel != "Desktop" && !isFullscreen) {
+                        Surface(
+                            onClick = onOpenWindows,
+                            shape = CircleShape,
+                            color = Color(0xBD101118),
+                        ) {
+                            Text(
+                                text = activeWinLabel.take(18),
+                                style = RosieType.Caption,
+                                color = c.inkPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                    RosieIconCircleButton(
+                        icon = if (isFullscreen) RosieIconId.EXIT_FULLSCREEN else RosieIconId.FULLSCREEN,
+                        contentDescription = if (isFullscreen) "Exit fullscreen" else "Fullscreen",
+                        containerColor = Color(0xBD101118),
+                        size = 34.dp,
+                        iconSize = 16.dp,
+                        onClick = onToggleFullscreen,
                     )
                 }
             }
+        }
+    }
+}
 
-            // Top-right quick viewport controls (Zoom reset, Windows, Fullscreen)
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .then(topPadMod)
-                    .padding(10.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (zoom > 1.05f) {
-                    Surface(
-                        onClick = onResetZoom,
-                        shape = CircleShape,
-                        color = Color(0xBD101118),
+@Composable
+private fun CodecPickerDialog(
+    selected: ScreenCodecChoice,
+    negotiatedCodec: Int,
+    hello: VwpProtocol.HelloMsg?,
+    onDismiss: () -> Unit,
+    onSelect: (ScreenCodecChoice) -> Unit,
+) {
+    val c = LocalRosieColors.current
+    RosieModalDialog(
+        title = "Video Codec",
+        subtitle = "Auto picks the fastest hardware encoder & low-latency decoder on both devices",
+        onDismiss = onDismiss,
+        footer = {
+            RosiePrimaryButton(text = "Done", onClick = onDismiss)
+        },
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            ScreenCodecChoice.entries.forEach { choice ->
+                val hostSupports = when (choice) {
+                    ScreenCodecChoice.AUTO, ScreenCodecChoice.JPEG -> true
+                    ScreenCodecChoice.AV1 -> hello?.hasExtCap(VwpProtocol.EXT_CAP_AV1) == true
+                    ScreenCodecChoice.HEVC -> hello?.hasExtCap(VwpProtocol.EXT_CAP_HEVC) == true
+                    ScreenCodecChoice.H264 -> hello?.hasExtCap(VwpProtocol.EXT_CAP_H264) == true
+                }
+                val isSelected = selected == choice
+                val sub = when (choice) {
+                    ScreenCodecChoice.AUTO -> "Active: ${VwpProtocol.screenCodecName(negotiatedCodec)} (prefers AV1 → H.265 → H.264)"
+                    ScreenCodecChoice.AV1 -> if (hostSupports) "Best quality per KB · Hardware VA-API / MediaCodec" else "Not reported by host"
+                    ScreenCodecChoice.HEVC -> if (hostSupports) "Ultra-low latency · 10-bit capable hardware codec" else "Not reported by host"
+                    ScreenCodecChoice.H264 -> if (hostSupports) "Universal hardware compatibility" else "Not reported by host"
+                    ScreenCodecChoice.JPEG -> "Zero-dependency dirty-rect tile fallback"
+                }
+                Surface(
+                    onClick = { onSelect(choice) },
+                    enabled = hostSupports,
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (isSelected) c.accentSoft else c.composer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Text(
-                            text = "${"%.1f".format(zoom)}×",
-                            style = RosieType.MonoCaption,
-                            color = c.accent,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = choice.label,
+                                style = if (isSelected) RosieType.RowTitleMedium else RosieType.RowTitle,
+                                color = if (hostSupports) c.inkPrimary else c.inkMuted,
+                            )
+                            Text(
+                                text = sub,
+                                style = RosieType.Caption,
+                                color = if (hostSupports) c.inkSecondary else c.inkMuted,
+                            )
+                        }
+                        if (isSelected) {
+                            RosieIcon(id = RosieIconId.CHECK, tint = c.accent, size = 18.dp)
+                        }
                     }
                 }
-                if (activeWinLabel.isNotBlank() && activeWinLabel != "Desktop" && !isFullscreen) {
-                    Surface(
-                        onClick = onOpenWindows,
-                        shape = CircleShape,
-                        color = Color(0xBD101118),
-                    ) {
-                        Text(
-                            text = activeWinLabel.take(18),
-                            style = RosieType.Caption,
-                            color = c.inkPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
-                    }
-                }
-                RosieIconCircleButton(
-                    icon = if (isFullscreen) RosieIconId.EXIT_FULLSCREEN else RosieIconId.FULLSCREEN,
-                    contentDescription = if (isFullscreen) "Exit fullscreen" else "Fullscreen",
-                    containerColor = Color(0xBD101118),
-                    size = 34.dp,
-                    iconSize = 16.dp,
-                    onClick = onToggleFullscreen,
-                )
             }
         }
     }

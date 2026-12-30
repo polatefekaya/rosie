@@ -45,6 +45,9 @@ class RosieClient(
         fun onVaultBlobResp(msg: VwpProtocol.VaultBlobRespMsg) {}
         fun onScreenFrame(msg: VwpProtocol.ScreenFrameMsg) {}
         fun onScreenWindows(items: List<VwpProtocol.ScreenWindowItem>) {}
+        fun onMediaSetup(msg: VwpProtocol.MediaSetupMsg) {}
+        fun onScreenAudio(msg: VwpProtocol.ScreenAudioMsg) {}
+        fun onClipboard(msg: VwpProtocol.ClipboardMsg) {}
     }
 
     data class ProbeResult(
@@ -328,6 +331,18 @@ class RosieClient(
             VwpProtocol.MSG_SCREEN_WINDOWS -> {
                 VwpProtocol.decodeScreenWindows(frame)?.let { items -> for (l in listeners) l.onScreenWindows(items) }
             }
+
+            VwpProtocol.MSG_MEDIA_SETUP -> {
+                VwpProtocol.decodeMediaSetup(frame)?.let { msg -> for (l in listeners) l.onMediaSetup(msg) }
+            }
+
+            VwpProtocol.MSG_SCREEN_AUDIO -> {
+                VwpProtocol.decodeScreenAudio(frame)?.let { msg -> for (l in listeners) l.onScreenAudio(msg) }
+            }
+
+            VwpProtocol.MSG_CLIPBOARD -> {
+                VwpProtocol.decodeClipboard(frame)?.let { msg -> for (l in listeners) l.onClipboard(msg) }
+            }
         }
     }
 
@@ -597,6 +612,35 @@ class RosieClient(
             ),
         )
         return if (sendRaw(frame)) id else 0
+    }
+
+    fun sendMediaSetup(
+        codecMask: Int,
+        codecPref: Int,
+        wantUdp: Boolean,
+        wantAudio: Boolean,
+    ): Boolean {
+        var flags = 0
+        if (wantUdp) flags = flags or VwpProtocol.MSETUP_FLAG_WANT_UDP
+        if (wantAudio) flags = flags or VwpProtocol.MSETUP_FLAG_WANT_AUDIO
+        val frame = VwpProtocol.encodeMediaSetup(
+            seqGen.incrementAndGet(),
+            VwpProtocol.MediaSetupMsg(
+                codecMask = codecMask,
+                codecPref = codecPref,
+                flags = flags,
+                audioCodec = 2,
+            ),
+        )
+        return sendRaw(frame)
+    }
+
+    fun sendClipboard(op: Int, text: String = ""): Boolean {
+        val frame = VwpProtocol.encodeClipboard(
+            seqGen.incrementAndGet(),
+            VwpProtocol.ClipboardMsg(op = op, text = text),
+        )
+        return sendRaw(frame)
     }
 
     fun sendLlmReq(

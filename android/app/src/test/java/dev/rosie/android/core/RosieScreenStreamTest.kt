@@ -1,5 +1,7 @@
 package dev.rosie.android.core
 
+import dev.rosie.android.net.RosieUdpCrypto
+import dev.rosie.android.net.UdpVideoReassembler
 import dev.rosie.android.net.VwpProtocol
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -313,5 +315,165 @@ class RosieScreenStreamTest {
         assertEquals("Typing URL", log.first().summary)
         assertEquals("Done!", log.last().summary)
         assertEquals(4, log.last().seq)
+    }
+
+    @Test
+    fun `VWP1_4 MEDIA_SETUP, SCREEN_AUDIO, CLIPBOARD, and POINTER_DOWN_UP round-trip`() {
+        val key = ByteArray(32) { i -> (0xA0 + i).toByte() }
+        val setupOrig = VwpProtocol.MediaSetupMsg(
+            codecMask = VwpProtocol.SCODEC_BIT_JPEG or VwpProtocol.SCODEC_BIT_H264 or VwpProtocol.SCODEC_BIT_HEVC or VwpProtocol.SCODEC_BIT_AV1,
+            codecPref = VwpProtocol.SCODEC_AV1,
+            flags = VwpProtocol.MSETUP_FLAG_WANT_UDP or VwpProtocol.MSETUP_FLAG_WANT_AUDIO or VwpProtocol.MSETUP_FLAG_IS_REPLY,
+            audioCodec = 2,
+            udpPort = 7878,
+            udpSessionId = 0x12345678,
+            udpKey = key,
+        )
+        val setupWire = VwpProtocol.encodeMediaSetup(11, setupOrig)
+        assertEquals(8 + 42, setupWire.size)
+        assertEquals(VwpProtocol.MSG_MEDIA_SETUP, VwpProtocol.decodeHeader(setupWire)!!.type)
+        val setupDec = VwpProtocol.decodeMediaSetup(setupWire)
+        assertNotNull(setupDec)
+        assertEquals(setupOrig.codecMask, setupDec!!.codecMask)
+        assertEquals(VwpProtocol.SCODEC_AV1, setupDec.codecPref)
+        assertTrue(setupDec.wantUdp)
+        assertTrue(setupDec.wantAudio)
+        assertTrue(setupDec.isReply)
+        assertEquals(7878, setupDec.udpPort)
+        assertEquals(0x12345678, setupDec.udpSessionId)
+        assertArrayEquals(key, setupDec.udpKey)
+
+        val pcm = ByteArray(640) { i -> (i and 0xFF).toByte() }
+        val audioOrig = VwpProtocol.ScreenAudioMsg(
+            audioSeq = 404,
+            sampleRate = 16000,
+            channels = 1,
+            codec = 2,
+            data = pcm,
+        )
+        val audioWire = VwpProtocol.encodeScreenAudio(12, audioOrig)
+        assertEquals(8 + 12 + 640, audioWire.size)
+        val audioDec = VwpProtocol.decodeScreenAudio(audioWire)
+        assertNotNull(audioDec)
+        assertEquals(404, audioDec!!.audioSeq)
+        assertEquals(16000, audioDec.sampleRate)
+        assertEquals(1, audioDec.channels)
+        assertEquals(2, audioDec.codec)
+        assertArrayEquals(pcm, audioDec.data)
+
+        val clipOrig = VwpProtocol.ClipboardMsg(VwpProtocol.CLIP_HOST_TEXT, "Merhaba Rosie 📋 AV1!")
+        val clipWire = VwpProtocol.encodeClipboard(13, clipOrig)
+        val clipDec = VwpProtocol.decodeClipboard(clipWire)
+        assertNotNull(clipDec)
+        assertEquals(clipOrig, clipDec)
+
+        val pd = VwpProtocol.RemoteInputMsg(reqId = 55, kind = VwpProtocol.RINPUT_POINTER_DOWN, button = 1, xNorm = 4321, yNorm = 8765)
+        val pu = VwpProtocol.RemoteInputMsg(reqId = 56, kind = VwpProtocol.RINPUT_POINTER_UP, button = 1, xNorm = 4999, yNorm = 8888)
+        assertEquals(pd, VwpProtocol.decodeRemoteInput(VwpProtocol.encodeRemoteInput(14, pd)))
+        assertEquals(pu, VwpProtocol.decodeRemoteInput(VwpProtocol.encodeRemoteInput(15, pu)))
+
+        // Truncated VWP1.4 frames fail closed
+        for (len in 0..49) {
+            val z = ByteArray(len)
+            if (len > 0) z[0] = VwpProtocol.VERSION.toByte()
+            assertNull(VwpProtocol.decodeMediaSetup(z))
+            if (len < 20) assertNull(VwpProtocol.decodeScreenAudio(z))
+            if (len < 13) assertNull(VwpProtocol.decodeClipboard(z))
+        }
+    }
+
+    @Test
+    fun `RosieUdpCrypto AES-256-GCM seals, authenticates, rejects tamper, direction mismatch, and replays`() {
+        val key = ByteArray(32) { i -> ((i * 19 + 7) and 0xFF).toByte() }
+        val pt = "AV1-low-latency-frame-payload".toByteArray()
+        val sealed = RosieUdpCrypto.seal(
+            key = key,
+            dir = RosieUdpCrypto.DIR_S2C,
+            pktType = RosieUdpCrypto.PKT_VIDEO_FRAG,
+            sessionId = 42,
+            nonceSeq = 100L,
+            plaintext = pt,
+        )
+        assertNotNull(sealed)
+        assertEquals(RosieUdpCrypto.HDR_BYTES + pt.size + RosieUdpCrypto.TAG_BYTES, sealed!!.size)
+
+        val replay = RosieUdpCrypto.ReplayWindow()
+        val opened = RosieUdpCrypto.open(key, RosieUdpCrypto.DIR_S2C, 42, replay, sealed)
+        assertNotNull(opened)
+        assertEquals(RosieUdpCrypto.PKT_VIDEO_FRAG, opened!!.pktType)
+        assertEquals(42, opened.sessionId)
+        assertEquals(100L, opened.nonceSeq)
+        assertArrayEquals(pt, opened.payload)
+
+        // Exact replay must be rejected
+        assertNull(RosieUdpCrypto.open(key, RosieUdpCrypto.DIR_S2C, 42, replay, sealed))
+
+        // Wrong direction (C2S instead of S2C) must fail GCM authentication
+        assertNull(RosieUdpCrypto.open(key, RosieUdpCrypto.DIR_C2S, 42, null, sealed))
+
+        // Wrong session ID must fail
+        assertNull(RosieUdpCrypto.open(key, RosieUdpCrypto.DIR_S2C, 99, null, sealed))
+
+        // Single-bit tamper in AAD header or ciphertext must fail GCM authentication
+        val badHeader = sealed.copyOf()
+        badHeader[3] = (badHeader[3].toInt() xor 0x01).toByte()
+        assertNull(RosieUdpCrypto.open(key, RosieUdpCrypto.DIR_S2C, 42, null, badHeader))
+
+        val badCt = sealed.copyOf()
+        badCt[20] = (badCt[20].toInt() xor 0x80).toByte()
+        assertNull(RosieUdpCrypto.open(key, RosieUdpCrypto.DIR_S2C, 42, null, badCt))
+
+        // Out-of-order within 64-packet window succeeds once then rejects replay
+        val pkt98 = RosieUdpCrypto.seal(key, RosieUdpCrypto.DIR_S2C, RosieUdpCrypto.PKT_AUDIO_PCM, 42, 98L, pt)!!
+        assertNotNull(RosieUdpCrypto.open(key, RosieUdpCrypto.DIR_S2C, 42, replay, pkt98))
+        assertNull(RosieUdpCrypto.open(key, RosieUdpCrypto.DIR_S2C, 42, replay, pkt98))
+    }
+
+    @Test
+    fun `UdpVideoReassembler reassembles out-of-order fragments and triggers loss callback on stale drop`() {
+        val completed = mutableListOf<VwpProtocol.ScreenFrameMsg>()
+        val losses = mutableListOf<Int>()
+        val reasm = UdpVideoReassembler(
+            onFrameComplete = { completed.add(it) },
+            onPacketLoss = { losses.add(it) },
+        )
+
+        fun makeFrag(seq: Int, idx: Int, cnt: Int, codec: Int, chunk: ByteArray): ByteArray {
+            val bb = ByteBuffer.allocate(RosieUdpCrypto.VIDEO_FRAG_HDR + chunk.size).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(seq)
+            bb.putShort(idx.toShort())
+            bb.putShort(cnt.toShort())
+            bb.put(VwpProtocol.SFRAME_FLAG_KEYFRAME.toByte())
+            bb.put(codec.toByte())
+            bb.putShort(1920); bb.putShort(1080)
+            bb.putShort(1280); bb.putShort(720)
+            bb.putShort(0); bb.putShort(0); bb.putShort(1280); bb.putShort(720)
+            bb.putShort(5000); bb.putShort(5000)
+            bb.putInt(2500)
+            bb.put(chunk)
+            return bb.array()
+        }
+
+        // Frame 10 arrives out of order: frag 2, frag 0, frag 1
+        val c0 = byteArrayOf(1, 2, 3)
+        val c1 = byteArrayOf(4, 5, 6, 7)
+        val c2 = byteArrayOf(8, 9)
+        reasm.feedFragment(makeFrag(10, 2, 3, VwpProtocol.SCODEC_AV1, c2))
+        reasm.feedFragment(makeFrag(10, 0, 3, VwpProtocol.SCODEC_AV1, c0))
+        assertEquals(0, completed.size)
+        reasm.feedFragment(makeFrag(10, 1, 3, VwpProtocol.SCODEC_AV1, c1))
+        assertEquals(1, completed.size)
+        assertEquals(10, completed[0].frameSeq)
+        assertEquals(VwpProtocol.SCODEC_AV1, completed[0].codec)
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 9), completed[0].data)
+        assertTrue(losses.isEmpty())
+
+        // Frame 11 loses frag 1; frame 12 arrives complete -> triggers instant packet loss callback for 11
+        reasm.feedFragment(makeFrag(11, 0, 2, VwpProtocol.SCODEC_HEVC, c0))
+        reasm.feedFragment(makeFrag(12, 0, 1, VwpProtocol.SCODEC_HEVC, c1))
+        assertEquals(listOf(11), losses)
+        assertEquals(2, completed.size)
+        assertEquals(12, completed[1].frameSeq)
+        assertArrayEquals(c1, completed[1].data)
     }
 }

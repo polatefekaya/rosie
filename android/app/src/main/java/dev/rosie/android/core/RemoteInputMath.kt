@@ -15,9 +15,20 @@ enum class ScreenPreset(
     val quality: Int,
     val autoQuality: Boolean,
 ) {
-    AUTO("Auto", 1280, 24, 72, true),
-    ULTRA_LOW("Ultra Low", 960, 30, 58, true),
-    SHARP("Sharp", 1440, 20, 82, false),
+    AUTO("Auto", 1280, 30, 72, true),
+    ULTRA_LOW("Ultra Low", 960, 45, 58, true),
+    SHARP("Sharp", 1440, 24, 82, false),
+}
+
+enum class ScreenCodecChoice(
+    val label: String,
+    val wireCodec: Int,
+) {
+    AUTO("Auto", 0),
+    AV1("AV1", 4),
+    HEVC("H.265", 3),
+    H264("H.264", 2),
+    JPEG("JPEG", 1),
 }
 
 enum class RemotePointerMode(val label: String) {

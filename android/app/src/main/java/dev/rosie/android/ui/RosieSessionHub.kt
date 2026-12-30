@@ -1,5 +1,7 @@
 package dev.rosie.android.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.os.Handler
@@ -7,10 +9,13 @@ import android.os.Looper
 import android.os.SystemClock
 import dev.rosie.android.core.AgentStepEntry
 import dev.rosie.android.core.RemoteInputMath
+import dev.rosie.android.core.ScreenCodecChoice
 import dev.rosie.android.core.ScreenPreset
 import dev.rosie.android.data.ChatSessionStore
 import dev.rosie.android.data.CompanionSyncParser
 import dev.rosie.android.data.DbStatsSnap
+import dev.rosie.android.data.DesktopAudioPlayer
+import dev.rosie.android.data.HardwareVideoDecoder
 import dev.rosie.android.data.KgEdgeItem
 import dev.rosie.android.data.MeetingDetailSnap
 import dev.rosie.android.data.MeetingLiveSnap
@@ -42,6 +47,7 @@ import dev.rosie.android.net.RosieClient
 import dev.rosie.android.net.RosieConfigData
 import dev.rosie.android.net.RosiePrefs
 import dev.rosie.android.net.RosieTtsPlayer
+import dev.rosie.android.net.RosieUdpMediaClient
 import dev.rosie.android.net.VwpProtocol
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -104,6 +110,7 @@ class RosieSessionHub(context: Context) {
     }
 
     val prefs = RosiePrefs(context)
+    private val appContext = context.applicationContext
     val chatStore = ChatSessionStore(PrefsBacking(context, "rosie_chat_store"))
     val workflowStore = WorkflowStore(PrefsBacking(context, "rosie_workflow_store"))
     val smartHomeStore = SmartHomeStore(PrefsBacking(context, "rosie_smarthome_store"))
@@ -177,6 +184,17 @@ class RosieSessionHub(context: Context) {
         private set
     var screenPreset: ScreenPreset = ScreenPreset.AUTO
         private set
+    var screenCodecChoice: ScreenCodecChoice = ScreenCodecChoice.AUTO
+        private set
+    var negotiatedScreenCodec: Int = VwpProtocol.SCODEC_JPEG
+        private set
+    var isUdpMediaActive: Boolean = false
+        private set
+    var desktopAudioEnabled: Boolean = false
+        private set
+    private val clientHwCodecMask: Int by lazy { HardwareVideoDecoder.probeHardwareCodecMask() }
+    @Volatile private var udpClient: RosieUdpMediaClient? = null
+    private val desktopAudio = DesktopAudioPlayer()
     var chatSnap: VwpProtocol.ChatSnapMsg = VwpProtocol.ChatSnapMsg()
         private set
     var pendingApproval: VwpProtocol.ApprovalReqMsg? = null
@@ -223,18 +241,58 @@ class RosieSessionHub(context: Context) {
         }
     }
 
+    private fun sendScreenAckFast(frameSeq: Int, decodeUs: Int, requestKeyframe: Boolean) {
+        if (!connected) return
+        val udp = udpClient
+        if (udp != null && udp.isReady && udp.sendAckOrNack(frameSeq, decodeUs, requestKeyframe)) {
+            return
+        }
+        client.sendScreenAck(
+            ackedSeq = frameSeq,
+            decodeUs = decodeUs,
+            suggestedFps = screenPreset.targetFps,
+            requestKeyframe = requestKeyframe,
+        )
+    }
+
     val screenCompositor = ScreenStreamCompositor(
         onAck = { frameSeq, decodeUs, requestKeyframe ->
-            if (connected) {
-                client.sendScreenAck(
-                    ackedSeq = frameSeq,
-                    decodeUs = decodeUs,
-                    suggestedFps = screenPreset.targetFps,
-                    requestKeyframe = requestKeyframe,
-                )
+            sendScreenAckFast(frameSeq, decodeUs, requestKeyframe)
+        },
+    )
+
+    val hwVideoDecoder = HardwareVideoDecoder(
+        onAck = { frameSeq, decodeUs, requestIdr ->
+            sendScreenAckFast(frameSeq, decodeUs, requestIdr)
+        },
+        onFatalCodecFallback = { failedCodec ->
+            mainHandler.post {
+                if (isScreenStreaming && negotiatedScreenCodec == failedCodec) {
+                    screenCodecChoice = ScreenCodecChoice.JPEG
+                    negotiatedScreenCodec = VwpProtocol.SCODEC_JPEG
+                    sendMediaSetupLocked()
+                    for (o in observers) {
+                        o.onScreenStreamChanged()
+                        o.onToast("Switched to JPEG fallback")
+                    }
+                }
             }
         },
     )
+
+    private fun routeIncomingScreenFrame(msg: VwpProtocol.ScreenFrameMsg) {
+        if (msg.codec == VwpProtocol.SCODEC_JPEG) {
+            screenCompositor.onIncomingFrame(msg)
+        } else {
+            hwVideoDecoder.onIncomingFrame(msg)
+        }
+    }
+
+    private fun routeIncomingScreenAudio(msg: VwpProtocol.ScreenAudioMsg) {
+        if (desktopAudioEnabled && msg.data.isNotEmpty()) {
+            desktopAudio.feedPcm16(msg.sampleRate, msg.channels, msg.data)
+        }
+    }
 
     val ttsPlayer = RosieTtsPlayer(
         onSpeakingChanged = { speaking ->
@@ -287,6 +345,10 @@ class RosieSessionHub(context: Context) {
                     if (isScreenStreaming) {
                         isScreenStreaming = false
                         screenCompositor.setActive(false)
+                        hwVideoDecoder.setActive(false)
+                        closeUdpClient()
+                        desktopAudio.setEnabled(false)
+                        desktopAudioEnabled = false
                         for (o in observers) o.onScreenStreamChanged()
                     }
                     vaultTransfer.onDisconnected()
@@ -569,13 +631,53 @@ class RosieSessionHub(context: Context) {
         }
 
         override fun onScreenFrame(msg: VwpProtocol.ScreenFrameMsg) {
-            screenCompositor.onIncomingFrame(msg)
+            routeIncomingScreenFrame(msg)
         }
 
         override fun onScreenWindows(items: List<VwpProtocol.ScreenWindowItem>) {
             mainHandler.post {
                 screenWindows = items
                 for (o in observers) o.onScreenStreamChanged()
+            }
+        }
+
+        override fun onMediaSetup(msg: VwpProtocol.MediaSetupMsg) {
+            mainHandler.post {
+                val chosen = if (msg.codecPref != VwpProtocol.SCODEC_AUTO) msg.codecPref else VwpProtocol.SCODEC_JPEG
+                negotiatedScreenCodec = chosen
+                if (msg.wantUdp && msg.udpPort > 0 && msg.udpSessionId != 0 && isScreenStreaming) {
+                    startUdpClient(cfg.host, msg.udpPort, msg.udpSessionId, msg.udpKey)
+                } else {
+                    closeUdpClient()
+                }
+                if (!msg.wantAudio && desktopAudioEnabled) {
+                    desktopAudioEnabled = false
+                    desktopAudio.setEnabled(false)
+                }
+                for (o in observers) o.onScreenStreamChanged()
+            }
+        }
+
+        override fun onScreenAudio(msg: VwpProtocol.ScreenAudioMsg) {
+            routeIncomingScreenAudio(msg)
+        }
+
+        override fun onClipboard(msg: VwpProtocol.ClipboardMsg) {
+            if (msg.op == VwpProtocol.CLIP_HOST_TEXT) {
+                mainHandler.post {
+                    try {
+                        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("Rosie Desktop", msg.text))
+                        for (o in observers) {
+                            o.onToast(
+                                if (msg.text.isNotEmpty()) "Copied from PC (${msg.text.length} chars)"
+                                else "PC clipboard is empty",
+                            )
+                        }
+                    } catch (_: Throwable) {
+                        for (o in observers) o.onToast("Could not write Android clipboard")
+                    }
+                }
             }
         }
 
@@ -1159,7 +1261,7 @@ class RosieSessionHub(context: Context) {
         }
     }
 
-    // ---------- Live Screen Sharing & Direct Remote Input (VWP1.3) ----------
+    // ---------- Live Screen Sharing & Direct Remote Input (VWP1.3 / VWP1.4) ----------
 
     val supportsLiveScreen: Boolean
         get() = lastHello?.hasExtCap(VwpProtocol.EXT_CAP_SCREEN) == true
@@ -1167,22 +1269,74 @@ class RosieSessionHub(context: Context) {
     val supportsRemoteInput: Boolean
         get() = lastHello?.hasExtCap(VwpProtocol.EXT_CAP_REMOTE_INPUT) == true
 
+    val supportsUdpMedia: Boolean
+        get() = lastHello?.hasExtCap(VwpProtocol.EXT_CAP_UDP_MEDIA) == true
+
+    val supportsDesktopAudio: Boolean
+        get() = lastHello?.hasExtCap(VwpProtocol.EXT_CAP_DESKTOP_AUDIO) == true
+
+    val supportsClipboard: Boolean
+        get() = lastHello?.hasExtCap(VwpProtocol.EXT_CAP_CLIPBOARD) == true
+
+    private fun startUdpClient(host: String, udpPort: Int, sessionId: Int, key: ByteArray) {
+        closeUdpClient()
+        if (host.isBlank() || udpPort <= 0 || sessionId == 0) return
+        val next = RosieUdpMediaClient(
+            host = host,
+            udpPort = udpPort,
+            sessionId = sessionId,
+            key = key,
+            onVideoFrame = { msg -> routeIncomingScreenFrame(msg) },
+            onAudioPacket = { msg -> routeIncomingScreenAudio(msg) },
+            onUdpStateChanged = { ready ->
+                mainHandler.post {
+                    isUdpMediaActive = ready
+                    for (o in observers) o.onScreenStreamChanged()
+                }
+            },
+        )
+        udpClient = next
+        next.start()
+    }
+
+    private fun closeUdpClient() {
+        val prev = udpClient
+        udpClient = null
+        prev?.close()
+        isUdpMediaActive = false
+    }
+
+    private fun sendMediaSetupLocked() {
+        if (!connected) return
+        client.sendMediaSetup(
+            codecMask = clientHwCodecMask,
+            codecPref = screenCodecChoice.wireCodec,
+            wantUdp = supportsUdpMedia,
+            wantAudio = desktopAudioEnabled && supportsDesktopAudio,
+        )
+    }
+
     fun startScreenStream(preset: ScreenPreset = screenPreset, winId: Long = activeScreenWinId): Boolean {
         screenPreset = preset
         activeScreenWinId = winId
         if (!connected) {
             isScreenStreaming = false
             screenCompositor.setActive(false)
+            hwVideoDecoder.setActive(false)
+            closeUdpClient()
             for (o in observers) o.onScreenStreamChanged()
             return false
         }
         screenCompositor.setActive(true)
+        hwVideoDecoder.setActive(true)
         isScreenStreaming = true
+        // Negotiate hardware codec (AV1/HEVC/H.264/JPEG) + AEAD-UDP + Audio BEFORE starting stream!
+        sendMediaSetupLocked()
         val ok = client.sendScreenCtrl(
             op = VwpProtocol.SCTRL_START,
             targetFps = preset.targetFps,
             quality = preset.quality,
-            flags = if (preset.autoQuality) 1 else 0,
+            flags = if (preset.autoQuality) VwpProtocol.SCTRL_FLAG_AUTO_QUALITY else 0,
             maxDim = preset.maxDim,
             winId = winId,
         )
@@ -1191,6 +1345,8 @@ class RosieSessionHub(context: Context) {
         } else {
             isScreenStreaming = false
             screenCompositor.setActive(false)
+            hwVideoDecoder.setActive(false)
+            closeUdpClient()
         }
         for (o in observers) o.onScreenStreamChanged()
         return ok
@@ -1200,11 +1356,63 @@ class RosieSessionHub(context: Context) {
         val wasStreaming = isScreenStreaming
         isScreenStreaming = false
         screenCompositor.setActive(false)
+        hwVideoDecoder.setActive(false)
+        closeUdpClient()
+        desktopAudio.setEnabled(false)
+        desktopAudioEnabled = false
         if (connected && wasStreaming) {
             client.sendScreenCtrl(op = VwpProtocol.SCTRL_STOP)
             client.sendRemoteInput(kind = VwpProtocol.RINPUT_RELEASE_ALL)
         }
         for (o in observers) o.onScreenStreamChanged()
+    }
+
+    fun setScreenCodecChoice(choice: ScreenCodecChoice) {
+        screenCodecChoice = choice
+        if (connected && isScreenStreaming) {
+            sendMediaSetupLocked()
+            client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
+        }
+        for (o in observers) o.onScreenStreamChanged()
+    }
+
+    fun toggleDesktopAudio(): Boolean {
+        val next = !desktopAudioEnabled
+        if (next && !supportsDesktopAudio) {
+            for (o in observers) o.onToast("Desktop audio not available on host")
+            return false
+        }
+        desktopAudioEnabled = next
+        desktopAudio.setEnabled(next)
+        if (connected && isScreenStreaming) {
+            sendMediaSetupLocked()
+        }
+        for (o in observers) o.onScreenStreamChanged()
+        return next
+    }
+
+    fun sendClipboardToDesktop(): Boolean {
+        if (!connected) return false
+        val text = try {
+            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.primaryClip?.getItemAt(0)?.coerceToText(appContext)?.toString().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        if (text.isEmpty()) {
+            for (o in observers) o.onToast("Android clipboard is empty")
+            return false
+        }
+        val ok = client.sendClipboard(VwpProtocol.CLIP_SET_HOST, text)
+        if (ok) {
+            for (o in observers) o.onToast("Sent clipboard to PC")
+        }
+        return ok
+    }
+
+    fun requestDesktopClipboard(): Boolean {
+        if (!connected) return false
+        return client.sendClipboard(VwpProtocol.CLIP_GET_HOST)
     }
 
     fun updateScreenPreset(preset: ScreenPreset) {
@@ -1248,9 +1456,33 @@ class RosieSessionHub(context: Context) {
         return client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
     }
 
-    fun sendRemoteMove(xNorm: Int, yNorm: Int): Boolean =
-        connected && client.sendRemoteInput(
+    fun sendRemoteMove(xNorm: Int, yNorm: Int): Boolean {
+        if (!connected) return false
+        val x = xNorm.coerceIn(0, 10000)
+        val y = yNorm.coerceIn(0, 10000)
+        val udp = udpClient
+        if (udp != null && udp.isReady && udp.sendPointerMove(VwpProtocol.RINPUT_MOVE, 0, x, y)) {
+            return true
+        }
+        return client.sendRemoteInput(
             kind = VwpProtocol.RINPUT_MOVE,
+            xNorm = x,
+            yNorm = y,
+        ) > 0
+    }
+
+    fun sendRemotePointerDown(xNorm: Int, yNorm: Int, button: Int = 1): Boolean =
+        connected && client.sendRemoteInput(
+            kind = VwpProtocol.RINPUT_POINTER_DOWN,
+            button = button,
+            xNorm = xNorm.coerceIn(0, 10000),
+            yNorm = yNorm.coerceIn(0, 10000),
+        ) > 0
+
+    fun sendRemotePointerUp(xNorm: Int, yNorm: Int, button: Int = 1): Boolean =
+        connected && client.sendRemoteInput(
+            kind = VwpProtocol.RINPUT_POINTER_UP,
+            button = button,
             xNorm = xNorm.coerceIn(0, 10000),
             yNorm = yNorm.coerceIn(0, 10000),
         ) > 0
@@ -1518,6 +1750,8 @@ class RosieSessionHub(context: Context) {
     fun shutdown() {
         stopScreenStream()
         screenCompositor.close()
+        hwVideoDecoder.close()
+        desktopAudio.close()
         stopMicCapture(cancel = true)
         ttsPlayer.release()
         vaultTransfer.shutdown()

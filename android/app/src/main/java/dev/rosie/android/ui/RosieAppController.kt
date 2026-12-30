@@ -10,6 +10,7 @@ import dev.rosie.android.core.ComposerMode
 import dev.rosie.android.core.DesktopTab
 import dev.rosie.android.core.RosieNavStack
 import dev.rosie.android.core.RosieRoute
+import dev.rosie.android.core.ScreenCodecChoice
 import dev.rosie.android.core.ScreenPreset
 import dev.rosie.android.data.ChatSessionStore
 import dev.rosie.android.data.DbStatsSnap
@@ -87,8 +88,15 @@ data class RosieUiState(
     val activeScreenWinId: Long = 0L,
     val isScreenStreaming: Boolean = false,
     val screenPreset: ScreenPreset = ScreenPreset.AUTO,
+    val screenCodecChoice: ScreenCodecChoice = ScreenCodecChoice.AUTO,
+    val negotiatedScreenCodec: Int = VwpProtocol.SCODEC_JPEG,
+    val isUdpMediaActive: Boolean = false,
+    val desktopAudioEnabled: Boolean = false,
     val supportsLiveScreen: Boolean = false,
     val supportsRemoteInput: Boolean = false,
+    val supportsUdpMedia: Boolean = false,
+    val supportsDesktopAudio: Boolean = false,
+    val supportsClipboard: Boolean = false,
     val pendingApproval: VwpProtocol.ApprovalReqMsg? = null,
     val lastRemoteDictation: String = "",
     val workflows: List<WorkflowStore.WorkflowItem> = emptyList(),
@@ -332,8 +340,15 @@ class RosieAppController(val hub: RosieSessionHub) {
         activeScreenWinId = hub.activeScreenWinId,
         isScreenStreaming = hub.isScreenStreaming,
         screenPreset = hub.screenPreset,
+        screenCodecChoice = hub.screenCodecChoice,
+        negotiatedScreenCodec = hub.negotiatedScreenCodec,
+        isUdpMediaActive = hub.isUdpMediaActive,
+        desktopAudioEnabled = hub.desktopAudioEnabled,
         supportsLiveScreen = hub.supportsLiveScreen,
         supportsRemoteInput = hub.supportsRemoteInput,
+        supportsUdpMedia = hub.supportsUdpMedia,
+        supportsDesktopAudio = hub.supportsDesktopAudio,
+        supportsClipboard = hub.supportsClipboard,
         pendingApproval = hub.pendingApproval,
         lastRemoteDictation = hub.lastRemoteDictationText,
         workflows = hub.workflowStore.list(),
