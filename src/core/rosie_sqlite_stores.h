@@ -30,6 +30,7 @@
 #include "core/rosie_meeting.h"
 #include "core/rosie_memory.h"
 #include "core/rosie_speaker.h"
+#include "core/rosie_vault_rag.h"
 #include "core/rosie_workflow_state.h"
 
 #include <stdbool.h>
@@ -175,6 +176,20 @@ size_t rosie_memdb_format_facts_json(RosieDb *db,
                                      char *out,
                                      size_t out_cap);
 
+size_t rosie_memdb_format_kg_json(RosieDb *db,
+                                  const RosieAuthzCtx *authz,
+                                  char *out,
+                                  size_t out_cap);
+
+size_t rosie_memdb_format_episodes_json(RosieDb *db,
+                                        const RosieAuthzCtx *authz,
+                                        char *out,
+                                        size_t out_cap);
+
+bool   rosie_memdb_kg_forget_edge(RosieDb *db,
+                                  const RosieAuthzCtx *authz,
+                                  int64_t edge_id);
+
 bool   rosie_memdb_add_episode(RosieDb *db,
                                const RosieAuthzCtx *authz,
                                const char *source_kind,
@@ -258,11 +273,26 @@ size_t rosie_unified_search(RosieDb *db,
                             RosieUnifiedHit *hits_out,
                             size_t max_hits);
 
+/* Hybrid FTS5 + Semantic Vector RRF search across Drop-Vault files, Meetings, Chats, Memory & History! */
+size_t rosie_unified_search_hybrid(RosieDb *db,
+                                   const RosieAuthzCtx *authz,
+                                   const RosieEmbedder *embedder_opt,
+                                   const char *query,
+                                   RosieUnifiedHit *hits_out,
+                                   size_t max_hits);
+
 size_t rosie_unified_search_json(RosieDb *db,
                                  const RosieAuthzCtx *authz,
                                  const char *query,
                                  char *out,
                                  size_t out_cap);
+
+size_t rosie_unified_search_hybrid_json(RosieDb *db,
+                                        const RosieAuthzCtx *authz,
+                                        const RosieEmbedder *embedder_opt,
+                                        const char *query,
+                                        char *out,
+                                        size_t out_cap);
 
 typedef struct {
     int      schema_version;

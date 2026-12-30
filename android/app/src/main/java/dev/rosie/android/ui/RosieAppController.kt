@@ -11,11 +11,13 @@ import dev.rosie.android.core.RosieNavStack
 import dev.rosie.android.core.RosieRoute
 import dev.rosie.android.data.ChatSessionStore
 import dev.rosie.android.data.DbStatsSnap
+import dev.rosie.android.data.KgEdgeItem
 import dev.rosie.android.data.MeetingDetailSnap
 import dev.rosie.android.data.MeetingLiveSnap
 import dev.rosie.android.data.MeetingSummaryItem
 import dev.rosie.android.data.MeetingTaskItem
 import dev.rosie.android.data.MeetingTemplateItem
+import dev.rosie.android.data.MemoryEpisodeItem
 import dev.rosie.android.data.MemoryFactItem
 import dev.rosie.android.data.ModelRegistrySnap
 import dev.rosie.android.data.ModelSpecItem
@@ -86,6 +88,8 @@ data class RosieUiState(
     val vaultTrash: List<VaultFileItem> = emptyList(),
     val dbStats: DbStatsSnap = DbStatsSnap(),
     val memories: List<MemoryFactItem> = emptyList(),
+    val kgEdges: List<KgEdgeItem> = emptyList(),
+    val episodes: List<MemoryEpisodeItem> = emptyList(),
     val unifiedHits: List<UnifiedSearchHit> = emptyList(),
     val isUnifiedSearching: Boolean = false,
     val pendingUploads: List<VaultTransferManager.PendingUploadSnap> = emptyList(),
@@ -320,6 +324,8 @@ class RosieAppController(val hub: RosieSessionHub) {
         vaultTrash = hub.vaultTrash,
         dbStats = hub.dbStats,
         memories = hub.memories,
+        kgEdges = hub.kgEdges,
+        episodes = hub.episodes,
         unifiedHits = unifiedHits,
         isUnifiedSearching = isUnifiedSearching,
         pendingUploads = hub.pendingUploads,

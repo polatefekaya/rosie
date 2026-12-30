@@ -8,11 +8,13 @@ import android.os.SystemClock
 import dev.rosie.android.data.ChatSessionStore
 import dev.rosie.android.data.CompanionSyncParser
 import dev.rosie.android.data.DbStatsSnap
+import dev.rosie.android.data.KgEdgeItem
 import dev.rosie.android.data.MeetingDetailSnap
 import dev.rosie.android.data.MeetingLiveSnap
 import dev.rosie.android.data.MeetingSummaryItem
 import dev.rosie.android.data.MeetingTaskItem
 import dev.rosie.android.data.MeetingTemplateItem
+import dev.rosie.android.data.MemoryEpisodeItem
 import dev.rosie.android.data.MemoryFactItem
 import dev.rosie.android.data.ModelRegistrySnap
 import dev.rosie.android.data.PrefsBacking
@@ -139,6 +141,10 @@ class RosieSessionHub(context: Context) {
     var dbStats: DbStatsSnap = DbStatsSnap()
         private set
     var memories: List<MemoryFactItem> = emptyList()
+        private set
+    var kgEdges: List<KgEdgeItem> = emptyList()
+        private set
+    var episodes: List<MemoryEpisodeItem> = emptyList()
         private set
     var pendingUploads: List<VaultTransferManager.PendingUploadSnap> = emptyList()
         private set
@@ -545,6 +551,8 @@ class RosieSessionHub(context: Context) {
         vaultTrash = bundle.vaultTrash
         dbStats = bundle.dbStats
         memories = bundle.memories
+        kgEdges = bundle.kgEdges
+        episodes = bundle.episodes
 
         // Keep local vault overview populated when user hasn't run a specific search yet
         if (vaultStore.lastQuery.isBlank() && bundle.vaultOverview.isNotBlank()) {
@@ -872,6 +880,9 @@ class RosieSessionHub(context: Context) {
 
     fun forgetMemoryFact(idOrQuery: String): Boolean =
         sendCompanionOp("memory_forget|${cleanPipe(idOrQuery)}")
+
+    fun forgetKgEdge(edgeId: Long): Boolean =
+        sendCompanionOp("kg_forget|$edgeId")
 
     // ---------- Headless Phone Chat & Voice-to-Chat (NEVER wakes desktop HUD/speakers) ----------
 

@@ -399,6 +399,35 @@ static const char *const k_schema_v2_stmts[] = {
     "  ON workflow_runs(slug, started_us DESC);"
 };
 
+/* Schema v3 statements: L2-normalized float32 vector BLOB tables for hybrid semantic RRF search
+ * across Drop-Vault chunks, Personal Memory facts, and Meetings (zero C++ extension deps!). */
+static const char *const k_schema_v3_stmts[] = {
+    "CREATE TABLE IF NOT EXISTS vault_chunk_vecs ("
+    "  chunk_id  INTEGER PRIMARY KEY REFERENCES vault_chunks(chunk_id) ON DELETE CASCADE,"
+    "  model     TEXT NOT NULL,"
+    "  dim       INTEGER NOT NULL,"
+    "  vec       BLOB NOT NULL,"
+    "  updated_s INTEGER NOT NULL"
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_vault_chunk_vecs_model ON vault_chunk_vecs(model, dim);",
+
+    "CREATE TABLE IF NOT EXISTS memory_fact_vecs ("
+    "  fact_id   INTEGER PRIMARY KEY REFERENCES memory_facts(fact_id) ON DELETE CASCADE,"
+    "  model     TEXT NOT NULL,"
+    "  dim       INTEGER NOT NULL,"
+    "  vec       BLOB NOT NULL,"
+    "  updated_s INTEGER NOT NULL"
+    ");",
+
+    "CREATE TABLE IF NOT EXISTS meeting_vecs ("
+    "  meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,"
+    "  model      TEXT NOT NULL,"
+    "  dim        INTEGER NOT NULL,"
+    "  vec        BLOB NOT NULL,"
+    "  updated_s  INTEGER NOT NULL"
+    ");"
+};
+
 static bool db_apply_migrations(sqlite3 *h) {
     int ver = db_get_user_version_raw(h);
     if (ver < 0) return false;
@@ -429,6 +458,20 @@ static bool db_apply_migrations(sqlite3 *h) {
             return false;
         }
         ver = 2;
+    }
+    if (ver == 2) {
+        if (!db_exec_raw(h, "BEGIN IMMEDIATE;", NULL, 0u)) return false;
+        for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_schema_v3_stmts); i++) {
+            if (!db_exec_raw(h, k_schema_v3_stmts[i], NULL, 0u)) {
+                (void)db_exec_raw(h, "ROLLBACK;", NULL, 0u);
+                return false;
+            }
+        }
+        if (!db_exec_raw(h, "PRAGMA user_version = 3; COMMIT;", NULL, 0u)) {
+            (void)db_exec_raw(h, "ROLLBACK;", NULL, 0u);
+            return false;
+        }
+        ver = 3;
     }
     return ver == ROSIE_DB_SCHEMA_VERSION;
 }

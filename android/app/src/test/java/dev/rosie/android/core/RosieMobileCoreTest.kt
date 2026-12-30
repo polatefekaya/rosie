@@ -265,17 +265,24 @@ class RosieMobileCoreTest {
               "activeSpeaker":"Polat",
               "settings":{"lang":"en"},
               "vaultOverview":"",
-              "dbStats":{"schemaVersion":2,"healthy":true,"vaultFiles":5,"meetings":3,"openTasks":2,"chatSessions":4,"chatMessages":22,"memoryFacts":7,"kgEdges":6,"historyEntries":19,"speakerProfiles":2,"iotDevices":4,"workflowRuns":8},
-              "memories":[{"id":12,"scope":"private","category":"preference","key":"editor","value":"Neovim C17","pinned":true,"updated_s":1798570000}]
+              "dbStats":{"schemaVersion":3,"healthy":true,"vaultFiles":5,"meetings":3,"openTasks":2,"chatSessions":4,"chatMessages":22,"memoryFacts":7,"kgEdges":6,"historyEntries":19,"speakerProfiles":2,"iotDevices":4,"workflowRuns":8},
+              "memories":[{"id":12,"scope":"private","category":"preference","key":"editor","value":"Neovim C17","pinned":true,"updated_s":1798570000}],
+              "kgEdges":[{"id":41,"src_kind":"person","src":"Polat","rel":"uses","dst_kind":"tool","dst":"Arch Linux","source_kind":"chat","source_id":"s1","confidence":0.85,"updated_s":1798570001}],
+              "episodes":[{"id":7,"source_kind":"meeting","source_id":"m1","summary":"Meeting 'SQLite Kickoff': Move all stores","created_s":1798570002}]
             }
         """.trimIndent()
         val dbBundle = dev.rosie.android.data.CompanionSyncParser.parse(dbBundleJson)!!
-        assertEquals(2, dbBundle.dbStats.schemaVersion)
+        assertEquals(3, dbBundle.dbStats.schemaVersion)
         assertTrue(dbBundle.dbStats.healthy)
         assertEquals(5, dbBundle.dbStats.vaultFiles)
         assertEquals(7, dbBundle.dbStats.memoryFacts)
         assertEquals(1, dbBundle.memories.size)
         assertEquals("Neovim C17", dbBundle.memories[0].value)
+        assertEquals(1, dbBundle.kgEdges.size)
+        assertEquals("uses", dbBundle.kgEdges[0].rel)
+        assertEquals("Arch Linux", dbBundle.kgEdges[0].dst)
+        assertEquals(1, dbBundle.episodes.size)
+        assertEquals("meeting", dbBundle.episodes[0].sourceKind)
 
         val uHits = dev.rosie.android.data.CompanionSyncParser.parseUnifiedSearch(
             """{"ok":true,"hits":[{"kind":"meeting","id":"m1","title":"SQLite Kickoff","snippet":"Move all stores","scope":"private","ts":1700000000},{"kind":"memory","id":"12","title":"editor","snippet":"Neovim C17","scope":"private","ts":1700000001}]}""",

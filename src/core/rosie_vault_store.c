@@ -13,6 +13,7 @@
 #endif
 
 #include "core/rosie_vault_store.h"
+#include "core/rosie_embedder.h"
 
 #include <sqlite3.h>
 
@@ -431,6 +432,48 @@ void rosie_vault_store_set_enc_key(RosieVaultStore *vs, const uint8_t key_opt[RO
 void rosie_vault_store_set_encrypt_default(RosieVaultStore *vs, bool enabled) {
     if (!vs) return;
     vs->encrypt_by_default = enabled;
+}
+
+void rosie_vault_store_set_embedder(RosieVaultStore *vs, const RosieEmbedder *embedder_opt) {
+    if (!vs) return;
+    if (embedder_opt && embedder_opt->embed && embedder_opt->dim > 0u) {
+        vs->embedder     = *embedder_opt;
+        vs->has_embedder = true;
+    } else {
+        memset(&vs->embedder, 0, sizeof(vs->embedder));
+        vs->has_embedder = false;
+    }
+}
+
+void rosie_vault_store_set_context_summarizer(RosieVaultStore *vs,
+                                              RosieContextSummarizerFn fn_opt,
+                                              void *userdata) {
+    if (!vs) return;
+    vs->ctx_summarizer    = fn_opt;
+    vs->ctx_summarizer_ud = userdata;
+}
+
+bool rosie_vault_default_context_prefix(void *userdata,
+                                        const char *doc_title,
+                                        const char *breadcrumb,
+                                        const char *chunk_text,
+                                        char *prefix_out,
+                                        size_t prefix_cap) {
+    (void)userdata;
+    if (!prefix_out || prefix_cap < 16u) return false;
+    const char *ttl = (doc_title && *doc_title) ? doc_title : "Document";
+    const char *bc  = (breadcrumb && *breadcrumb) ? breadcrumb : ttl;
+    char lead[96] = "";
+    if (chunk_text && *chunk_text) {
+        size_t w = 0u;
+        for (const char *p = chunk_text; *p && w + 1u < sizeof(lead); p++) {
+            if (*p == '\n' || *p == '\r') { if (w > 16u) break; lead[w++] = ' '; }
+            else lead[w++] = *p;
+        }
+        lead[w] = '\0';
+    }
+    snprintf(prefix_out, prefix_cap, "From %s (%s): %s", ttl, bc, lead);
+    return true;
 }
 
 /* ---------- 3. Resumable Chunked Upload Saga ---------- */
@@ -1500,6 +1543,238 @@ bool rosie_vault_process_next_job(RosieVaultStore *vs,
         return true;
     }
 
+    /* Stage 2B: Contextual chunk prefix generation + FTS refresh */
+    if (strcmp(job_type, "CONTEXTUALIZE") == 0) {
+        typedef struct { int64_t cid; char bc[256]; char *raw; char *folded; char old_ctx[256]; char new_ctx[256]; } CtxChunk;
+        CtxChunk *items = NULL;
+        size_t ni = 0u, cap_i = 0u;
+        rosie_db_lock(vs_db(vs));
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(vs_db(vs)->handle,
+                "SELECT chunk_id, breadcrumb, raw_text, folded_text, context_prefix FROM vault_chunks "
+                "WHERE file_id = ? ORDER BY chunk_idx ASC;", -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, file_id, -1, SQLITE_TRANSIENT);
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                if (ni >= cap_i) {
+                    size_t nc_i = cap_i ? cap_i * 2u : 16u;
+                    CtxChunk *tmp = (CtxChunk *)realloc(items, nc_i * sizeof(*tmp));
+                    if (!tmp) break;
+                    items = tmp;
+                    cap_i = nc_i;
+                }
+                CtxChunk *it = &items[ni++];
+                memset(it, 0, sizeof(*it));
+                it->cid    = sqlite3_column_int64(q, 0);
+                rosie_strlcpy(it->bc, (const char *)sqlite3_column_text(q, 1), sizeof(it->bc));
+                it->raw    = rosie_strdup((const char *)sqlite3_column_text(q, 2));
+                it->folded = rosie_strdup((const char *)sqlite3_column_text(q, 3));
+                rosie_strlcpy(it->old_ctx, (const char *)sqlite3_column_text(q, 4), sizeof(it->old_ctx));
+            }
+            sqlite3_finalize(q);
+        }
+        rosie_db_unlock(vs_db(vs));
+
+        bool any_ctx = false;
+        if (vs->ctx_summarizer) {
+            for (size_t i = 0u; i < ni; i++) {
+                if (vs->ctx_summarizer(vs->ctx_summarizer_ud, rec.title, items[i].bc,
+                                       items[i].raw ? items[i].raw : "",
+                                       items[i].new_ctx, sizeof(items[i].new_ctx)) &&
+                    items[i].new_ctx[0]) {
+                    any_ctx = true;
+                }
+            }
+        }
+
+        rosie_db_lock(vs_db(vs));
+        if (rosie_db_begin_immediate(vs_db(vs))) {
+            char *ft_title = fold_utf8_text(rec.title);
+            for (size_t i = 0u; i < ni; i++) {
+                if (!items[i].new_ctx[0]) continue;
+                char *ft_bc      = fold_utf8_text(items[i].bc);
+                char *ft_old_ctx = fold_utf8_text(items[i].old_ctx);
+                char *ft_new_ctx = fold_utf8_text(items[i].new_ctx);
+                sqlite3_stmt *df = NULL;
+                if (sqlite3_prepare_v2(vs_db(vs)->handle,
+                        "INSERT INTO vault_chunks_fts(vault_chunks_fts, rowid, title, breadcrumb, folded_text, context_prefix) "
+                        "VALUES('delete', ?, ?, ?, ?, ?);", -1, &df, NULL) == SQLITE_OK) {
+                    sqlite3_bind_int64(df, 1, items[i].cid);
+                    sqlite3_bind_text(df, 2, ft_title ? ft_title : "", -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(df, 3, ft_bc ? ft_bc : "", -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(df, 4, items[i].folded ? items[i].folded : "", -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(df, 5, ft_old_ctx ? ft_old_ctx : "", -1, SQLITE_TRANSIENT);
+                    (void)sqlite3_step(df);
+                    sqlite3_finalize(df);
+                }
+                sqlite3_stmt *uc = NULL;
+                if (sqlite3_prepare_v2(vs_db(vs)->handle,
+                        "UPDATE vault_chunks SET context_prefix = ? WHERE chunk_id = ?;",
+                        -1, &uc, NULL) == SQLITE_OK) {
+                    sqlite3_bind_text(uc, 1, items[i].new_ctx, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_int64(uc, 2, items[i].cid);
+                    (void)sqlite3_step(uc);
+                    sqlite3_finalize(uc);
+                }
+                sqlite3_stmt *af = NULL;
+                if (sqlite3_prepare_v2(vs_db(vs)->handle,
+                        "INSERT INTO vault_chunks_fts(rowid, title, breadcrumb, folded_text, context_prefix) "
+                        "VALUES(?, ?, ?, ?, ?);", -1, &af, NULL) == SQLITE_OK) {
+                    sqlite3_bind_int64(af, 1, items[i].cid);
+                    sqlite3_bind_text(af, 2, ft_title ? ft_title : "", -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(af, 3, ft_bc ? ft_bc : "", -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(af, 4, items[i].folded ? items[i].folded : "", -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(af, 5, ft_new_ctx ? ft_new_ctx : "", -1, SQLITE_TRANSIENT);
+                    (void)sqlite3_step(af);
+                    sqlite3_finalize(af);
+                }
+                free(ft_bc);
+                free(ft_old_ctx);
+                free(ft_new_ctx);
+            }
+            free(ft_title);
+            if (any_ctx) {
+                sqlite3_stmt *uf = NULL;
+                if (sqlite3_prepare_v2(vs_db(vs)->handle,
+                        "UPDATE vault_files SET index_state = ?, updated_s = ? WHERE file_id = ?;",
+                        -1, &uf, NULL) == SQLITE_OK) {
+                    sqlite3_bind_int(uf, 1, ROSIE_VINDEX_READY_CONTEXTUAL);
+                    sqlite3_bind_int64(uf, 2, now);
+                    sqlite3_bind_text(uf, 3, file_id, -1, SQLITE_TRANSIENT);
+                    (void)sqlite3_step(uf);
+                    sqlite3_finalize(uf);
+                }
+                if (vs->has_embedder) {
+                    sqlite3_stmt *ej = NULL;
+                    if (sqlite3_prepare_v2(vs_db(vs)->handle,
+                            "INSERT INTO vault_outbox_jobs(job_type, file_id, state, attempts, max_attempts,"
+                            " next_run_s, lease_until_s, last_error, created_s, updated_s)"
+                            " VALUES('EMBED_CHUNKS', ?, 'PENDING', 0, 3, ?, 0, '', ?, ?);",
+                            -1, &ej, NULL) == SQLITE_OK) {
+                        sqlite3_bind_text(ej, 1, file_id, -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_int64(ej, 2, now);
+                        sqlite3_bind_int64(ej, 3, now);
+                        sqlite3_bind_int64(ej, 4, now);
+                        (void)sqlite3_step(ej);
+                        sqlite3_finalize(ej);
+                    }
+                }
+            }
+            sqlite3_stmt *uj = NULL;
+            if (sqlite3_prepare_v2(vs_db(vs)->handle,
+                    "UPDATE vault_outbox_jobs SET state = 'DONE', last_error = '', updated_s = ? WHERE job_id = ?;",
+                    -1, &uj, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(uj, 1, now);
+                sqlite3_bind_int64(uj, 2, job_id);
+                (void)sqlite3_step(uj);
+                sqlite3_finalize(uj);
+            }
+            (void)rosie_db_commit(vs_db(vs));
+        }
+        rosie_db_unlock(vs_db(vs));
+        for (size_t i = 0u; i < ni; i++) { free(items[i].raw); free(items[i].folded); }
+        free(items);
+        return true;
+    }
+
+    /* Stage 2A: Compute L2-normalized float32 embeddings into `vault_chunk_vecs` */
+    if (strcmp(job_type, "EMBED_CHUNKS") == 0) {
+        typedef struct { int64_t cid; char *text; float *vec; bool ok; } EmbChunk;
+        EmbChunk *items = NULL;
+        size_t ni = 0u, cap_i = 0u;
+        uint32_t dim = vs->has_embedder ? vs->embedder.dim : 0u;
+        const char *mname = (vs->has_embedder && vs->embedder.name) ? vs->embedder.name : "embed";
+
+        if (vs->has_embedder && dim > 0u && dim <= ROSIE_EMBED_MAX_DIM) {
+            rosie_db_lock(vs_db(vs));
+            sqlite3_stmt *q = NULL;
+            if (sqlite3_prepare_v2(vs_db(vs)->handle,
+                    "SELECT chunk_id, breadcrumb, context_prefix, raw_text FROM vault_chunks "
+                    "WHERE file_id = ? ORDER BY chunk_idx ASC;", -1, &q, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(q, 1, file_id, -1, SQLITE_TRANSIENT);
+                while (sqlite3_step(q) == SQLITE_ROW) {
+                    if (ni >= cap_i) {
+                        size_t nc_i = cap_i ? cap_i * 2u : 16u;
+                        EmbChunk *tmp = (EmbChunk *)realloc(items, nc_i * sizeof(*tmp));
+                        if (!tmp) break;
+                        items = tmp;
+                        cap_i = nc_i;
+                    }
+                    EmbChunk *it = &items[ni++];
+                    memset(it, 0, sizeof(*it));
+                    it->cid = sqlite3_column_int64(q, 0);
+                    const char *bc  = (const char *)sqlite3_column_text(q, 1);
+                    const char *ctx = (const char *)sqlite3_column_text(q, 2);
+                    const char *raw_t = (const char *)sqlite3_column_text(q, 3);
+                    RosieStr combo;
+                    rosie_str_init(&combo, 512u);
+                    if (ctx && *ctx) { rosie_str_append(&combo, ctx); rosie_str_append_char(&combo, '\n'); }
+                    else if (bc && *bc) { rosie_str_append(&combo, bc); rosie_str_append_char(&combo, '\n'); }
+                    if (raw_t && *raw_t) rosie_str_append(&combo, raw_t);
+                    it->text = rosie_str_take(&combo);
+                }
+                sqlite3_finalize(q);
+            }
+            rosie_db_unlock(vs_db(vs));
+
+            for (size_t i = 0u; i < ni; i++) {
+                items[i].vec = (float *)calloc(dim, sizeof(float));
+                if (items[i].vec && items[i].text &&
+                    vs->embedder.embed(vs->embedder.ctx, items[i].text, items[i].vec, dim)) {
+                    (void)rosie_vec_l2_normalize_f32(items[i].vec, dim);
+                    items[i].ok = true;
+                }
+            }
+        }
+
+        size_t embedded = 0u;
+        rosie_db_lock(vs_db(vs));
+        if (rosie_db_begin_immediate(vs_db(vs))) {
+            for (size_t i = 0u; i < ni; i++) {
+                if (!items[i].ok) continue;
+                sqlite3_stmt *iv = NULL;
+                if (sqlite3_prepare_v2(vs_db(vs)->handle,
+                        "INSERT INTO vault_chunk_vecs(chunk_id, model, dim, vec, updated_s) VALUES(?,?,?,?,?) "
+                        "ON CONFLICT(chunk_id) DO UPDATE SET model=excluded.model, dim=excluded.dim, "
+                        "vec=excluded.vec, updated_s=excluded.updated_s;",
+                        -1, &iv, NULL) == SQLITE_OK) {
+                    sqlite3_bind_int64(iv, 1, items[i].cid);
+                    sqlite3_bind_text(iv, 2, mname, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_int(iv, 3, (int)dim);
+                    sqlite3_bind_blob(iv, 4, items[i].vec, (int)((size_t)dim * sizeof(float)), SQLITE_TRANSIENT);
+                    sqlite3_bind_int64(iv, 5, now);
+                    if (sqlite3_step(iv) == SQLITE_DONE) embedded++;
+                    sqlite3_finalize(iv);
+                }
+            }
+            if (embedded > 0u) {
+                sqlite3_stmt *uf = NULL;
+                if (sqlite3_prepare_v2(vs_db(vs)->handle,
+                        "UPDATE vault_files SET index_state = MAX(index_state, ?), updated_s = ? WHERE file_id = ?;",
+                        -1, &uf, NULL) == SQLITE_OK) {
+                    sqlite3_bind_int(uf, 1, ROSIE_VINDEX_READY_SEMANTIC);
+                    sqlite3_bind_int64(uf, 2, now);
+                    sqlite3_bind_text(uf, 3, file_id, -1, SQLITE_TRANSIENT);
+                    (void)sqlite3_step(uf);
+                    sqlite3_finalize(uf);
+                }
+            }
+            sqlite3_stmt *uj = NULL;
+            if (sqlite3_prepare_v2(vs_db(vs)->handle,
+                    "UPDATE vault_outbox_jobs SET state = 'DONE', last_error = '', updated_s = ? WHERE job_id = ?;",
+                    -1, &uj, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(uj, 1, now);
+                sqlite3_bind_int64(uj, 2, job_id);
+                (void)sqlite3_step(uj);
+                sqlite3_finalize(uj);
+            }
+            (void)rosie_db_commit(vs_db(vs));
+        }
+        rosie_db_unlock(vs_db(vs));
+        for (size_t i = 0u; i < ni; i++) { free(items[i].text); free(items[i].vec); }
+        free(items);
+        return true;
+    }
+
     uint8_t *raw = NULL;
     size_t raw_len = 0u;
     if (!vault_read_authorized_bytes(vs, authz, rec.scope, rec.owner_id, rec.rel_path,
@@ -1576,6 +1851,39 @@ bool rosie_vault_process_next_job(RosieVaultStore *vs,
                 sqlite3_bind_int64(uj, 2, job_id);
                 (void)sqlite3_step(uj);
                 sqlite3_finalize(uj);
+            }
+
+            /* Enqueue Stage 2 outbox jobs (Contextualization and/or Semantic Embedding) atomically! */
+            if (!doc.metadata_only) {
+                if (vs->ctx_summarizer) {
+                    sqlite3_stmt *cj = NULL;
+                    if (sqlite3_prepare_v2(vs_db(vs)->handle,
+                            "INSERT INTO vault_outbox_jobs(job_type, file_id, state, attempts, max_attempts,"
+                            " next_run_s, lease_until_s, last_error, created_s, updated_s)"
+                            " VALUES('CONTEXTUALIZE', ?, 'PENDING', 0, 3, ?, 0, '', ?, ?);",
+                            -1, &cj, NULL) == SQLITE_OK) {
+                        sqlite3_bind_text(cj, 1, file_id, -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_int64(cj, 2, now);
+                        sqlite3_bind_int64(cj, 3, now);
+                        sqlite3_bind_int64(cj, 4, now);
+                        (void)sqlite3_step(cj);
+                        sqlite3_finalize(cj);
+                    }
+                } else if (vs->has_embedder) {
+                    sqlite3_stmt *ej = NULL;
+                    if (sqlite3_prepare_v2(vs_db(vs)->handle,
+                            "INSERT INTO vault_outbox_jobs(job_type, file_id, state, attempts, max_attempts,"
+                            " next_run_s, lease_until_s, last_error, created_s, updated_s)"
+                            " VALUES('EMBED_CHUNKS', ?, 'PENDING', 0, 3, ?, 0, '', ?, ?);",
+                            -1, &ej, NULL) == SQLITE_OK) {
+                        sqlite3_bind_text(ej, 1, file_id, -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_int64(ej, 2, now);
+                        sqlite3_bind_int64(ej, 3, now);
+                        sqlite3_bind_int64(ej, 4, now);
+                        (void)sqlite3_step(ej);
+                        sqlite3_finalize(ej);
+                    }
+                }
             }
         } else {
             bool dead = (attempts >= max_attempts);
@@ -2017,15 +2325,17 @@ size_t rosie_vault_search(RosieVaultStore *vs,
     }
     if (authz->role == ROSIE_ROLE_SANDBOX || authz->role == ROSIE_ROLE_CONTACT) return 0u;
 
+    const RosieEmbedder *eff_emb = embedder_opt ? embedder_opt
+                                 : (vs->has_embedder ? &vs->embedder : NULL);
     char *fts_q = build_fts5_query(query);
-    if (!fts_q) return 0u;
+    if (!fts_q && !eff_emb) return 0u;
 
     bool filter_scope = (scope_opt && *scope_opt && !rosie_str_ieq(scope_opt, "all"));
     bool filter_mtg   = (linked_meeting_id_opt && *linked_meeting_id_opt);
 
     const char *sql =
         "SELECT f.file_id, f.scope, f.owner_id, f.rel_path, f.title, f.is_encrypted,"
-        " c.section_id, c.chunk_idx, c.breadcrumb, c.raw_text, bm25(vault_chunks_fts)"
+        " c.section_id, c.chunk_idx, c.breadcrumb, c.raw_text, bm25(vault_chunks_fts), c.chunk_id"
         " FROM vault_chunks_fts"
         " JOIN vault_chunks c ON c.chunk_id = vault_chunks_fts.rowid"
         " JOIN vault_files  f ON f.file_id = c.file_id"
@@ -2036,72 +2346,161 @@ size_t rosie_vault_search(RosieVaultStore *vs,
         "        SELECT 1 FROM entity_links l"
         "        WHERE l.src_kind = 'meeting' AND l.src_id = ?5"
         "          AND l.dst_kind = 'file' AND l.dst_id = f.file_id))"
-        " ORDER BY bm25(vault_chunks_fts) ASC LIMIT 64;";
+        " ORDER BY bm25(vault_chunks_fts) ASC LIMIT 48;";
 
-    SearchCand cands[64];
+    SearchCand cands[96];
+    int64_t    cand_cids[96];
     memset(cands, 0, sizeof(cands));
+    memset(cand_cids, 0, sizeof(cand_cids));
     size_t nc = 0u;
 
     rosie_db_lock(vs_db(vs));
-    sqlite3_stmt *q = NULL;
-    if (sqlite3_prepare_v2(vs_db(vs)->handle, sql, -1, &q, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(q, 1, fts_q, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(q, 2, filter_scope ? 1 : 0);
-        sqlite3_bind_text(q, 3, filter_scope ? canonical_scope(scope_opt) : "", -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(q, 4, filter_mtg ? 1 : 0);
-        sqlite3_bind_text(q, 5, filter_mtg ? linked_meeting_id_opt : "", -1, SQLITE_TRANSIENT);
+    if (fts_q) {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(vs_db(vs)->handle, sql, -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, fts_q, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(q, 2, filter_scope ? 1 : 0);
+            sqlite3_bind_text(q, 3, filter_scope ? canonical_scope(scope_opt) : "", -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(q, 4, filter_mtg ? 1 : 0);
+            sqlite3_bind_text(q, 5, filter_mtg ? linked_meeting_id_opt : "", -1, SQLITE_TRANSIENT);
 
-        while (nc < 64u && sqlite3_step(q) == SQLITE_ROW) {
-            RosieVaultFileRecord auth_rec;
-            memset(&auth_rec, 0, sizeof(auth_rec));
-            rosie_strlcpy(auth_rec.file_id,  (const char *)sqlite3_column_text(q, 0), sizeof(auth_rec.file_id));
-            rosie_strlcpy(auth_rec.scope,    (const char *)sqlite3_column_text(q, 1), sizeof(auth_rec.scope));
-            rosie_strlcpy(auth_rec.owner_id, (const char *)sqlite3_column_text(q, 2), sizeof(auth_rec.owner_id));
-            rosie_strlcpy(auth_rec.rel_path, (const char *)sqlite3_column_text(q, 3), sizeof(auth_rec.rel_path));
-            auth_rec.is_encrypted = (sqlite3_column_int(q, 5) != 0);
-            if (!authz_can_view_record(vs, authz, &auth_rec)) continue;
+            while (nc < 48u && sqlite3_step(q) == SQLITE_ROW) {
+                RosieVaultFileRecord auth_rec;
+                memset(&auth_rec, 0, sizeof(auth_rec));
+                rosie_strlcpy(auth_rec.file_id,  (const char *)sqlite3_column_text(q, 0), sizeof(auth_rec.file_id));
+                rosie_strlcpy(auth_rec.scope,    (const char *)sqlite3_column_text(q, 1), sizeof(auth_rec.scope));
+                rosie_strlcpy(auth_rec.owner_id, (const char *)sqlite3_column_text(q, 2), sizeof(auth_rec.owner_id));
+                rosie_strlcpy(auth_rec.rel_path, (const char *)sqlite3_column_text(q, 3), sizeof(auth_rec.rel_path));
+                auth_rec.is_encrypted = (sqlite3_column_int(q, 5) != 0);
+                if (!authz_can_view_record(vs, authz, &auth_rec)) continue;
 
-            SearchCand *cd = &cands[nc];
-            rosie_strlcpy(cd->hit.file_id,    auth_rec.file_id, sizeof(cd->hit.file_id));
-            rosie_strlcpy(cd->hit.rel_path,   auth_rec.rel_path, sizeof(cd->hit.rel_path));
-            rosie_strlcpy(cd->hit.title,      (const char *)sqlite3_column_text(q, 4), sizeof(cd->hit.title));
-            cd->hit.section_id = sqlite3_column_int64(q, 6);
-            cd->hit.chunk_idx  = (uint32_t)sqlite3_column_int(q, 7);
-            rosie_strlcpy(cd->hit.breadcrumb, (const char *)sqlite3_column_text(q, 8), sizeof(cd->hit.breadcrumb));
-            const char *rt = (const char *)sqlite3_column_text(q, 9);
-            cd->raw_text = rosie_strdup(rt ? rt : "");
-            rosie_strlcpy(cd->hit.excerpt, rt ? rt : "", sizeof(cd->hit.excerpt));
-            rosie_utf8_truncate_inplace(cd->hit.excerpt, sizeof(cd->hit.excerpt) - 1u);
-            cd->hit.is_shared = (strcmp(auth_rec.scope, "shared") == 0);
-            cd->fts_rank      = (int)(nc + 1u);
-            cd->hit.score     = 1.0f / (60.0f + (float)cd->fts_rank);
-            nc++;
+                SearchCand *cd = &cands[nc];
+                cand_cids[nc]  = sqlite3_column_int64(q, 11);
+                rosie_strlcpy(cd->hit.file_id,    auth_rec.file_id, sizeof(cd->hit.file_id));
+                rosie_strlcpy(cd->hit.rel_path,   auth_rec.rel_path, sizeof(cd->hit.rel_path));
+                rosie_strlcpy(cd->hit.title,      (const char *)sqlite3_column_text(q, 4), sizeof(cd->hit.title));
+                cd->hit.section_id = sqlite3_column_int64(q, 6);
+                cd->hit.chunk_idx  = (uint32_t)sqlite3_column_int(q, 7);
+                rosie_strlcpy(cd->hit.breadcrumb, (const char *)sqlite3_column_text(q, 8), sizeof(cd->hit.breadcrumb));
+                const char *rt = (const char *)sqlite3_column_text(q, 9);
+                cd->raw_text = rosie_strdup(rt ? rt : "");
+                rosie_strlcpy(cd->hit.excerpt, rt ? rt : "", sizeof(cd->hit.excerpt));
+                rosie_utf8_truncate_inplace(cd->hit.excerpt, sizeof(cd->hit.excerpt) - 1u);
+                cd->hit.is_shared = (strcmp(auth_rec.scope, "shared") == 0);
+                cd->fts_rank      = (int)(nc + 1u);
+                cd->hit.score     = 1.0f / (60.0f + (float)cd->fts_rank);
+                nc++;
+            }
+            sqlite3_finalize(q);
         }
-        sqlite3_finalize(q);
     }
     rosie_db_unlock(vs_db(vs));
     free(fts_q);
 
-    /* Optional scale-invariant Reciprocal Rank Fusion (RRF) when an embedder is attached! */
-    if (nc > 1u && embedder_opt && embedder_opt->embed && embedder_opt->dim > 0u) {
-        float *qv = (float *)calloc(embedder_opt->dim, sizeof(float));
-        float *cv = (float *)calloc(embedder_opt->dim, sizeof(float));
-        if (qv && cv && embedder_opt->embed(embedder_opt->ctx, query, qv, embedder_opt->dim)) {
-            for (size_t i = 0u; i < nc; i++) {
-                if (embedder_opt->embed(embedder_opt->ctx, cands[i].raw_text, cv, embedder_opt->dim)) {
-                    cands[i].vec_sim = cosine_clamped(qv, cv, embedder_opt->dim);
+    /* Channel B: Semantic Vector RRF (scans precomputed `vault_chunk_vecs` so even 0-FTS conceptual
+     * / typo queries still retrieve relevant chunks with strict RBAC!) */
+    if (eff_emb && eff_emb->embed && eff_emb->dim > 0u && eff_emb->dim <= ROSIE_EMBED_MAX_DIM) {
+        float *qv = (float *)calloc(eff_emb->dim, sizeof(float));
+        if (qv && eff_emb->embed(eff_emb->ctx, query, qv, eff_emb->dim)) {
+            (void)rosie_vec_l2_normalize_f32(qv, eff_emb->dim);
+            size_t vec_hits = 0u;
+
+            const char *vsql =
+                "SELECT f.file_id, f.scope, f.owner_id, f.rel_path, f.title, f.is_encrypted,"
+                " c.section_id, c.chunk_idx, c.breadcrumb, c.raw_text, c.chunk_id, v.vec"
+                " FROM vault_chunk_vecs v"
+                " JOIN vault_chunks c ON c.chunk_id = v.chunk_id"
+                " JOIN vault_files  f ON f.file_id = c.file_id"
+                " WHERE v.dim = ?1 AND f.deleted_at = 0"
+                "   AND (?2 = 0 OR f.scope = ?3)"
+                "   AND (?4 = 0 OR EXISTS("
+                "        SELECT 1 FROM entity_links l"
+                "        WHERE l.src_kind = 'meeting' AND l.src_id = ?5"
+                "          AND l.dst_kind = 'file' AND l.dst_id = f.file_id));";
+
+            rosie_db_lock(vs_db(vs));
+            sqlite3_stmt *vq = NULL;
+            if (sqlite3_prepare_v2(vs_db(vs)->handle, vsql, -1, &vq, NULL) == SQLITE_OK) {
+                sqlite3_bind_int(vq, 1, (int)eff_emb->dim);
+                sqlite3_bind_int(vq, 2, filter_scope ? 1 : 0);
+                sqlite3_bind_text(vq, 3, filter_scope ? canonical_scope(scope_opt) : "", -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int(vq, 4, filter_mtg ? 1 : 0);
+                sqlite3_bind_text(vq, 5, filter_mtg ? linked_meeting_id_opt : "", -1, SQLITE_TRANSIENT);
+
+                while (sqlite3_step(vq) == SQLITE_ROW) {
+                    const void *vb = sqlite3_column_blob(vq, 11);
+                    int vbytes     = sqlite3_column_bytes(vq, 11);
+                    if (!vb || (size_t)vbytes < (size_t)eff_emb->dim * sizeof(float)) continue;
+
+                    RosieVaultFileRecord auth_rec;
+                    memset(&auth_rec, 0, sizeof(auth_rec));
+                    rosie_strlcpy(auth_rec.file_id,  (const char *)sqlite3_column_text(vq, 0), sizeof(auth_rec.file_id));
+                    rosie_strlcpy(auth_rec.scope,    (const char *)sqlite3_column_text(vq, 1), sizeof(auth_rec.scope));
+                    rosie_strlcpy(auth_rec.owner_id, (const char *)sqlite3_column_text(vq, 2), sizeof(auth_rec.owner_id));
+                    rosie_strlcpy(auth_rec.rel_path, (const char *)sqlite3_column_text(vq, 3), sizeof(auth_rec.rel_path));
+                    auth_rec.is_encrypted = (sqlite3_column_int(vq, 5) != 0);
+                    if (!authz_can_view_record(vs, authz, &auth_rec)) continue;
+
+                    float sim = rosie_vec_cosine_f32(qv, (const float *)vb, eff_emb->dim);
+                    if (sim < 0.12f) continue;
+                    vec_hits++;
+
+                    int64_t cid = sqlite3_column_int64(vq, 10);
+                    size_t existing = (size_t)-1;
+                    for (size_t k = 0u; k < nc; k++) {
+                        if (cand_cids[k] == cid) { existing = k; break; }
+                    }
+                    if (existing != (size_t)-1) {
+                        cands[existing].vec_sim = sim;
+                    } else if (nc < 96u) {
+                        SearchCand *cd = &cands[nc];
+                        cand_cids[nc]  = cid;
+                        rosie_strlcpy(cd->hit.file_id,    auth_rec.file_id, sizeof(cd->hit.file_id));
+                        rosie_strlcpy(cd->hit.rel_path,   auth_rec.rel_path, sizeof(cd->hit.rel_path));
+                        rosie_strlcpy(cd->hit.title,      (const char *)sqlite3_column_text(vq, 4), sizeof(cd->hit.title));
+                        cd->hit.section_id = sqlite3_column_int64(vq, 6);
+                        cd->hit.chunk_idx  = (uint32_t)sqlite3_column_int(vq, 7);
+                        rosie_strlcpy(cd->hit.breadcrumb, (const char *)sqlite3_column_text(vq, 8), sizeof(cd->hit.breadcrumb));
+                        const char *rt = (const char *)sqlite3_column_text(vq, 9);
+                        cd->raw_text = rosie_strdup(rt ? rt : "");
+                        rosie_strlcpy(cd->hit.excerpt, rt ? rt : "", sizeof(cd->hit.excerpt));
+                        rosie_utf8_truncate_inplace(cd->hit.excerpt, sizeof(cd->hit.excerpt) - 1u);
+                        cd->hit.is_shared = (strcmp(auth_rec.scope, "shared") == 0);
+                        cd->fts_rank      = 0;
+                        cd->vec_sim       = sim;
+                        nc++;
+                    }
+                }
+                sqlite3_finalize(vq);
+            }
+            rosie_db_unlock(vs_db(vs));
+
+            /* Fallback: if no precomputed vectors matched (e.g. ad-hoc embedder override), score FTS cands online */
+            if (vec_hits == 0u && nc > 1u) {
+                float *cv = (float *)calloc(eff_emb->dim, sizeof(float));
+                if (cv) {
+                    for (size_t i = 0u; i < nc; i++) {
+                        if (eff_emb->embed(eff_emb->ctx, cands[i].raw_text, cv, eff_emb->dim)) {
+                            cands[i].vec_sim = cosine_clamped(qv, cv, eff_emb->dim);
+                            vec_hits++;
+                        }
+                    }
+                    free(cv);
                 }
             }
-            qsort(cands, nc, sizeof(SearchCand), cmp_cand_vec_desc);
-            for (size_t i = 0u; i < nc; i++) {
-                cands[i].vec_rank = (int)(i + 1u);
-                cands[i].hit.score = (1.0f / (60.0f + (float)cands[i].fts_rank)) +
-                                     (1.0f / (60.0f + (float)cands[i].vec_rank));
+
+            if (vec_hits > 0u && nc > 0u) {
+                qsort(cands, nc, sizeof(SearchCand), cmp_cand_vec_desc);
+                for (size_t i = 0u; i < nc; i++) {
+                    cands[i].vec_rank = (cands[i].vec_sim > 0.0f) ? (int)(i + 1u) : 0;
+                    float fts_s = (cands[i].fts_rank > 0) ? (1.0f / (60.0f + (float)cands[i].fts_rank)) : 0.0f;
+                    float vec_s = (cands[i].vec_rank > 0) ? (1.0f / (60.0f + (float)cands[i].vec_rank)) : 0.0f;
+                    cands[i].hit.score = fts_s + vec_s;
+                }
+                qsort(cands, nc, sizeof(SearchCand), cmp_cand_final_desc);
             }
-            qsort(cands, nc, sizeof(SearchCand), cmp_cand_final_desc);
         }
         free(qv);
-        free(cv);
     }
 
     size_t out_n = nc < max_hits ? nc : max_hits;

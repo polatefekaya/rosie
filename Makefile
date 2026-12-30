@@ -244,6 +244,8 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_vault_store.c \
              src/core/rosie_vault_ui.c \
              src/core/rosie_sqlite_stores.c \
+             src/core/rosie_embedder.c \
+             src/core/rosie_kg_extract.c \
              src/core/rosie_iot.c \
              src/core/rosie_action_bus.c \
              src/core/rosie_http.c \
@@ -654,6 +656,8 @@ test: $(TP_LIB)
 	ASAN_OPTIONS=detect_leaks=0 ./build/rosie-vault-tests
 	$(CC) $(CORE_TEST_CFLAGS) tests/test_unified_db.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-unified-db-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
 	ASAN_OPTIONS=detect_leaks=1 ./build/rosie-unified-db-tests
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_slice2_semantic.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-slice2-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	ASAN_OPTIONS=detect_leaks=1 ./build/rosie-slice2-tests
 	$(CC) $(TEST_CFLAGS) $(TEST_SRCS) $(TP_LIB) -o $(TEST_BIN) $(TEST_LIBS)
 	ASAN_OPTIONS=detect_leaks=0 ./$(TEST_BIN)
 
@@ -777,6 +781,7 @@ win32-check: $(TP_WIN_LIB)
 	$(MINGW_CC) $(WIN_CFLAGS) tests/test_core.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_WIN_LIB) -o build/win32/rosie_core_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
 	$(MINGW_CC) $(WIN_CFLAGS) tests/test_vault_store.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_WIN_LIB) -o build/win32/rosie_vault_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
 	$(MINGW_CC) $(WIN_CFLAGS) tests/test_unified_db.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_WIN_LIB) -o build/win32/rosie_unified_db_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
+	$(MINGW_CC) $(WIN_CFLAGS) tests/test_slice2_semantic.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_WIN_LIB) -o build/win32/rosie_slice2_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_gpu.cpp -o build/win32/win_gpu.o
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_uia.cpp -o build/win32/win_uia.o
 	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o build/win32/win_uia.o $(TP_WIN_LIB) -o build/win32/rosie.exe $(WIN_LIBS)

@@ -1,5 +1,6 @@
 /* Pure C17 Unified SQLite Persistence Stores, Lossless Migrator & Cross-Everything FTS5 Search. */
 #include "core/rosie_sqlite_stores.h"
+#include "core/rosie_embedder.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -1287,6 +1288,106 @@ size_t rosie_memdb_format_facts_json(RosieDb *db,
     return strlen(out);
 }
 
+size_t rosie_memdb_format_kg_json(RosieDb *db,
+                                  const RosieAuthzCtx *authz,
+                                  char *out,
+                                  size_t out_cap) {
+    if (!out || out_cap < 4u) return 0u;
+    rosie_strlcpy(out, "[]", out_cap);
+    if (!db || !db->handle || !authz) return 2u;
+
+    RosieKgTriple kgs[48];
+    size_t n = rosie_memdb_kg_query(db, authz, NULL, kgs, 48u);
+    RosieStr sb;
+    rosie_str_init(&sb, 1024u);
+    rosie_str_append_char(&sb, '[');
+    for (size_t i = 0u; i < n; i++) {
+        if (i > 0u) rosie_str_append_char(&sb, ',');
+        rosie_str_append_fmt(&sb, "{\"id\":%lld,\"src_kind\":\"", (long long)kgs[i].edge_id);
+        rosie_json_append_escaped(&sb, kgs[i].src_kind);
+        rosie_str_append(&sb, "\",\"src\":\"");
+        rosie_json_append_escaped(&sb, kgs[i].src_name);
+        rosie_str_append(&sb, "\",\"rel\":\"");
+        rosie_json_append_escaped(&sb, kgs[i].relation);
+        rosie_str_append(&sb, "\",\"dst_kind\":\"");
+        rosie_json_append_escaped(&sb, kgs[i].dst_kind);
+        rosie_str_append(&sb, "\",\"dst\":\"");
+        rosie_json_append_escaped(&sb, kgs[i].dst_name);
+        rosie_str_append(&sb, "\",\"source_kind\":\"");
+        rosie_json_append_escaped(&sb, kgs[i].source_kind);
+        rosie_str_append(&sb, "\",\"source_id\":\"");
+        rosie_json_append_escaped(&sb, kgs[i].source_id);
+        rosie_str_append_fmt(&sb, "\",\"confidence\":%.2f,\"updated_s\":%lld}",
+                             (double)kgs[i].confidence, (long long)kgs[i].updated_s);
+    }
+    rosie_str_append_char(&sb, ']');
+    rosie_strlcpy(out, sb.data ? sb.data : "[]", out_cap);
+    rosie_str_clear(&sb);
+    return strlen(out);
+}
+
+size_t rosie_memdb_format_episodes_json(RosieDb *db,
+                                        const RosieAuthzCtx *authz,
+                                        char *out,
+                                        size_t out_cap) {
+    if (!out || out_cap < 4u) return 0u;
+    rosie_strlcpy(out, "[]", out_cap);
+    if (!db || !db->handle || !authz || !mem_check_cap(authz, ROSIE_SCOPE_PRIVATE)) return 2u;
+
+    const char *owner = authz->identity_id[0] ? authz->identity_id : "owner";
+    RosieStr sb;
+    rosie_str_init(&sb, 1024u);
+    rosie_str_append_char(&sb, '[');
+    size_t count = 0u;
+    rosie_db_lock(db);
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db->handle,
+            "SELECT episode_id, source_kind, source_id, summary, created_s FROM memory_episodes "
+            "WHERE owner_id = ? ORDER BY created_s DESC, episode_id DESC LIMIT 24;",
+            -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, owner, -1, SQLITE_TRANSIENT);
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            if (count > 0u) rosie_str_append_char(&sb, ',');
+            rosie_str_append_fmt(&sb, "{\"id\":%lld,\"source_kind\":\"",
+                                 (long long)sqlite3_column_int64(st, 0));
+            rosie_json_append_escaped(&sb, col_str(st, 1));
+            rosie_str_append(&sb, "\",\"source_id\":\"");
+            rosie_json_append_escaped(&sb, col_str(st, 2));
+            rosie_str_append(&sb, "\",\"summary\":\"");
+            rosie_json_append_escaped(&sb, col_str(st, 3));
+            rosie_str_append_fmt(&sb, "\",\"created_s\":%lld}",
+                                 (long long)sqlite3_column_int64(st, 4));
+            count++;
+        }
+        sqlite3_finalize(st);
+    }
+    rosie_db_unlock(db);
+    rosie_str_append_char(&sb, ']');
+    rosie_strlcpy(out, sb.data ? sb.data : "[]", out_cap);
+    rosie_str_clear(&sb);
+    return strlen(out);
+}
+
+bool rosie_memdb_kg_forget_edge(RosieDb *db,
+                                const RosieAuthzCtx *authz,
+                                int64_t edge_id) {
+    if (!db || !db->handle || !authz || edge_id <= 0 || authz->incognito) return false;
+    if (!mem_check_cap(authz, ROSIE_SCOPE_PRIVATE)) return false;
+    const char *owner = authz->identity_id[0] ? authz->identity_id : "owner";
+    rosie_db_lock(db);
+    sqlite3_stmt *st = NULL;
+    bool ok = false;
+    if (sqlite3_prepare_v2(db->handle,
+            "DELETE FROM kg_edges WHERE edge_id = ? AND owner_id = ?;", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, (sqlite3_int64)edge_id);
+        sqlite3_bind_text(st, 2, owner, -1, SQLITE_TRANSIENT);
+        ok = (sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(db->handle) > 0);
+        sqlite3_finalize(st);
+    }
+    rosie_db_unlock(db);
+    return ok;
+}
+
 bool rosie_memdb_add_episode(RosieDb *db,
                              const RosieAuthzCtx *authz,
                              const char *source_kind,
@@ -1297,19 +1398,37 @@ bool rosie_memdb_add_episode(RosieDb *db,
     if (authz->incognito) return true;
 
     const char *owner = authz->identity_id[0] ? authz->identity_id : "owner";
+    const char *sid   = source_id ? source_id : "";
     rosie_db_lock(db);
-    sqlite3_stmt *st = NULL;
     bool ok = false;
-    if (sqlite3_prepare_v2(db->handle,
-            "INSERT INTO memory_episodes(owner_id, source_kind, source_id, summary, created_s) "
-            "VALUES(?, ?, ?, ?, ?);", -1, &st, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(st, 1, owner, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 2, source_kind, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 3, source_id ? source_id : "", -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 4, summary, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(st, 5, (sqlite3_int64)rosie_time_wall_secs());
-        ok = (sqlite3_step(st) == SQLITE_DONE);
-        sqlite3_finalize(st);
+    /* Idempotent upsert for keyed meeting episodes so re-imports never duplicate rows. */
+    if (strcmp(source_kind, "meeting") == 0 && sid[0] != '\0') {
+        sqlite3_stmt *upd = NULL;
+        if (sqlite3_prepare_v2(db->handle,
+                "UPDATE memory_episodes SET summary = ?, created_s = ? "
+                "WHERE owner_id = ? AND source_kind = 'meeting' AND source_id = ?;",
+                -1, &upd, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(upd, 1, summary, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(upd, 2, (sqlite3_int64)rosie_time_wall_secs());
+            sqlite3_bind_text(upd, 3, owner, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(upd, 4, sid, -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(upd) == SQLITE_DONE && sqlite3_changes(db->handle) > 0) ok = true;
+            sqlite3_finalize(upd);
+        }
+    }
+    if (!ok) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(db->handle,
+                "INSERT INTO memory_episodes(owner_id, source_kind, source_id, summary, created_s) "
+                "VALUES(?, ?, ?, ?, ?);", -1, &st, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(st, 1, owner, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 2, source_kind, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 3, sid, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 4, summary, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(st, 5, (sqlite3_int64)rosie_time_wall_secs());
+            ok = (sqlite3_step(st) == SQLITE_DONE);
+            sqlite3_finalize(st);
+        }
     }
     rosie_db_unlock(db);
     return ok;
@@ -1415,6 +1534,8 @@ size_t rosie_memdb_kg_query(RosieDb *db,
 
     const char *owner = authz->identity_id[0] ? authz->identity_id : "owner";
     char *fq = (entity_query && *entity_query) ? rosie_db_fold_utf8(entity_query) : NULL;
+    char nq[128] = "";
+    if (entity_query && *entity_query) normalize_key(entity_query, nq, sizeof(nq));
     size_t count = 0u;
 
     rosie_db_lock(db);
@@ -1429,15 +1550,26 @@ size_t rosie_memdb_kg_query(RosieDb *db,
             -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, owner, -1, SQLITE_TRANSIENT);
         while (count < max_out && sqlite3_step(st) == SQLITE_ROW) {
-            if (fq && *fq) {
+            if ((fq && *fq) || nq[0]) {
                 const char *sn = col_str(st, 10);
                 const char *dn = col_str(st, 11);
                 const char *rn = col_str(st, 3);
-                if (!strstr(fq, sn) && !strstr(sn, fq) &&
-                    !strstr(fq, dn) && !strstr(dn, fq) &&
-                    !strstr(fq, rn)) {
-                    continue;
+                char *sd = rosie_db_fold_utf8(col_str(st, 2));
+                char *dd = rosie_db_fold_utf8(col_str(st, 5));
+                bool hit = false;
+                if (nq[0]) {
+                    hit = (sn[0] && (strstr(nq, sn) || strstr(sn, nq))) ||
+                          (dn[0] && (strstr(nq, dn) || strstr(dn, nq))) ||
+                          (rn[0] && strstr(nq, rn));
                 }
+                if (!hit && fq && *fq) {
+                    hit = (sd && *sd && (strstr(fq, sd) || strstr(sd, fq))) ||
+                          (dd && *dd && (strstr(fq, dd) || strstr(dd, fq))) ||
+                          (rn[0] && strstr(fq, rn));
+                }
+                free(sd);
+                free(dd);
+                if (!hit) continue;
             }
             RosieKgTriple *t = &out[count++];
             memset(t, 0, sizeof(*t));
@@ -2174,17 +2306,94 @@ size_t rosie_unified_search(RosieDb *db,
     return take;
 }
 
-size_t rosie_unified_search_json(RosieDb *db,
-                                 const RosieAuthzCtx *authz,
-                                 const char *query,
-                                 char *out,
-                                 size_t out_cap) {
+size_t rosie_unified_search_hybrid(RosieDb *db,
+                                   const RosieAuthzCtx *authz,
+                                   const RosieEmbedder *embedder_opt,
+                                   const char *query,
+                                   RosieUnifiedHit *hits_out,
+                                   size_t max_hits) {
+    if (!db || !db->handle || !authz || !query || !hits_out || max_hits == 0u) return 0u;
+    RosieUnifiedHit pool[64];
+    size_t np = rosie_unified_search(db, authz, query, pool, 48u);
+
+    /* Semantic vector fusion over precomputed `vault_chunk_vecs` (catches typos & synonyms!) */
+    bool allow_files_priv = (authz->caps_mask & ROSIE_CAP_FILES_PRIVATE) != 0u;
+    bool allow_files_shr  = (authz->caps_mask & ROSIE_CAP_FILES_EVERYONE) != 0u;
+    const char *ident     = authz->identity_id[0] ? authz->identity_id : "owner";
+    if (embedder_opt && embedder_opt->embed && embedder_opt->dim > 0u &&
+        embedder_opt->dim <= ROSIE_EMBED_MAX_DIM && (allow_files_priv || allow_files_shr)) {
+        float *qv = (float *)calloc(embedder_opt->dim, sizeof(float));
+        if (qv && embedder_opt->embed(embedder_opt->ctx, query, qv, embedder_opt->dim)) {
+            (void)rosie_vec_l2_normalize_f32(qv, embedder_opt->dim);
+            rosie_db_lock(db);
+            sqlite3_stmt *vq = NULL;
+            if (sqlite3_prepare_v2(db->handle,
+                    "SELECT f.file_id, f.scope, f.owner_id, f.title, c.raw_text, f.updated_s, v.vec "
+                    "FROM vault_chunk_vecs v "
+                    "JOIN vault_chunks c ON c.chunk_id = v.chunk_id "
+                    "JOIN vault_files f ON f.file_id = c.file_id "
+                    "WHERE v.dim = ? AND f.deleted_at = 0;", -1, &vq, NULL) == SQLITE_OK) {
+                sqlite3_bind_int(vq, 1, (int)embedder_opt->dim);
+                while (sqlite3_step(vq) == SQLITE_ROW) {
+                    const void *vb = sqlite3_column_blob(vq, 6);
+                    int vbytes     = sqlite3_column_bytes(vq, 6);
+                    if (!vb || (size_t)vbytes < (size_t)embedder_opt->dim * sizeof(float)) continue;
+                    const char *fid = col_str(vq, 0);
+                    const char *sc  = col_str(vq, 1);
+                    const char *own = col_str(vq, 2);
+                    bool is_shr = (strcmp(sc, "shared") == 0);
+                    if (is_shr && !allow_files_shr) continue;
+                    if (!is_shr && (!allow_files_priv || strcmp(own, ident) != 0)) continue;
+
+                    float sim = rosie_vec_cosine_f32(qv, (const float *)vb, embedder_opt->dim);
+                    if (sim < 0.22f) continue;
+
+                    size_t existing = (size_t)-1;
+                    for (size_t k = 0u; k < np; k++) {
+                        if (strcmp(pool[k].kind, "file") == 0 && strcmp(pool[k].id, fid) == 0) {
+                            existing = k;
+                            break;
+                        }
+                    }
+                    if (existing != (size_t)-1) {
+                        pool[existing].score += sim * 2.5f;
+                    } else if (np < 64u) {
+                        RosieUnifiedHit *h = &pool[np++];
+                        memset(h, 0, sizeof(*h));
+                        rosie_strlcpy(h->kind, "file", sizeof(h->kind));
+                        rosie_strlcpy(h->id, fid, sizeof(h->id));
+                        rosie_strlcpy(h->title, col_str(vq, 3), sizeof(h->title));
+                        compact_snippet(col_str(vq, 4), h->snippet, sizeof(h->snippet));
+                        rosie_strlcpy(h->scope, is_shr ? "shared" : "private", sizeof(h->scope));
+                        h->ts    = (int64_t)sqlite3_column_int64(vq, 5);
+                        h->score = sim * 2.5f;
+                    }
+                }
+                sqlite3_finalize(vq);
+            }
+            rosie_db_unlock(db);
+        }
+        free(qv);
+    }
+
+    if (np > 1u) qsort(pool, np, sizeof(pool[0]), cmp_unified_hit);
+    size_t take = (np < max_hits) ? np : max_hits;
+    if (take > 0u) memcpy(hits_out, pool, take * sizeof(hits_out[0]));
+    return take;
+}
+
+size_t rosie_unified_search_hybrid_json(RosieDb *db,
+                                        const RosieAuthzCtx *authz,
+                                        const RosieEmbedder *embedder_opt,
+                                        const char *query,
+                                        char *out,
+                                        size_t out_cap) {
     if (!out || out_cap < 16u) return 0u;
     rosie_strlcpy(out, "{\"ok\":true,\"hits\":[]}", out_cap);
     if (!db || !db->handle || !authz || !query) return strlen(out);
 
     RosieUnifiedHit hits[32];
-    size_t n = rosie_unified_search(db, authz, query, hits, 32u);
+    size_t n = rosie_unified_search_hybrid(db, authz, embedder_opt, query, hits, 32u);
 
     RosieStr sb;
     rosie_str_init(&sb, 1024u);
@@ -2207,6 +2416,14 @@ size_t rosie_unified_search_json(RosieDb *db,
     rosie_strlcpy(out, sb.data ? sb.data : "{\"ok\":true,\"hits\":[]}", out_cap);
     rosie_str_clear(&sb);
     return strlen(out);
+}
+
+size_t rosie_unified_search_json(RosieDb *db,
+                                 const RosieAuthzCtx *authz,
+                                 const char *query,
+                                 char *out,
+                                 size_t out_cap) {
+    return rosie_unified_search_hybrid_json(db, authz, NULL, query, out, out_cap);
 }
 
 static uint32_t query_u32_locked(RosieDb *db, const char *sql) {

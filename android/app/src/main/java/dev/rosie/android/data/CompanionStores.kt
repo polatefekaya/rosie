@@ -648,6 +648,27 @@ data class MemoryFactItem(
     val isPrivate: Boolean get() = !scope.equals("shared", ignoreCase = true)
 }
 
+data class KgEdgeItem(
+    val id: Long,
+    val srcKind: String,
+    val src: String,
+    val rel: String,
+    val dstKind: String,
+    val dst: String,
+    val sourceKind: String = "",
+    val sourceId: String = "",
+    val confidence: Float = 1f,
+    val updatedS: Long = 0L,
+)
+
+data class MemoryEpisodeItem(
+    val id: Long,
+    val sourceKind: String,
+    val sourceId: String,
+    val summary: String,
+    val createdS: Long = 0L,
+)
+
 data class UnifiedSearchHit(
     val kind: String, // "file" | "meeting" | "chat" | "memory" | "history"
     val id: String,
@@ -685,6 +706,8 @@ data class CompanionSyncBundle(
     val vaultTrash: List<VaultFileItem> = emptyList(),
     val dbStats: DbStatsSnap = DbStatsSnap(),
     val memories: List<MemoryFactItem> = emptyList(),
+    val kgEdges: List<KgEdgeItem> = emptyList(),
+    val episodes: List<MemoryEpisodeItem> = emptyList(),
     val modelRegistry: ModelRegistrySnap = ModelRegistrySnap(),
     val meetingLive: MeetingLiveSnap = MeetingLiveSnap(),
     val meetingTemplates: List<MeetingTemplateItem> = emptyList(),
@@ -936,6 +959,29 @@ object CompanionSyncParser {
                 updatedS = RosieJson.long(m, "updated_s", 0L),
             )
         }.filter { it.value.isNotBlank() }
+        val kgEdges = RosieJson.arr(root, "kgEdges").map { e ->
+            KgEdgeItem(
+                id = RosieJson.long(e, "id", 0L),
+                srcKind = RosieJson.str(e, "src_kind", "entity"),
+                src = RosieJson.str(e, "src"),
+                rel = RosieJson.str(e, "rel"),
+                dstKind = RosieJson.str(e, "dst_kind", "entity"),
+                dst = RosieJson.str(e, "dst"),
+                sourceKind = RosieJson.str(e, "source_kind"),
+                sourceId = RosieJson.str(e, "source_id"),
+                confidence = ((e["confidence"] as? Number)?.toFloat()) ?: 1f,
+                updatedS = RosieJson.long(e, "updated_s", 0L),
+            )
+        }.filter { it.src.isNotBlank() && it.dst.isNotBlank() }
+        val episodes = RosieJson.arr(root, "episodes").map { ep ->
+            MemoryEpisodeItem(
+                id = RosieJson.long(ep, "id", 0L),
+                sourceKind = RosieJson.str(ep, "source_kind"),
+                sourceId = RosieJson.str(ep, "source_id"),
+                summary = RosieJson.str(ep, "summary"),
+                createdS = RosieJson.long(ep, "created_s", 0L),
+            )
+        }.filter { it.summary.isNotBlank() }
 
         return CompanionSyncBundle(
             agentSnap = agentSnap,
@@ -950,6 +996,8 @@ object CompanionSyncParser {
             vaultTrash = vaultTrash,
             dbStats = dbStats,
             memories = memories,
+            kgEdges = kgEdges,
+            episodes = episodes,
             modelRegistry = modelRegistry,
             meetingLive = meetingLive,
             meetingTemplates = meetingTemplates,

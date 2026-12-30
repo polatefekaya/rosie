@@ -112,7 +112,7 @@ static void test_schema_v1_to_v2_upgrade(void) {
 
     RosieDbStats st;
     ASSERT_TRUE(rosie_db_get_stats(&db, &st));
-    ASSERT_EQ_INT(st.schema_version, 2);
+    ASSERT_EQ_INT(st.schema_version, ROSIE_DB_SCHEMA_VERSION);
     ASSERT_EQ_INT(st.vault_files, 1);
 
     rosie_db_close(&db);
@@ -419,7 +419,7 @@ static void test_memory_kg_history_speakers_iot_workflows(void) {
 
     char sjson[512] = "";
     ASSERT_TRUE(rosie_db_format_stats_json(&db, sjson, sizeof(sjson)) > 16u);
-    ASSERT_TRUE(strstr(sjson, "\"schemaVersion\":2") != NULL);
+    ASSERT_TRUE(strstr(sjson, "\"schemaVersion\":3") != NULL);
 
     /* Closing shared vault store MUST NOT close the caller-owned RosieDb! */
     rosie_vault_store_close(&vs);

@@ -104,6 +104,13 @@ typedef struct {
     uint32_t leases_reclaimed;
 } RosieVaultReconcileStats;
 
+typedef bool (*RosieContextSummarizerFn)(void *userdata,
+                                         const char *doc_title,
+                                         const char *breadcrumb,
+                                         const char *chunk_text,
+                                         char *prefix_out,
+                                         size_t prefix_cap);
+
 typedef struct {
     RosieDb                   db;
     RosieDb                  *db_ptr; /* Points to &db when owned, or caller's shared RosieDb* */
@@ -113,6 +120,10 @@ typedef struct {
     bool                      has_enc_key;
     bool                      encrypt_by_default; /* Default false (opt-in via Settings!) */
     RosieDocExtractorRegistry extractors;
+    RosieEmbedder             embedder;
+    bool                      has_embedder;
+    RosieContextSummarizerFn  ctx_summarizer;
+    void                     *ctx_summarizer_ud;
     bool                      opened;
 } RosieVaultStore;
 
@@ -133,6 +144,22 @@ void rosie_vault_store_close(RosieVaultStore *vs);
 
 void rosie_vault_store_set_enc_key(RosieVaultStore *vs, const uint8_t key_opt[ROSIE_AES256_KEY_BYTES]);
 void rosie_vault_store_set_encrypt_default(RosieVaultStore *vs, bool enabled);
+
+/* Attach an optional Open/Closed semantic embedder (enables Stage 2 EMBED_CHUNKS outbox + RRF search). */
+void rosie_vault_store_set_embedder(RosieVaultStore *vs, const RosieEmbedder *embedder_opt);
+
+/* Attach an optional contextual chunk prefix summarizer (enables Stage 2 CONTEXTUALIZE outbox). */
+void rosie_vault_store_set_context_summarizer(RosieVaultStore *vs,
+                                              RosieContextSummarizerFn fn_opt,
+                                              void *userdata);
+
+/* Built-in deterministic zero-LLM contextual prefix builder (fast TOC/document-hierarchy prefix). */
+bool rosie_vault_default_context_prefix(void *userdata,
+                                        const char *doc_title,
+                                        const char *breadcrumb,
+                                        const char *chunk_text,
+                                        char *prefix_out,
+                                        size_t prefix_cap);
 
 /* ---------- 2. Resumable Chunked Upload Saga (Zero Lost/Corrupt Files) ---------- */
 

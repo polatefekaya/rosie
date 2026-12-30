@@ -20,6 +20,8 @@
 #include "core/rosie_vault_store.h"
 #include "core/rosie_vault_ui.h"
 #include "core/rosie_sqlite_stores.h"
+#include "core/rosie_embedder.h"
+#include "core/rosie_kg_extract.h"
 #include "core/rosie_cu_term.h"
 #include "core/rosie_cu_tiles.h"
 #include "core/rosie_cu_tools.h"
@@ -185,8 +187,9 @@ struct RosieLinuxAgent {
     RosieDb                     db;
     bool                        db_ready;
 
-    /* Slice 1: Server-Centric Lossless Drop-Vault (shares `&la->db`!) */
+    /* Slice 1+2: Server-Centric Lossless Drop-Vault + Hybrid Semantic Embedder (shares `&la->db`!) */
     RosieVaultStore             vault_store;
+    RosieEmbedder               embedder;
     bool                        vault_store_ready;
 
     /* Milestone 17+20: Universal Multi-Bridge Registry (Browser/IDE WS + PTY + MCP + Actionable A11y) */
@@ -3880,10 +3883,14 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
                 la->vault_store_ready = true;
                 if (la->has_enc_key) rosie_vault_store_set_enc_key(&la->vault_store, la->enc_key);
                 rosie_vault_store_set_encrypt_default(&la->vault_store, la->cfg.vault_encrypt_default);
+                rosie_embedder_spectral_init(&la->embedder);
+                rosie_vault_store_set_embedder(&la->vault_store, &la->embedder);
+                rosie_vault_store_set_context_summarizer(&la->vault_store,
+                                                         rosie_vault_default_context_prefix, NULL);
                 RosieAuthzCtx init_az;
                 rosie_authz_ctx_init(&init_az, la->identity.session_owner, ROSIE_ROLE_OWNER, ddir);
                 (void)rosie_vault_reconcile(&la->vault_store, &init_az, NULL);
-                (void)rosie_vault_drain_jobs(&la->vault_store, &init_az, 32u);
+                (void)rosie_vault_drain_jobs(&la->vault_store, &init_az, 64u);
             }
             agent_iot_load_if_configured(&la->iot_hub, &la->iot_rt);
             if (la->db_ready) {
@@ -6370,7 +6377,7 @@ static bool agent_chat_turn_impl(RosieLinuxAgent        *la,
                 char vrag[1280] = "";
                 size_t vlen = 0u;
                 if (la->vault_store_ready) {
-                    vlen = rosie_vault_format_rag_context(&la->vault_store, &tout.authz, NULL,
+                    vlen = rosie_vault_format_rag_context(&la->vault_store, &tout.authz, &la->embedder,
                                                           user_utterance, "all", NULL,
                                                           vrag, sizeof(vrag));
                 }
@@ -6659,6 +6666,8 @@ static bool agent_chat_turn_impl(RosieLinuxAgent        *la,
                 (void)rosie_chatdb_index_msg(&la->db, &tout.authz, sess_id, NULL,
                                              "assistant", "Rosie", reply_out->say,
                                              reply_out->micro_tool[0] ? reply_out->micro_tool : NULL, 0);
+                (void)rosie_kg_extract_from_chat(&la->db, &tout.authz, sess_id,
+                                                 user_utterance, reply_out->say, NULL, NULL, NULL);
             }
         }
     }
@@ -7084,11 +7093,25 @@ static void rpc_build_sync_json(RosieLinuxAgent *la, char *out, size_t out_cap) 
 
     rosie_str_append(&sb, ",\"meetings\":[");
     if (la->db_ready || mvdir) {
-        if (la->db_ready && mvdir) (void)rosie_meeting_db_import_dir(&la->db, mvdir);
+        uint32_t newly_imported = 0u;
+        if (la->db_ready && mvdir) newly_imported = rosie_meeting_db_import_dir(&la->db, mvdir);
         RosieVec mrecs;
         rosie_vec_init(&mrecs, rosie_meeting_record_free);
         if (la->db_ready) rosie_meeting_db_list(&la->db, &mrecs);
         if (mrecs.len == 0u && mvdir) rosie_meeting_vault_list(mvdir, &mrecs);
+        if (newly_imported > 0u && la->db_ready) {
+            RosieAuthzCtx mauthz;
+            rpc_make_owner_authz(la, &mauthz);
+            if (!mauthz.incognito) {
+                size_t ex_lim = mrecs.len < 8u ? mrecs.len : 8u;
+                for (size_t i = 0u; i < ex_lim; i++) {
+                    const RosieMeetingRecord *mr = (const RosieMeetingRecord *)mrecs.items[i];
+                    if (mr && mr->id) {
+                        (void)rosie_kg_extract_from_meeting(&la->db, &mauthz, mr, NULL, NULL, NULL);
+                    }
+                }
+            }
+        }
         size_t lim = mrecs.len < 40u ? mrecs.len : 40u;
         for (size_t i = 0u; i < lim; i++) {
             const RosieMeetingRecord *r = (const RosieMeetingRecord *)mrecs.items[i];
@@ -7157,6 +7180,20 @@ static void rpc_build_sync_json(RosieLinuxAgent *la, char *out, size_t out_cap) 
             rosie_str_append(&sb, ",\"memories\":");
             rosie_str_append(&sb, mem_json);
             free(mem_json);
+        }
+        char *kg_json = (char *)calloc(1u, 8192u);
+        if (kg_json) {
+            (void)rosie_memdb_format_kg_json(&la->db, &authz, kg_json, 8192u);
+            rosie_str_append(&sb, ",\"kgEdges\":");
+            rosie_str_append(&sb, kg_json);
+            free(kg_json);
+        }
+        char *ep_json = (char *)calloc(1u, 4096u);
+        if (ep_json) {
+            (void)rosie_memdb_format_episodes_json(&la->db, &authz, ep_json, 4096u);
+            rosie_str_append(&sb, ",\"episodes\":");
+            rosie_str_append(&sb, ep_json);
+            free(ep_json);
         }
     }
 
@@ -7512,11 +7549,20 @@ bool rosie_linux_agent_companion_rpc(RosieLinuxAgent *la,
             rpc_build_sync_json(la, out, out_cap);
             return ok;
         }
-        /* Unified Cross-Everything SQLite FTS5 Search + Personal Memory CRUD + DB Stats */
+        /* Unified Cross-Everything Hybrid (FTS5 + Semantic RRF) Search + Memory/KG CRUD + DB Stats */
         if (strcmp(op, "unified_search") == 0 && np >= 2u && parts[1][0] && la->db_ready) {
             RosieAuthzCtx authz;
             rpc_make_owner_authz(la, &authz);
-            return rosie_unified_search_json(&la->db, &authz, parts[1], out, out_cap) > 0u;
+            const RosieEmbedder *emb = la->vault_store_ready ? &la->embedder : NULL;
+            return rosie_unified_search_hybrid_json(&la->db, &authz, emb, parts[1], out, out_cap) > 0u;
+        }
+        if (strcmp(op, "kg_forget") == 0 && np >= 2u && parts[1][0] && la->db_ready) {
+            RosieAuthzCtx authz;
+            rpc_make_owner_authz(la, &authz);
+            int64_t eid = (int64_t)strtoll(parts[1], NULL, 10);
+            bool ok = rosie_memdb_kg_forget_edge(&la->db, &authz, eid);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
         }
         if (strcmp(op, "db_stats") == 0 && la->db_ready) {
             return rosie_db_format_stats_json(&la->db, out, out_cap) > 0u;

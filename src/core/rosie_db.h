@@ -32,7 +32,7 @@ typedef struct sqlite3_stmt sqlite3_stmt;
 extern "C" {
 #endif
 
-#define ROSIE_DB_SCHEMA_VERSION 2
+#define ROSIE_DB_SCHEMA_VERSION 3
 
 typedef struct {
     sqlite3   *handle;
