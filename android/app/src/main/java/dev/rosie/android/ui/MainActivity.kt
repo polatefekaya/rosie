@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.MotionEvent
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -127,6 +128,20 @@ class MainActivity : AppCompatActivity() {
         hub.reloadConfig(reconnectIfNeeded = false)
         if (hub.connected) hub.syncFromServer()
         controller.refresh()
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        if (ev != null && ::hub.isInitialized && hub.isScreenStreaming) {
+            window?.decorView?.requestUnbufferedDispatch(ev)
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent?): Boolean {
+        if (ev != null && ::hub.isInitialized && hub.isScreenStreaming) {
+            window?.decorView?.requestUnbufferedDispatch(ev)
+        }
+        return super.dispatchGenericMotionEvent(ev)
     }
 
     override fun onDestroy() {

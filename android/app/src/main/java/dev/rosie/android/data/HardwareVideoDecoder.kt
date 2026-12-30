@@ -1,6 +1,7 @@
 package dev.rosie.android.data
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
@@ -42,6 +43,7 @@ data class HwVideoTelemetry(
     val avgFrameKb: Float = 0f,
     val peakFrameKb: Float = 0f,
     val queueDepth: Int = 0,
+    val decoderName: String = "",
 )
 
 /**
@@ -102,6 +104,7 @@ class HardwareVideoDecoder(
     private var surface: Surface? = null
     private var targetFps: Float = 60f
     private var activeWireCodec: Int = 0
+    private var activeDecoderName: String = ""
     private var configuredW: Int = 0
     private var configuredH: Int = 0
     private val continuity = VideoContinuityGate()
@@ -110,7 +113,7 @@ class HardwareVideoDecoder(
 
     // Async MediaCodec queues & exact input->output VPU timing ring (confined to `handlerThread`)
     private val availInputs = ArrayDeque<Int>(8)
-    private val pendingFrames = ArrayDeque<VwpProtocol.ScreenFrameMsg>(4)
+    private val pendingFrames = ArrayDeque<VwpProtocol.ScreenFrameMsg>(8)
     private val ptsRingKeys = LongArray(16)
     private val ptsRingEnqueueNs = LongArray(16)
     private var ptsRingCursor: Int = 0
@@ -201,7 +204,7 @@ class HardwareVideoDecoder(
         ) {
             return
         }
-        if (!msg.isKeyframe && queuedInputFrames.get() >= 3) {
+        if (!msg.isKeyframe && queuedInputFrames.get() >= 6) {
             notifyPacketLoss(msg.frameSeq)
             return
         }
@@ -250,7 +253,7 @@ class HardwareVideoDecoder(
 
         if (msg.isKeyframe) {
             pendingFrames.clear()
-        } else if (pendingFrames.size >= 2) {
+        } else if (pendingFrames.size >= 4) {
             pendingFrames.clear()
             continuity.markPacketLoss()
             requestIdrThrottled(msg.frameSeq)
@@ -358,6 +361,7 @@ class HardwareVideoDecoder(
             avgFrameKb = if (smoothAvgFrameKb > 0.05f) smoothAvgFrameKb else msg.data.size / 1024f,
             peakFrameKb = if (lastWindowPeakKb > 0.05f) lastWindowPeakKb else msg.data.size / 1024f,
             queueDepth = pendingFrames.size + inFlightVpu,
+            decoderName = activeDecoderName,
         )
         latest.set(snap)
         for (l in listeners) l(snap)
@@ -401,7 +405,8 @@ class HardwareVideoDecoder(
                 if (Build.VERSION.SDK_INT >= 30) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
-                // Vendor zero-DPB-reorder hints (Qualcomm/MediaTek/Exynos — silently ignored if unsupported)
+                // Vendor zero-DPB-reorder hints (MediaTek/Qualcomm/Exynos — silently ignored if unsupported)
+                setInteger("vdec-lowlatency", 1)
                 setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
                 setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
                 setInteger("vendor.low-latency.enable", 1)
@@ -456,6 +461,7 @@ class HardwareVideoDecoder(
             mc.start()
             codec = mc
             activeWireCodec = wireCodec
+            activeDecoderName = runCatching { mc.name }.getOrElse { decoderName ?: "" }
             configuredW = w
             configuredH = h
             availInputs.clear()
@@ -481,6 +487,7 @@ class HardwareVideoDecoder(
         val mc = codec
         codec = null
         activeWireCodec = 0
+        activeDecoderName = ""
         configuredW = 0
         configuredH = 0
         availInputs.clear()
@@ -526,9 +533,24 @@ class HardwareVideoDecoder(
             else -> null
         }
 
+        fun shortDecoderLabel(rawName: String): String {
+            if (rawName.isBlank()) return "hw"
+            val s = rawName.trim()
+                .removePrefix("c2.")
+                .removePrefix("OMX.")
+                .removePrefix("omx.")
+                .replace(".decoder", "", ignoreCase = true)
+                .replace("VIDEO.DECODER.", "", ignoreCase = true)
+                .replace(".lowlatency", ".ll", ignoreCase = true)
+                .replace("android.", "sw.", ignoreCase = true)
+                .replace("google.", "sw.", ignoreCase = true)
+            return s.lowercase().take(18)
+        }
+
         fun findPreferredHardwareDecoder(mime: String): String? {
             return try {
                 val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                var featureLlHw: String? = null
                 var fallbackHw: String? = null
                 for (info in infos) {
                     if (info.isEncoder) continue
@@ -543,9 +565,16 @@ class HardwareVideoDecoder(
                     if (info.name.contains("lowlatency", ignoreCase = true)) {
                         return info.name
                     }
+                    if (featureLlHw == null && Build.VERSION.SDK_INT >= 30) {
+                        val supportsLl = runCatching {
+                            info.getCapabilitiesForType(mime)
+                                .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                        }.getOrDefault(false)
+                        if (supportsLl) featureLlHw = info.name
+                    }
                     if (fallbackHw == null) fallbackHw = info.name
                 }
-                fallbackHw
+                featureLlHw ?: fallbackHw
             } catch (_: Throwable) {
                 null
             }

@@ -43,6 +43,7 @@ struct RosieVideoEnc {
     int32_t            height;
     int32_t            fps;
     int32_t            bitrate_kbps;
+    int32_t            vaapi_opened_kbps;
     int64_t            pts;
 
     AVCodecContext    *ctx;
@@ -154,7 +155,7 @@ static bool try_open_encoder(RosieVideoEnc *e,
     ctx->height          = height;
     ctx->time_base       = (AVRational){ 1, fps > 0 ? fps : 60 };
     ctx->framerate       = (AVRational){ fps > 0 ? fps : 60, 1 };
-    ctx->gop_size        = 600; /* 10s GOP avoids periodic IDR Wi-Fi spikes; on-demand IDR takes 2.2 ms! */
+    ctx->gop_size        = 3600; /* On-demand IDR only (30s@120fps / 60s@60fps) -> zero periodic IDR Wi-Fi spikes! */
     ctx->max_b_frames    = 0;
     ctx->color_primaries = AVCOL_PRI_BT709;
     ctx->color_trc       = AVCOL_TRC_BT709;
@@ -320,9 +321,10 @@ static bool try_open_encoder(RosieVideoEnc *e,
     e->use_vaapi    = is_vaapi;
     e->width        = width;
     e->height       = height;
-    e->fps          = fps;
-    e->bitrate_kbps = bitrate_kbps;
-    e->pts          = 0;
+    e->fps               = fps;
+    e->bitrate_kbps      = bitrate_kbps;
+    e->vaapi_opened_kbps = bitrate_kbps;
+    e->pts               = 0;
     rosie_strlcpy(e->enc_name, enc_name, sizeof(e->enc_name));
     return true;
 }
@@ -374,8 +376,8 @@ static RosieVideoEnc *ff_create(VwpScreenCodec codec,
     height &= ~1;
     if (fps < 5) fps = 24;
     if (fps > 120) fps = 120;
-    if (bitrate_kbps < 500) bitrate_kbps = 3500;
-    if (bitrate_kbps > 50000) bitrate_kbps = 50000;
+    if (bitrate_kbps < 500) bitrate_kbps = 500;
+    if (bitrate_kbps > 500000) bitrate_kbps = 500000;
 
     size_t n_cand = 0u;
     const EncCandidate *cands = candidates_for(codec, &n_cand);
@@ -559,7 +561,7 @@ static void ff_set_bitrate(RosieVideoEnc *e, int32_t bitrate_kbps) {
     if (!e || !e->ctx) return;
     if (bitrate_kbps < 500) bitrate_kbps = 500;
     if (bitrate_kbps > 500000) bitrate_kbps = 500000;
-    int32_t prev = e->bitrate_kbps > 0 ? e->bitrate_kbps : bitrate_kbps;
+    int32_t opened = e->vaapi_opened_kbps > 0 ? e->vaapi_opened_kbps : bitrate_kbps;
     e->bitrate_kbps = bitrate_kbps;
     /* Update live VBR bitrate in-place with tight VBV; never tear down VA-API on minor nudges! */
     if (e->ctx->bit_rate > 0 || !e->use_vaapi) {
@@ -572,11 +574,13 @@ static void ff_set_bitrate(RosieVideoEnc *e, int32_t bitrate_kbps) {
         e->ctx->rc_max_rate    = (br_bps * 115LL) / 100LL;
         e->ctx->rc_buffer_size = (int)vbv_bits;
     }
-    /* On VA-API, only re-init hardware RC if bitrate changed dramatically (>= 35% step, e.g. AIMD backoff
-     * or explicit user slider jump) so normal fluctuations NEVER stutter while AIMD actually takes effect! */
+    /* On VA-API, NEVER tear down on gentle AIMD upward ramps (avoids mid-stream IDR hiccups!).
+     * Only reopen hardware RC on genuine congestion backoff (<= 70% of opened rate) or an
+     * explicit large upward jump (>= 2x opened rate, e.g., user cranking the bitrate slider). */
     if (e->use_vaapi && e->enc_name[0] != '\0') {
-        int32_t diff = bitrate_kbps > prev ? (bitrate_kbps - prev) : (prev - bitrate_kbps);
-        if (diff * 100 >= prev * 35) {
+        bool heavy_backoff = ((int64_t)bitrate_kbps * 100LL <= (int64_t)opened * 70LL);
+        bool major_step_up = ((int64_t)bitrate_kbps >= (int64_t)opened * 2LL);
+        if (heavy_backoff || major_step_up) {
             char saved_name[32];
             rosie_strlcpy(saved_name, e->enc_name, sizeof(saved_name));
             int32_t sw = e->width, sh = e->height, sfps = e->fps;

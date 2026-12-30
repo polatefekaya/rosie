@@ -910,6 +910,7 @@ private fun LiveScreenCanvas(
             var panX: Float = 0f
             var panY: Float = 0f
             var fillMode: Boolean = false
+            var isUdp: Boolean = false
             var cursor: NormPoint = NormPoint(5000, 5000)
             var lastTapMs: Long = 0L
             var lastTapPt: NormPoint? = null
@@ -925,6 +926,7 @@ private fun LiveScreenCanvas(
     latestState.panX = panX
     latestState.panY = panY
     latestState.fillMode = fillMode
+    latestState.isUdp = isUdpActive
     latestState.cursor = virtualCursor
 
     // Dedicated external Bluetooth/USB Mouse passthrough (hover, wheel scroll, left/right/middle buttons)
@@ -952,7 +954,8 @@ private fun LiveScreenCanvas(
                     when (ev.type) {
                         PointerEventType.Move -> {
                             val now = SystemClock.uptimeMillis()
-                            if (now - latestState.lastMoveSentMs >= 6L) {
+                            val minMoveMs = if (latestState.isUdp) 4L else 6L
+                            if (now - latestState.lastMoveSentMs >= minMoveMs) {
                                 latestState.lastMoveSentMs = now
                                 onMove(pt)
                             }
@@ -1171,7 +1174,8 @@ private fun LiveScreenCanvas(
                                 }
                                 lastDragNorm = nextCur
                                 val now = SystemClock.uptimeMillis()
-                                if (now - latestState.lastMoveSentMs >= 10L) {
+                                val minMoveMs = if (latestState.isUdp) 4L else 8L
+                                if (now - latestState.lastMoveSentMs >= minMoveMs) {
                                     latestState.lastMoveSentMs = now
                                     onMove(nextCur)
                                 }
@@ -1198,7 +1202,8 @@ private fun LiveScreenCanvas(
                                     }
                                     lastDragNorm = curNorm
                                     val now = SystemClock.uptimeMillis()
-                                    if (now - latestState.lastMoveSentMs >= 10L) {
+                                    val minMoveMs = if (latestState.isUdp) 4L else 8L
+                                    if (now - latestState.lastMoveSentMs >= minMoveMs) {
                                         latestState.lastMoveSentMs = now
                                         onMove(curNorm)
                                     }
@@ -1539,9 +1544,12 @@ private fun LivePerformanceDebugHud(
         val cname = VwpProtocol.screenCodecName(hwSnap.codec)
         val liveMbps = (hwSnap.kbPerSec * 8f) / 1000f
         val estTotalMs = hwSnap.encodeMs + oneWayNetMs + hwSnap.decodeMs
-        line1 = "$cname($bitTag) · ${hwSnap.streamW}×${hwSnap.streamH} · ${hwSnap.fps.roundToInt()}/${liveConfig.targetFps} fps · ${"%.1f".format(liveMbps)}/${BitrateSliderCurve.formatMbps(liveConfig.maxBitrateMbps)}"
+        val capShort = BitrateSliderCurve.formatMbps(liveConfig.maxBitrateMbps).replace(" Mbps", "M")
+        val brTag = if (liveConfig.autoBitrate) "${"%.1f".format(liveMbps)}M (Auto≤$capShort)" else "${"%.1f".format(liveMbps)}M (Fix $capShort)"
+        val decShort = HardwareVideoDecoder.shortDecoderLabel(hwSnap.decoderName)
+        line1 = "$cname($bitTag) · ${hwSnap.streamW}×${hwSnap.streamH} · ${hwSnap.fps.roundToInt()}/${liveConfig.targetFps} fps · $brTag"
         line2 = "Enc ${"%.1f".format(hwSnap.encodeMs)}ms · Net ${"%.1f".format(oneWayNetMs)}ms (±${"%.1f".format(udpStats.udpJitterMs)}) · Dec ${"%.1f".format(hwSnap.decodeMs)}ms · Est ${"%.1f".format(estTotalMs)}ms"
-        line3 = "FEC +${udpStats.fecRecoveredCount} · Drop ${udpStats.droppedFramesCount} · IDR ${hwSnap.idrCount} · Frm ${"%.0f".format(hwSnap.avgFrameKb)}/${"%.0f".format(hwSnap.peakFrameKb)}KB · Q ${hwSnap.queueDepth}"
+        line3 = "$decShort · FEC +${udpStats.fecRecoveredCount} · Drop ${udpStats.droppedFramesCount} · IDR ${hwSnap.idrCount} · Frm ${"%.0f".format(hwSnap.avgFrameKb)}/${"%.0f".format(hwSnap.peakFrameKb)}KB · Q ${hwSnap.queueDepth}"
     } else if (jpegSnap != null) {
         val liveMbps = (jpegSnap.kbPerSec * 8f) / 1000f
         val estTotalMs = jpegSnap.encodeMs + oneWayNetMs + jpegSnap.decodeMs

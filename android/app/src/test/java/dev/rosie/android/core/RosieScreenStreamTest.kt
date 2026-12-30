@@ -803,5 +803,10 @@ class RosieScreenStreamTest {
         val cfg = LiveStreamConfig(scaleMode = StreamScaleMode.FILL, hdr10Bit = true)
         assertEquals(StreamScaleMode.FILL, cfg.scaleMode)
         assertTrue(cfg.hdr10Bit)
+
+        assertEquals("mtk.hevc.ll", dev.rosie.android.data.HardwareVideoDecoder.shortDecoderLabel("c2.mtk.hevc.decoder.lowlatency"))
+        assertEquals("qti.av1.ll", dev.rosie.android.data.HardwareVideoDecoder.shortDecoderLabel("c2.qti.av1.decoder.lowlatency"))
+        assertEquals("sw.av1-dav1d", dev.rosie.android.data.HardwareVideoDecoder.shortDecoderLabel("c2.android.av1-dav1d.decoder"))
+        assertEquals("hw", dev.rosie.android.data.HardwareVideoDecoder.shortDecoderLabel(""))
     }
 }

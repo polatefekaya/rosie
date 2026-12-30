@@ -293,7 +293,7 @@ static RosieVideoEnc *mf_create(VwpScreenCodec codec,
     (void)mft->QueryInterface(k_IID_ICodecAPI_L, reinterpret_cast<void **>(&capi));
     mf_set_bool_prop(capi, k_CODECAPI_AVLowLatencyMode_L, TRUE);
     mf_set_u32_prop(capi, k_CODECAPI_AVEncMPVDefaultBPictureCount_L, 0u);
-    mf_set_u32_prop(capi, k_CODECAPI_AVEncMPVGOPSize_L, 600u);
+    mf_set_u32_prop(capi, k_CODECAPI_AVEncMPVGOPSize_L, 3600u);
     mf_set_u32_prop(capi, k_CODECAPI_AVEncCommonMeanBitRate_L, static_cast<UINT32>(bitrate_kbps) * 1000u);
 
     IMFMediaType *out_mt = nullptr;

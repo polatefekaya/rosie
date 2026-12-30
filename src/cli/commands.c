@@ -903,6 +903,52 @@ int vox_cmd_settings_ex(const char *config_path, bool start_in_settings) {
     return vox_settings_run_ex(config_path, start_in_settings);
 }
 
+static bool ip_is_private_lan(const char *ip, char *subnet24, size_t subnet_cap) {
+    if (!ip || !*ip || !subnet24 || subnet_cap < 20u) return false;
+    unsigned a = 0u, b = 0u, c = 0u, d = 0u;
+    if (sscanf(ip, "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return false;
+    if (a > 255u || b > 255u || c > 255u || d > 255u) return false;
+    bool is_priv = (a == 10u) || (a == 192u && b == 168u) || (a == 172u && b >= 16u && b <= 31u);
+    if (!is_priv) return false;
+    snprintf(subnet24, subnet_cap, "%u.%u.%u.0/24", a, b, c);
+    return true;
+}
+
+static bool service_unit_active(const char *unit) {
+    const char *argv[] = { "systemctl", "is-active", "--quiet", unit, NULL };
+    gint status = 0;
+    if (!g_spawn_sync(NULL, (char **)argv, NULL,
+                      G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                      NULL, NULL, NULL, NULL, &status, NULL)) {
+        return false;
+    }
+    return status == 0;
+}
+
+static void doctor_check_lan_udp_firewall(const char *ip, int port) {
+    char subnet[32] = "";
+    if (!ip_is_private_lan(ip, subnet, sizeof(subnet))) return;
+
+    bool ufw_on = false;
+    g_autofree char *ufw_conf = NULL;
+    if (g_file_get_contents("/etc/ufw/ufw.conf", &ufw_conf, NULL, NULL) && ufw_conf) {
+        if (strstr(ufw_conf, "ENABLED=yes") != NULL) ufw_on = true;
+    }
+    if (!ufw_on && service_unit_active("ufw.service")) ufw_on = true;
+
+    if (ufw_on) {
+        printf("  [HINT] LAN-UDP : ufw firewall is active — to unlock direct LAN-UDP (zero WireGuard hop):\n");
+        printf("                   sudo ufw allow from %s to any port %d proto udp\n", subnet, port);
+        return;
+    }
+    if (service_unit_active("firewalld.service")) {
+        printf("  [HINT] LAN-UDP : firewalld is active — to unlock direct LAN-UDP:\n");
+        printf("                   sudo firewall-cmd --add-port=%d/udp --permanent && sudo firewall-cmd --reload\n", port);
+        return;
+    }
+    printf("  [OK] LAN-UDP   : ready for direct LAN UDP on %s:%d\n", ip, port);
+}
+
 int vox_cmd_doctor(const char *config_path) {
     VoxPaths paths = {0};
     VoxConfig cfg = {0};
@@ -992,6 +1038,9 @@ int vox_cmd_doctor(const char *config_path) {
            ip, cfg.server_port,
            rosie_tls_available() ? "mbedTLS" : "no",
            rosie_codec_has_opus() ? "yes" : "no");
+    if (cfg.server_enabled) {
+        doctor_check_lan_udp_firewall(ip, cfg.server_port);
+    }
     printf("  [%s] Remote     : %s%s%s\n",
            cfg.remote_enabled ? "ON" : "OFF",
            cfg.remote_enabled ? "thin-client -> " : "local inference",

@@ -1327,6 +1327,35 @@ static void test_slice8_block_fec_and_vwp15_lan_opus(void) {
     ASSERT_EQ_INT(st500.video_bitrate_kbps, 24000); /* safe adaptive start, NOT 500 Mbps bomb! */
     rosie_screen_stream_configure_ext(&st500, 0u, true, 120u, 88u, false, 2500u, 150000u);
     ASSERT_EQ_INT(st500.video_bitrate_kbps, 150000); /* fixed mode honors exact target */
+
+    /* Verify hardware encoder stays in P-frame chain across gentle AIMD upward ramps (ZERO excess IDRs!) */
+    const RosieVideoEncBackend *vbe = rosie_video_enc_backend();
+    if (vbe && vbe->create && vbe->set_bitrate && vbe->encode_rgba && vbe->destroy &&
+        (vbe->probe_codecs() & VWP_SCODEC_BIT_HEVC)) {
+        char impl[32] = "";
+        RosieVideoEnc *enc = vbe->create(VWP_SCODEC_HEVC, 640, 360, 120, 24000, impl, sizeof(impl));
+        if (enc) {
+            uint8_t *rgba = (uint8_t *)calloc(640u * 360u * 4u, 1u);
+            ASSERT_TRUE(rgba != NULL);
+            uint8_t *out = NULL;
+            size_t   out_len = 0u;
+            bool     is_idr = false;
+            ASSERT_TRUE(vbe->encode_rgba(enc, rgba, 640, 360, 640 * 4, true, &out, &out_len, &is_idr));
+            ASSERT_TRUE(is_idr);
+            free(out);
+            /* Gentle +10%..+40% AIMD upward steps must NOT trigger VA-API teardown / unexpected IDR */
+            vbe->set_bitrate(enc, 26400);
+            vbe->set_bitrate(enc, 29000);
+            vbe->set_bitrate(enc, 32000);
+            rgba[0] = 0x7Fu;
+            out = NULL; out_len = 0u; is_idr = true;
+            ASSERT_TRUE(vbe->encode_rgba(enc, rgba, 640, 360, 640 * 4, false, &out, &out_len, &is_idr));
+            ASSERT_TRUE(!is_idr);
+            free(out);
+            free(rgba);
+            vbe->destroy(enc);
+        }
+    }
     rosie_screen_stream_clear(&st500);
     vwp_buf_clear(&buf);
 }
