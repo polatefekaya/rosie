@@ -13,6 +13,9 @@ import android.view.SurfaceView
 import android.view.TextureView
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -192,22 +195,40 @@ fun LiveScreenWorkspace(
     var rippleSeq by remember { mutableLongStateOf(0L) }
     var hasLiveVideo by remember { mutableStateOf(false) }
     var fpsPointerLocked by remember { mutableStateOf(false) }
+    var lastBackGestureMs by remember { mutableLongStateOf(0L) }
     val hwKeyFocusRequester = remember { FocusRequester() }
     val fillMode = state.liveStreamConfig.scaleMode == StreamScaleMode.FILL
     val keepAwake = state.liveStreamConfig.keepScreenAwake
+    val targetFps = state.liveStreamConfig.targetFps
     val hostActivity = LocalContext.current.findHostActivity()
 
-    // Keep tablet/phone display awake while watching or gaming on Live Desktop (zero permissions,
-    // zero wake-lock leak — Android releases FLAG_KEEP_SCREEN_ON automatically on screen leave!)
-    DisposableEffect(hostActivity, isScreenActive, state.connected, keepAwake) {
+    // Keep display awake, hide top status bar & bottom navigation pill (true immersive fullscreen),
+    // and request native high refresh rate (e.g. 120 Hz) while Live Desktop is active!
+    DisposableEffect(hostActivity, isScreenActive, state.connected, keepAwake, targetFps) {
         val win = hostActivity?.window
-        val hold = win != null && isScreenActive && state.connected && keepAwake
-        if (hold) {
-            win?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val active = win != null && isScreenActive && state.connected
+        if (active && win != null) {
+            if (keepAwake) {
+                win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            val attrs = win.attributes
+            attrs.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            attrs.preferredRefreshRate = targetFps.toFloat()
+            win.attributes = attrs
+            val insetsCtrl = WindowCompat.getInsetsController(win, win.decorView)
+            insetsCtrl.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            insetsCtrl.hide(WindowInsetsCompat.Type.systemBars())
         }
         onDispose {
-            if (hold) {
-                win?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (active && win != null) {
+                win.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                val attrs = win.attributes
+                attrs.preferredRefreshRate = 0f
+                win.attributes = attrs
+                val insetsCtrl = WindowCompat.getInsetsController(win, win.decorView)
+                insetsCtrl.show(WindowInsetsCompat.Type.systemBars())
             }
         }
     }
@@ -230,6 +251,7 @@ fun LiveScreenWorkspace(
 
     // System Back safety net: reveals Controls pill cleanly even if tablet OS intercepts 3-finger touch!
     BackHandler(enabled = !showWindowPicker && !showStreamSettings) {
+        lastBackGestureMs = SystemClock.uptimeMillis()
         val (nextStage, shouldExit) = LiveOverlayMachine.onSystemBack(overlayStage)
         overlayStage = nextStage
         if (shouldExit) onBack()
@@ -333,6 +355,7 @@ fun LiveScreenWorkspace(
                 fillMode = fillMode,
                 liveConfig = state.liveStreamConfig,
                 showDebugHud = state.cfg.liveDebugHud,
+                lastBackGestureMs = lastBackGestureMs,
                 udpTelemetryProvider = { controller.hub.udpTelemetry() },
                 attachHwSurface = true,
                 useDirectSurfaceView = true,
@@ -905,6 +928,7 @@ private fun LiveScreenCanvas(
     fillMode: Boolean,
     liveConfig: LiveStreamConfig,
     showDebugHud: Boolean,
+    lastBackGestureMs: Long = 0L,
     udpTelemetryProvider: () -> dev.rosie.android.net.UdpMediaTelemetry,
     attachHwSurface: Boolean,
     useDirectSurfaceView: Boolean,
@@ -993,6 +1017,7 @@ private fun LiveScreenCanvas(
             var lastTapMs: Long = 0L
             var lastTapPt: NormPoint? = null
             var lastMoveSentMs: Long = 0L
+            var lastBackGestureMs: Long = 0L
             var mouseBtnMask: Int = 0
         }
     }
@@ -1006,6 +1031,7 @@ private fun LiveScreenCanvas(
     latestState.fillMode = fillMode
     latestState.isUdp = isUdpActive
     latestState.cursor = virtualCursor
+    latestState.lastBackGestureMs = lastBackGestureMs
 
     // Dedicated external Bluetooth/USB Mouse passthrough (hover, wheel scroll, left/right/middle buttons)
     val mouseModifier = if (!interactive) {
@@ -1084,6 +1110,12 @@ private fun LiveScreenCanvas(
 
                 val downPos = firstDown.position
                 val downTimeMs = SystemClock.uptimeMillis()
+                // System edge-back gesture gutter (32 dp on left/right edges): NEVER click or move
+                // the remote desktop when the user pulls inward from the left/right edge to go Back!
+                val edgeBackPx = 32.dp.toPx()
+                if (downPos.x < edgeBackPx || downPos.x > (vw - edgeBackPx)) {
+                    return@awaitEachGesture
+                }
                 val seenPointerIds = LinkedHashSet<PointerId>(4)
                 seenPointerIds.add(firstDown.id)
 
@@ -1121,10 +1153,16 @@ private fun LiveScreenCanvas(
                     if (pressed.isEmpty()) {
                         trackpadGliding = false
                         val durMs = SystemClock.uptimeMillis() - downTimeMs
+                        val nowUp = SystemClock.uptimeMillis()
+                        val cleanRelease = event.type == PointerEventType.Release &&
+                            event.changes.none { it.isConsumed } &&
+                            (nowUp - latestState.lastBackGestureMs) >= 400L
                         if (liveDragging) {
                             val endPt = lastDragNorm ?: dragStartNorm
                             if (endPt != null) onPointerUp(endPt, 1)
                             liveDragging = false
+                        } else if (!cleanRelease) {
+                            // System canceled gesture (e.g. Android edge back / bar swipe) -> zero clicks!
                         } else if (distinctFingers >= 3 && multiMovedDist < 68f && durMs < 560L) {
                             // Reliable staggered-aware 3-finger tap -> Option A Controls Trigger Reveal!
                             latestState.lastTapMs = 0L

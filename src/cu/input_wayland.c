@@ -49,6 +49,8 @@ typedef struct {
     size_t                                  n_outputs;
     char                                    target_output[64];
     uint32_t                                bound_output_reg;
+    int32_t                                 extent_min_x;
+    int32_t                                 extent_min_y;
     int32_t                                 extent_w;
     int32_t                                 extent_h;
     uint32_t                                held_btn_mask;
@@ -77,16 +79,28 @@ static bool spawn_sync_quiet(const char *const *argv) {
 }
 
 static void vp_recompute_extent_locked(WlVirtualPointer *vp) {
-    int32_t max_r = 0, max_b = 0;
+    bool any = false;
+    int32_t min_x = 0, min_y = 0, max_r = 0, max_b = 0;
     for (size_t i = 0; i < vp->n_outputs; i++) {
         if (!vp->outputs[i].active || vp->outputs[i].w <= 0 || vp->outputs[i].h <= 0) continue;
-        int32_t r = vp->outputs[i].x + vp->outputs[i].w;
-        int32_t b = vp->outputs[i].y + vp->outputs[i].h;
-        if (r > max_r) max_r = r;
-        if (b > max_b) max_b = b;
+        int32_t l = vp->outputs[i].x;
+        int32_t t = vp->outputs[i].y;
+        int32_t r = l + vp->outputs[i].w;
+        int32_t b = t + vp->outputs[i].h;
+        if (!any) {
+            min_x = l; min_y = t; max_r = r; max_b = b;
+            any = true;
+        } else {
+            if (l < min_x) min_x = l;
+            if (t < min_y) min_y = t;
+            if (r > max_r) max_r = r;
+            if (b > max_b) max_b = b;
+        }
     }
-    vp->extent_w = max_r;
-    vp->extent_h = max_b;
+    vp->extent_min_x = any ? min_x : 0;
+    vp->extent_min_y = any ? min_y : 0;
+    vp->extent_w     = any ? (max_r - min_x) : 0;
+    vp->extent_h     = any ? (max_b - min_y) : 0;
 }
 
 static const VpOutput *vp_find_target_output_locked(const WlVirtualPointer *vp) {
@@ -115,8 +129,9 @@ static void vp_output_geom(void *d, struct wl_output *out, int32_t x, int32_t y,
     (void)out; (void)pw; (void)ph; (void)sub; (void)mk; (void)md; (void)tr;
     VpOutput *o = (VpOutput *)d;
     if (o) {
-        o->x = x > 0 ? x : 0;
-        o->y = y > 0 ? y : 0;
+        /* Preserve signed layout coordinates (e.g. x = -1920 for 2nd monitor on the left!). */
+        o->x = x;
+        o->y = y;
         g_vp.outputs_dirty = true;
     }
 }
@@ -267,17 +282,23 @@ static bool vp_ensure_locked(void) {
 }
 
 static void vp_move_cursor_locked(int32_t x, int32_t y) {
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-
     /* Prefer native zero-root `zwlr_virtual_pointer_v1_motion_absolute` (works across Hyprland,
-     * Sway, Niri, River, Labwc; when bound to a virtual display output, maps 1:1 into output-local coords!). */
+     * Sway, Niri, River, Labwc). Preserve signed multi-monitor coordinates so 2nd-monitor Left
+     * (`x < 0`) AND Right (`x >= phys_w`) both map 1:1 into output-local coords! */
     if (g_vp.vp) {
         const VpOutput *target = (g_vp.bound_output_reg != 0u) ? vp_find_target_output_locked(&g_vp) : NULL;
         uint32_t ew, eh, ux, uy;
         if (target && target->w > 0 && target->h > 0) {
             int32_t lx = x - target->x;
             int32_t ly = y - target->y;
+            /* Resilience guard: if compositor reported wl_output.geometry(0,0) on one side while
+             * sending output-local [0..w) coords, avoid clamping everything to 0 or w-1! */
+            if (target->x != 0 && (lx < 0 || lx >= target->w) && x >= 0 && x < target->w) {
+                lx = x;
+            }
+            if (target->y != 0 && (ly < 0 || ly >= target->h) && y >= 0 && y < target->h) {
+                ly = y;
+            }
             if (lx < 0) lx = 0;
             if (ly < 0) ly = 0;
             ew = (uint32_t)target->w;
@@ -285,10 +306,14 @@ static void vp_move_cursor_locked(int32_t x, int32_t y) {
             ux = (uint32_t)lx < ew ? (uint32_t)lx : (ew - 1u);
             uy = (uint32_t)ly < eh ? (uint32_t)ly : (eh - 1u);
         } else {
+            int32_t rx = x - g_vp.extent_min_x;
+            int32_t ry = y - g_vp.extent_min_y;
+            if (rx < 0) rx = 0;
+            if (ry < 0) ry = 0;
             ew = (uint32_t)(g_vp.extent_w > 0 ? g_vp.extent_w : 1920);
             eh = (uint32_t)(g_vp.extent_h > 0 ? g_vp.extent_h : 1080);
-            ux = (uint32_t)x < ew ? (uint32_t)x : (ew - 1u);
-            uy = (uint32_t)y < eh ? (uint32_t)y : (eh - 1u);
+            ux = (uint32_t)rx < ew ? (uint32_t)rx : (ew - 1u);
+            uy = (uint32_t)ry < eh ? (uint32_t)ry : (eh - 1u);
         }
         zwlr_virtual_pointer_v1_motion_absolute(g_vp.vp, now_ms(), ux, uy, ew, eh);
         zwlr_virtual_pointer_v1_frame(g_vp.vp);

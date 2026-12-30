@@ -8164,10 +8164,12 @@ static bool linux_stream_capture_gpu(void          *ctx,
     if (got && win_id == 0u && has_cursor_out && !(*has_cursor_out) &&
         cursor_x_norm_out && cursor_y_norm_out && frame_out->width > 0 && frame_out->height > 0) {
         int32_t cx = 0, cy = 0;
+        int32_t ox = origin_x_out ? *origin_x_out : 0;
+        int32_t oy = origin_y_out ? *origin_y_out : 0;
         if (linux_query_cursor_fast(&cx, &cy)) {
             *has_cursor_out    = true;
-            *cursor_x_norm_out = rosie_remote_px_to_norm(cx, 0, frame_out->width);
-            *cursor_y_norm_out = rosie_remote_px_to_norm(cy, 0, frame_out->height);
+            *cursor_x_norm_out = rosie_remote_px_to_norm(cx, ox, frame_out->width);
+            *cursor_y_norm_out = rosie_remote_px_to_norm(cy, oy, frame_out->height);
         }
     }
     return got;

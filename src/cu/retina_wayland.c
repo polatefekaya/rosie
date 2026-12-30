@@ -1157,6 +1157,16 @@ static bool wl_retina_acquire_gpu_frame(RosieCuRetina *r, uint32_t timeout_ms,
     frame_out->dmabuf_offset = slot->offset;
     frame_out->dmabuf_stride = slot->stride;
     frame_out->release       = release_wl_dmabuf_frame;
+    /* Refresh bound output origin live in case compositor repositioned the output after bind! */
+    if (r->bound_output_reg_name != 0u) {
+        for (size_t i = 0u; i < r->n_outputs; i++) {
+            if (r->outputs[i].active && r->outputs[i].reg_name == r->bound_output_reg_name) {
+                r->bound_origin_x = r->outputs[i].x;
+                r->bound_origin_y = r->outputs[i].y;
+                break;
+            }
+        }
+    }
     if (origin_x_out) *origin_x_out = r->bound_origin_x;
     if (origin_y_out) *origin_y_out = r->bound_origin_y;
     return true;
