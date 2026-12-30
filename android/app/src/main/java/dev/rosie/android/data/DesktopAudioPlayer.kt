@@ -83,7 +83,7 @@ class DesktopAudioPlayer {
                         ib.clear()
                         ib.put(opusBytes)
                         mc.queueInputBuffer(inIdx, 0, opusBytes.size, opusPtsUs, 0)
-                        opusPtsUs += 10_000L // 10 ms frame step
+                        opusPtsUs += 5_000L // 5 ms ultra-low-latency Opus frame step
                     } else {
                         mc.queueInputBuffer(inIdx, 0, 0, 0L, 0)
                     }

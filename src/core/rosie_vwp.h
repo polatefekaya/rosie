@@ -148,6 +148,7 @@ typedef enum {
 #define VWP_SCTRL_FLAG_WANT_UDP     (1u << 2)
 #define VWP_SCTRL_FLAG_NATIVE_RES   (1u << 3)
 #define VWP_SCTRL_FLAG_HDR10_P010   (1u << 4)
+#define VWP_SCTRL_FLAG_MATCH_ASPECT (1u << 5)
 
 #define VWP_SFRAME_FLAG_KEYFRAME     (1u << 0)
 #define VWP_SFRAME_FLAG_DELTA        (1u << 1)
@@ -525,6 +526,8 @@ typedef struct {
     uint64_t win_id;           /* 0 = full primary display, >0 = specific toplevel window */
     uint32_t min_bitrate_kbps; /* VWP1.5 optional: adaptive floor (0 = server default) */
     uint32_t max_bitrate_kbps; /* VWP1.5 optional: adaptive ceiling / fixed target (0 = server default) */
+    uint16_t client_w;         /* VWP1.6 optional: client viewport width in px for native aspect virtual display */
+    uint16_t client_h;         /* VWP1.6 optional: client viewport height in px for native aspect virtual display */
 } VwpScreenCtrlMsg;
 
 typedef struct {

@@ -250,6 +250,8 @@ static bool try_open_encoder(RosieVideoEnc *e,
         (void)av_opt_set_int(ctx->priv_data, "max_frame_size", max_frame_b, 0);
         (void)av_opt_set_int(ctx->priv_data, "idr_interval", 0, 0);
         (void)av_opt_set_int(ctx->priv_data, "async_depth", 1, 0);
+        /* Best-effort Periodic Intra-Refresh on drivers that expose it (silently ignored otherwise) */
+        (void)av_opt_set_int(ctx->priv_data, "intra_refresh", 1, 0);
         if (strcmp(enc_name, "h264_vaapi") == 0) {
             (void)av_opt_set(ctx->priv_data, "profile", "constrained_baseline", 0);
             (void)av_opt_set_int(ctx->priv_data, "aud", 1, 0);

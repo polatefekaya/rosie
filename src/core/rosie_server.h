@@ -16,6 +16,7 @@
 
 #include "rosie_chat.h"
 #include "rosie_config.h"
+#include "rosie_game_input.h"
 #include "rosie_pipeline.h"
 #include "rosie_screen_stream.h"
 #include "rosie_vdisplay.h"
@@ -156,6 +157,10 @@ typedef struct {
      * physical monitors are asleep/headless without waking them, and tears down cleanly on stop). */
     const RosieVirtualDisplayBackend *virtual_display;
     void (*on_target_output_changed)(const char *output_name, void *userdata);
+
+    /* Optional (v2.19): universal low-latency gaming input backend (raw HID key hold, relative
+     * FPS mouse deltas, multi-controller Xbox360/DS4 gamepad + bidirectional haptic rumble). */
+    const RosieGameInputBackend *game_input;
 
     /* Optional (Slice 4): direct low-latency remote pointer/keyboard control (`VWP_MSG_REMOTE_INPUT`).
      * Dispatched on a dedicated fast-path thread bypassing slow LLM/ASR jobs; strictly owner-only. */

@@ -30,18 +30,58 @@ void rosie_vdisplay_mgr_clear(RosieVirtualDisplayManager *mgr) {
     memset(&mgr->active_info, 0, sizeof(mgr->active_info));
 }
 
-void rosie_vdisplay_select_mode(uint16_t max_dim,
-                                bool     native_res,
-                                uint8_t  target_fps,
-                                int32_t  last_phys_w,
-                                int32_t  last_phys_h,
-                                int32_t *w_out,
-                                int32_t *h_out,
-                                int32_t *hz_out) {
+void rosie_vdisplay_select_mode_for_aspect(uint16_t max_dim,
+                                           bool     native_res,
+                                           uint8_t  target_fps,
+                                           int32_t  last_phys_w,
+                                           int32_t  last_phys_h,
+                                           uint16_t client_w,
+                                           uint16_t client_h,
+                                           int32_t *w_out,
+                                           int32_t *h_out,
+                                           int32_t *hz_out) {
     int32_t w = ROSIE_VDISPLAY_DEFAULT_W;
     int32_t h = ROSIE_VDISPLAY_DEFAULT_H;
 
-    if (native_res || max_dim == 0u) {
+    /* Match client device aspect ratio cleanly when requested (e.g., 2560x1600 on 16:10 tablet,
+     * 2400x1080 on 20:9 phone -> 0 black bars, 0 side cropping!). Guard extreme/malformed ratios. */
+    bool valid_client = (client_w >= 320u && client_h >= 240u &&
+                         client_w <= 16384u && client_h <= 16384u);
+    if (valid_client) {
+        double cw = (double)client_w;
+        double ch = (double)client_h;
+        double ratio = cw / ch;
+        /* Clamp pathological ratios (e.g. 1x99999 fuzz) to realistic [0.5 .. 3.6] range */
+        if (ratio < 0.5) ratio = 0.5;
+        if (ratio > 3.6) ratio = 3.6;
+
+        int32_t target_long = 0;
+        if (native_res || max_dim == 0u) {
+            int32_t clong = (client_w >= client_h) ? (int32_t)client_w : (int32_t)client_h;
+            /* Cap native virtual display to <= 2560 long edge unless user explicitly asks for 4K (3840),
+             * or honor exact native up to 3840x2160! */
+            target_long = clong;
+            if (target_long < 1280) target_long = 1280;
+            if (target_long > ROSIE_VDISPLAY_MAX_W) target_long = ROSIE_VDISPLAY_MAX_W;
+        } else {
+            target_long = (int32_t)max_dim;
+            if (target_long < ROSIE_VDISPLAY_MIN_W) target_long = ROSIE_VDISPLAY_MIN_W;
+            if (target_long > ROSIE_VDISPLAY_MAX_W) target_long = ROSIE_VDISPLAY_MAX_W;
+        }
+
+        if (ratio >= 1.0) {
+            w = target_long;
+            h = (int32_t)((double)w / ratio + 0.5);
+            if (h > ROSIE_VDISPLAY_MAX_H) {
+                h = ROSIE_VDISPLAY_MAX_H;
+                w = (int32_t)((double)h * ratio + 0.5);
+            }
+        } else {
+            h = target_long;
+            if (h > ROSIE_VDISPLAY_MAX_H) h = ROSIE_VDISPLAY_MAX_H;
+            w = (int32_t)((double)h * ratio + 0.5);
+        }
+    } else if (native_res || max_dim == 0u) {
         if (last_phys_w >= ROSIE_VDISPLAY_MIN_W && last_phys_h >= ROSIE_VDISPLAY_MIN_H) {
             w = last_phys_w;
             h = last_phys_h;
@@ -71,12 +111,27 @@ void rosie_vdisplay_select_mode(uint16_t max_dim,
     if (hz_out) *hz_out = hz;
 }
 
-bool rosie_vdisplay_mgr_acquire(RosieVirtualDisplayManager *mgr,
-                                bool                        is_new_session,
-                                uint16_t                    max_dim,
-                                bool                        native_res,
-                                uint8_t                     target_fps,
-                                RosieVirtualDisplayInfo    *info_out) {
+void rosie_vdisplay_select_mode(uint16_t max_dim,
+                                bool     native_res,
+                                uint8_t  target_fps,
+                                int32_t  last_phys_w,
+                                int32_t  last_phys_h,
+                                int32_t *w_out,
+                                int32_t *h_out,
+                                int32_t *hz_out) {
+    rosie_vdisplay_select_mode_for_aspect(max_dim, native_res, target_fps,
+                                          last_phys_w, last_phys_h, 0u, 0u,
+                                          w_out, h_out, hz_out);
+}
+
+bool rosie_vdisplay_mgr_acquire_ex(RosieVirtualDisplayManager *mgr,
+                                   bool                        is_new_session,
+                                   uint16_t                    max_dim,
+                                   bool                        native_res,
+                                   uint8_t                     target_fps,
+                                   uint16_t                    client_w,
+                                   uint16_t                    client_h,
+                                   RosieVirtualDisplayInfo    *info_out) {
     if (info_out) memset(info_out, 0, sizeof(*info_out));
     if (!mgr || !mgr->backend) return false;
     if (is_new_session) mgr->active_sessions++;
@@ -103,9 +158,10 @@ bool rosie_vdisplay_mgr_acquire(RosieVirtualDisplayManager *mgr,
     }
 
     int32_t req_w = 0, req_h = 0, req_hz = 0;
-    rosie_vdisplay_select_mode(max_dim, native_res, target_fps,
-                               mgr->last_phys_w, mgr->last_phys_h,
-                               &req_w, &req_h, &req_hz);
+    rosie_vdisplay_select_mode_for_aspect(max_dim, native_res, target_fps,
+                                          mgr->last_phys_w, mgr->last_phys_h,
+                                          client_w, client_h,
+                                          &req_w, &req_h, &req_hz);
 
     if (mgr->virtual_active && st == ROSIE_DISPLAY_VIRTUAL) {
         if (mgr->active_info.width == req_w &&
@@ -135,6 +191,16 @@ bool rosie_vdisplay_mgr_acquire(RosieVirtualDisplayManager *mgr,
     mgr->active_info    = created;
     if (info_out) *info_out = created;
     return true;
+}
+
+bool rosie_vdisplay_mgr_acquire(RosieVirtualDisplayManager *mgr,
+                                bool                        is_new_session,
+                                uint16_t                    max_dim,
+                                bool                        native_res,
+                                uint8_t                     target_fps,
+                                RosieVirtualDisplayInfo    *info_out) {
+    return rosie_vdisplay_mgr_acquire_ex(mgr, is_new_session, max_dim, native_res, target_fps,
+                                         0u, 0u, info_out);
 }
 
 void rosie_vdisplay_mgr_release(RosieVirtualDisplayManager *mgr) {

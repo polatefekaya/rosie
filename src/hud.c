@@ -1211,6 +1211,7 @@ static void hud_sync_network_server(HudApp *h) {
         .vault_blob         = hud_srv_vault_blob,
         .screen_capture           = h->agent ? rosie_linux_agent_screen_capture_backend(h->agent) : NULL,
         .virtual_display          = h->agent ? rosie_linux_agent_virtual_display_backend(h->agent) : NULL,
+        .game_input               = h->agent ? rosie_linux_agent_game_input_backend(h->agent) : NULL,
         .on_target_output_changed = hud_srv_target_output_changed,
         .remote_input             = hud_srv_remote_input,
         .clipboard_set        = hud_srv_clipboard_set,

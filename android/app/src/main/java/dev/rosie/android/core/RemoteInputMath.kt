@@ -74,6 +74,8 @@ data class LiveStreamConfig(
     val maxBitrateMbps: Float = 25.0f,
     val scaleMode: StreamScaleMode = StreamScaleMode.FIT,
     val hdr10Bit: Boolean = false,
+    val keepScreenAwake: Boolean = true,
+    val matchDeviceAspect: Boolean = true,
 ) {
     fun normalized(): LiveStreamConfig {
         val fps = targetFps.coerceIn(15, 120)

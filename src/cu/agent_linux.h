@@ -20,6 +20,7 @@
 #include "core/rosie_remote.h"
 #include "core/rosie_screen_stream.h"
 #include "core/rosie_vdisplay.h"
+#include "core/rosie_game_input.h"
 #include "core/rosie_vwp.h"
 #include "state.h"
 
@@ -157,6 +158,7 @@ bool rosie_linux_agent_vault_blob(RosieLinuxAgent          *la,
 /* Slice 4: Low-latency live desktop screen capture vtable & direct normalized remote input. */
 const RosieScreenCaptureBackend  *rosie_linux_agent_screen_capture_backend(RosieLinuxAgent *la);
 const RosieVirtualDisplayBackend *rosie_linux_agent_virtual_display_backend(RosieLinuxAgent *la);
+const RosieGameInputBackend      *rosie_linux_agent_game_input_backend(RosieLinuxAgent *la);
 void                              rosie_linux_agent_set_target_output(RosieLinuxAgent *la,
                                                                       const char      *output_name);
 bool rosie_linux_agent_remote_input(RosieLinuxAgent         *la,

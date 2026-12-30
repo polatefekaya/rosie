@@ -6,10 +6,17 @@ import android.content.Context
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.CombinedVibration
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.view.InputDevice
 import dev.rosie.android.core.AgentStepEntry
+import dev.rosie.android.core.GamepadMapper
+import dev.rosie.android.core.GamepadState
 import dev.rosie.android.core.LiveStreamConfig
 import dev.rosie.android.core.RemoteInputMath
 import dev.rosie.android.core.RemotePointerMode
@@ -1373,6 +1380,9 @@ class RosieSessionHub(context: Context) {
                     client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
                 }
             },
+            onGamepadRumble = { padId, lowFreq, highFreq, durationMs ->
+                triggerGamepadRumble(padId, lowFreq, highFreq, durationMs)
+            },
         )
         udpClient = next
         next.start()
@@ -1430,7 +1440,9 @@ class RosieSessionHub(context: Context) {
         val scaleMode = dev.rosie.android.core.StreamScaleMode.entries.firstOrNull { it.name == scaleName }
             ?: dev.rosie.android.core.StreamScaleMode.FIT
         val hdr10 = p.getBoolean("hdr10_bit", false)
-        return LiveStreamConfig(resCap, fps, autoBr, minMb, maxMb, scaleMode, hdr10).normalized()
+        val keepAwake = p.getBoolean("keep_screen_awake", true)
+        val matchAspect = p.getBoolean("match_device_aspect", true)
+        return LiveStreamConfig(resCap, fps, autoBr, minMb, maxMb, scaleMode, hdr10, keepAwake, matchAspect).normalized()
     }
 
     private fun loadSavedCodecChoice(): ScreenCodecChoice {
@@ -1453,6 +1465,8 @@ class RosieSessionHub(context: Context) {
             .putFloat("max_mbps", norm.maxBitrateMbps)
             .putString("scale_mode", norm.scaleMode.name)
             .putBoolean("hdr10_bit", norm.hdr10Bit)
+            .putBoolean("keep_screen_awake", norm.keepScreenAwake)
+            .putBoolean("match_device_aspect", norm.matchDeviceAspect)
             .putString("codec_choice", codec.name)
             .apply()
     }
@@ -1468,7 +1482,15 @@ class RosieSessionHub(context: Context) {
         if (sc.autoBitrate) f = f or VwpProtocol.SCTRL_FLAG_AUTO_QUALITY
         if (sc.resCap == StreamResCap.NATIVE) f = f or VwpProtocol.SCTRL_FLAG_NATIVE_RES
         if (sc.hdr10Bit) f = f or VwpProtocol.SCTRL_FLAG_HDR10_P010
+        if (sc.matchDeviceAspect) f = f or VwpProtocol.SCTRL_FLAG_MATCH_ASPECT
         return f
+    }
+
+    private fun clientLandscapeViewportPx(): Pair<Int, Int> {
+        val dm = appContext.resources.displayMetrics
+        val w = dm.widthPixels.coerceAtLeast(320)
+        val h = dm.heightPixels.coerceAtLeast(240)
+        return if (w >= h) Pair(w, h) else Pair(h, w)
     }
 
     private fun acquireLowLatencyWifiLock() {
@@ -1530,6 +1552,7 @@ class RosieSessionHub(context: Context) {
         isScreenStreaming = true
         // Negotiate hardware codec (AV1/HEVC/H.264/JPEG) + AEAD-UDP + Audio BEFORE starting stream!
         sendMediaSetupLocked()
+        val (cliW, cliH) = if (sc.matchDeviceAspect) clientLandscapeViewportPx() else Pair(0, 0)
         val ok = client.sendScreenCtrl(
             op = VwpProtocol.SCTRL_START,
             targetFps = sc.targetFps,
@@ -1539,6 +1562,8 @@ class RosieSessionHub(context: Context) {
             winId = winId,
             minBitrateKbps = sc.minBitrateKbps,
             maxBitrateKbps = sc.maxBitrateKbps,
+            clientW = cliW,
+            clientH = cliH,
         )
         if (ok) {
             client.sendScreenCtrl(op = VwpProtocol.SCTRL_LIST_WINDOWS)
@@ -1558,6 +1583,7 @@ class RosieSessionHub(context: Context) {
                 ) {
                     client.verifyAliveOrReconnect(cfg, timeoutMs = 800L)
                     sendMediaSetupLocked()
+                    val (rw, rh) = if (sc.matchDeviceAspect) clientLandscapeViewportPx() else Pair(0, 0)
                     client.sendScreenCtrl(
                         op = VwpProtocol.SCTRL_START,
                         targetFps = sc.targetFps,
@@ -1567,6 +1593,8 @@ class RosieSessionHub(context: Context) {
                         winId = activeScreenWinId,
                         minBitrateKbps = sc.minBitrateKbps,
                         maxBitrateKbps = sc.maxBitrateKbps,
+                        clientW = rw,
+                        clientH = rh,
                     )
                 }
             }
@@ -1621,6 +1649,7 @@ class RosieSessionHub(context: Context) {
             if (codecChanged) {
                 sendMediaSetupLocked()
             }
+            val (cw, ch) = if (norm.matchDeviceAspect) clientLandscapeViewportPx() else Pair(0, 0)
             client.sendScreenCtrl(
                 op = VwpProtocol.SCTRL_CONFIG,
                 targetFps = norm.targetFps,
@@ -1630,6 +1659,8 @@ class RosieSessionHub(context: Context) {
                 winId = activeScreenWinId,
                 minBitrateKbps = norm.minBitrateKbps,
                 maxBitrateKbps = norm.maxBitrateKbps,
+                clientW = cw,
+                clientH = ch,
             )
             client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
         }
@@ -1712,6 +1743,87 @@ class RosieSessionHub(context: Context) {
 
     fun udpTelemetry(): dev.rosie.android.net.UdpMediaTelemetry =
         udpClient?.telemetry() ?: dev.rosie.android.net.UdpMediaTelemetry()
+
+    private val padDeviceIds = IntArray(GamepadMapper.MAX_PADS) { -1 }
+
+    fun registerGamepadDevice(padId: Int, inputDeviceId: Int) {
+        if (padId in padDeviceIds.indices) {
+            padDeviceIds[padId] = inputDeviceId
+        }
+    }
+
+    fun sendGameKey(hidUsage: Int, pressed: Boolean): Boolean {
+        if (!connected) return false
+        val udp = udpClient
+        return udp != null && udp.isReady && udp.sendGameKey(hidUsage, pressed)
+    }
+
+    fun sendGameRelMouse(dx: Int, dy: Int, wheelX: Int, wheelY: Int, buttonsMask: Int): Boolean {
+        if (!connected) return false
+        val udp = udpClient
+        return udp != null && udp.isReady && udp.sendGameRelMouse(dx, dy, wheelX, wheelY, buttonsMask)
+    }
+
+    fun sendGamepadReport(st: GamepadState): Boolean {
+        if (!connected) return false
+        val udp = udpClient
+        return udp != null && udp.isReady && udp.sendGamepadReport(
+            padId = st.padId,
+            padKind = st.padKind,
+            buttons = st.buttons,
+            lx = st.lx,
+            ly = st.ly,
+            rx = st.rx,
+            ry = st.ry,
+            lt = st.lt,
+            rt = st.rt,
+        )
+    }
+
+    private fun triggerGamepadRumble(padId: Int, lowFreq: Int, highFreq: Int, durationMs: Int) {
+        runCatching {
+            val amp = GamepadMapper.rumbleAmplitudeU8(lowFreq, highFreq)
+            val dur = durationMs.coerceIn(0, 5000).toLong()
+            val devId = if (padId in padDeviceIds.indices) padDeviceIds[padId] else -1
+            if (Build.VERSION.SDK_INT >= 31 && devId >= 0) {
+                val dev = InputDevice.getDevice(devId)
+                val vm = dev?.vibratorManager
+                if (vm != null && vm.vibratorIds.isNotEmpty()) {
+                    if (amp <= 0 || dur <= 0L) {
+                        vm.cancel()
+                    } else {
+                        val ids = vm.vibratorIds
+                        val parallel = CombinedVibration.startParallel()
+                        val loAmp = GamepadMapper.rumbleAmplitudeU8(lowFreq, 0).coerceAtLeast(1)
+                        val hiAmp = GamepadMapper.rumbleAmplitudeU8(0, highFreq).coerceAtLeast(1)
+                        for (i in ids.indices) {
+                            val motorAmp = if (i == 0) loAmp else hiAmp
+                            parallel.addVibrator(ids[i], VibrationEffect.createOneShot(dur, motorAmp))
+                        }
+                        vm.vibrate(parallel.combine())
+                    }
+                    return
+                }
+            }
+            // Fallback to tablet/phone haptic motor so even touch/non-vibrating controllers feel rumble!
+            if (Build.VERSION.SDK_INT >= 31) {
+                val vm = appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager ?: return
+                if (amp <= 0 || dur <= 0L) {
+                    vm.cancel()
+                } else {
+                    vm.vibrate(CombinedVibration.createParallel(VibrationEffect.createOneShot(dur, amp)))
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val vib = appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
+                if (amp <= 0 || dur <= 0L) {
+                    vib.cancel()
+                } else {
+                    vib.vibrate(VibrationEffect.createOneShot(dur, amp))
+                }
+            }
+        }
+    }
 
     fun sendRemoteMove(xNorm: Int, yNorm: Int): Boolean {
         if (!connected) return false

@@ -65,13 +65,11 @@ static bool win_click(int32_t x, int32_t y, int button, bool double_click) {
 
     DWORD down_f = 0u, up_f = 0u;
     button_flags(button, &down_f, &up_f);
-    Sleep(12);
     int clicks = double_click ? 2 : 1;
     for (int i = 0; i < clicks; i++) {
         win_mouse_flag(down_f, 0u);
-        Sleep(16);
         win_mouse_flag(up_f, 0u);
-        if (i + 1 < clicks) Sleep(45);
+        if (i + 1 < clicks) Sleep(24);
     }
     return true;
 }
@@ -120,25 +118,18 @@ static bool win_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, uint32_t du
 
 static bool win_scroll(int32_t x, int32_t y, int32_t dx, int32_t dy) {
     win_move_abs(x, y);
-    Sleep(10);
     if (dy != 0) {
         /* Win32 WHEEL_DELTA (+120 = scroll up, -120 = scroll down; our API uses +dy = down) */
         int steps = dy > 0 ? dy : -dy;
         if (steps > 12) steps = 12;
-        DWORD delta = (DWORD)(dy > 0 ? -WHEEL_DELTA : WHEEL_DELTA);
-        for (int i = 0; i < steps; i++) {
-            win_mouse_flag(MOUSEEVENTF_WHEEL, delta);
-            Sleep(12);
-        }
+        DWORD delta = (DWORD)((dy > 0 ? -WHEEL_DELTA : WHEEL_DELTA) * steps);
+        win_mouse_flag(MOUSEEVENTF_WHEEL, delta);
     }
     if (dx != 0) {
         int steps = dx > 0 ? dx : -dx;
         if (steps > 12) steps = 12;
-        DWORD delta = (DWORD)(dx > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
-        for (int i = 0; i < steps; i++) {
-            win_mouse_flag(MOUSEEVENTF_HWHEEL, delta);
-            Sleep(12);
-        }
+        DWORD delta = (DWORD)((dx > 0 ? WHEEL_DELTA : -WHEEL_DELTA) * steps);
+        win_mouse_flag(MOUSEEVENTF_HWHEEL, delta);
     }
     return true;
 }

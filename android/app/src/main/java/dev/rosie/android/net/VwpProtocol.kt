@@ -112,6 +112,7 @@ object VwpProtocol {
     const val SCTRL_FLAG_WANT_UDP: Int = 1 shl 2
     const val SCTRL_FLAG_NATIVE_RES: Int = 1 shl 3
     const val SCTRL_FLAG_HDR10_P010: Int = 1 shl 4
+    const val SCTRL_FLAG_MATCH_ASPECT: Int = 1 shl 5
 
     // Screen frame flags & codecs (mirrors VwpScreenCodec)
     const val SFRAME_FLAG_KEYFRAME: Int = 1 shl 0
@@ -476,6 +477,8 @@ object VwpProtocol {
         val winId: Long = 0L,
         val minBitrateKbps: Int = 0,
         val maxBitrateKbps: Int = 0,
+        val clientW: Int = 0,
+        val clientH: Int = 0,
     )
 
     data class ScreenFrameMsg(
@@ -904,8 +907,14 @@ object VwpProtocol {
     }
 
     fun encodeScreenCtrl(seq: Int, m: ScreenCtrlMsg): ByteArray {
-        val hasBitrate = m.minBitrateKbps > 0 || m.maxBitrateKbps > 0
-        val bb = alloc(MSG_SCREEN_CTRL, 0, seq, if (hasBitrate) 22 else 14)
+        val hasClientDim = m.clientW > 0 || m.clientH > 0
+        val hasBitrate = hasClientDim || m.minBitrateKbps > 0 || m.maxBitrateKbps > 0
+        val payloadLen = when {
+            hasClientDim -> 26
+            hasBitrate -> 22
+            else -> 14
+        }
+        val bb = alloc(MSG_SCREEN_CTRL, 0, seq, payloadLen)
         bb.put(m.op.toByte())
         bb.put(m.targetFps.toByte())
         bb.put(m.quality.toByte())
@@ -915,6 +924,10 @@ object VwpProtocol {
         if (hasBitrate) {
             bb.putInt(m.minBitrateKbps.coerceAtLeast(0))
             bb.putInt(m.maxBitrateKbps.coerceAtLeast(0))
+        }
+        if (hasClientDim) {
+            bb.putShort(m.clientW.coerceIn(0, 65535).toShort())
+            bb.putShort(m.clientH.coerceIn(0, 65535).toShort())
         }
         return bb.array()
     }
@@ -1404,7 +1417,9 @@ object VwpProtocol {
         val winId = bb.long
         val minBr = if (bb.remaining() >= 8) bb.int else 0
         val maxBr = if (bb.remaining() >= 4) bb.int else 0
-        return ScreenCtrlMsg(op, fps, qual, flags, maxDim, winId, minBr, maxBr)
+        val cw = if (bb.remaining() >= 4) (bb.short.toInt() and 0xFFFF) else 0
+        val ch = if (bb.remaining() >= 2) (bb.short.toInt() and 0xFFFF) else 0
+        return ScreenCtrlMsg(op, fps, qual, flags, maxDim, winId, minBr, maxBr, cw, ch)
     }
 
     fun decodeScreenFrame(frame: ByteArray): ScreenFrameMsg? {

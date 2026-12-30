@@ -5,6 +5,7 @@
 #include "cu/agent_linux.h"
 #include "cu/capture_linux.h"
 #include "cu/vdisplay_linux.h"
+#include "cu/game_input_linux.h"
 
 #include "compositor/compositor.h"
 #include "core/rosie_action_bus.h"
@@ -124,6 +125,7 @@ struct RosieLinuxAgent {
     pthread_mutex_t             stream_cap_mu;
     RosieLinuxCapture          *universal_cap;
     RosieLinuxVDisplay         *vdisplay;
+    RosieLinuxGameInput        *game_input;
     RosieScreenCaptureBackend   stream_cap_be;
     RosieCuTileEngine           tiles;
     bool                        tiles_inited;
@@ -4086,6 +4088,10 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
     if (la->universal_cap) {
         rosie_linux_capture_destroy(la->universal_cap);
         la->universal_cap = NULL;
+    }
+    if (la->game_input) {
+        rosie_linux_game_input_free(la->game_input);
+        la->game_input = NULL;
     }
     if (la->vdisplay) {
         rosie_linux_vdisplay_destroy(la->vdisplay);
@@ -8208,6 +8214,15 @@ const RosieVirtualDisplayBackend *rosie_linux_agent_virtual_display_backend(Rosi
     RosieLinuxVDisplay *vd = la->vdisplay;
     pthread_mutex_unlock(&la->stream_cap_mu);
     return rosie_linux_vdisplay_backend(vd);
+}
+
+const RosieGameInputBackend *rosie_linux_agent_game_input_backend(RosieLinuxAgent *la) {
+    if (!la) return NULL;
+    pthread_mutex_lock(&la->stream_cap_mu);
+    if (!la->game_input) la->game_input = rosie_linux_game_input_new();
+    RosieLinuxGameInput *gi = la->game_input;
+    pthread_mutex_unlock(&la->stream_cap_mu);
+    return rosie_linux_game_input_backend(gi);
 }
 
 void rosie_linux_agent_set_target_output(RosieLinuxAgent *la, const char *output_name) {

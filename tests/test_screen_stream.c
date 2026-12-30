@@ -14,6 +14,7 @@
 #include "core/rosie_tls.h"
 #include "core/rosie_udp_media.h"
 #include "core/rosie_vdisplay.h"
+#include "core/rosie_game_input.h"
 #include "core/rosie_video_enc.h"
 #include "core/rosie_vwp.h"
 #include "core/rosie_ws.h"
@@ -1845,11 +1846,248 @@ static void test_udp_reliability_1pkt_adaptive_fec_and_arq(void) {
     rosie_sock_close(tx_fd);
 }
 
+typedef struct {
+    int      key_down_cnt;
+    int      key_up_cnt;
+    int      key_up_hids[256];
+    int      mse_calls;
+    int16_t  last_dx, last_dy;
+    uint8_t  last_btn_changed, last_btn_mask;
+    int      pad_calls;
+    int      pad_disconnects;
+    RosieGamepadReport last_pad[ROSIE_GAMEPAD_MAX_PADS];
+} MockGameInputCtx;
+
+static bool mock_gi_key(void *ctx, uint16_t hid, bool pressed) {
+    MockGameInputCtx *m = (MockGameInputCtx *)ctx;
+    if (pressed) m->key_down_cnt++;
+    else {
+        m->key_up_cnt++;
+        if (hid < 256u) m->key_up_hids[hid]++;
+    }
+    return true;
+}
+
+static bool mock_gi_rel_mouse(void *ctx, int16_t dx, int16_t dy,
+                              int8_t wx, int8_t wy, uint8_t chg, uint8_t mask) {
+    (void)wx; (void)wy;
+    MockGameInputCtx *m = (MockGameInputCtx *)ctx;
+    m->mse_calls++;
+    m->last_dx = dx;
+    m->last_dy = dy;
+    m->last_btn_changed = chg;
+    m->last_btn_mask = mask;
+    return true;
+}
+
+static bool mock_gi_gamepad(void *ctx, const RosieGamepadReport *rep) {
+    MockGameInputCtx *m = (MockGameInputCtx *)ctx;
+    m->pad_calls++;
+    if (rep->pad_id < ROSIE_GAMEPAD_MAX_PADS) m->last_pad[rep->pad_id] = *rep;
+    return true;
+}
+
+static void mock_gi_pad_disc(void *ctx, uint8_t pad_id) {
+    (void)pad_id;
+    MockGameInputCtx *m = (MockGameInputCtx *)ctx;
+    m->pad_disconnects++;
+}
+
+static void test_gaming_input_and_aspect_torture(void) {
+    /* 1. Adversarial Virtual Display Aspect-Ratio Fuzz Attack */
+    static const uint16_t k_attack_dims[][2] = {
+        { 0u, 0u }, { 1u, 1u }, { 1u, 65535u }, { 65535u, 1u },
+        { 321u, 241u }, { 2560u, 1600u }, { 2400u, 1080u }, { 3440u, 1440u },
+        { 1080u, 2400u }, { 65535u, 65535u }, { 1921u, 1081u }, { 319u, 239u }
+    };
+    for (size_t i = 0u; i < sizeof(k_attack_dims) / sizeof(k_attack_dims[0]); i++) {
+        int32_t w = 0, h = 0, hz = 0;
+        rosie_vdisplay_select_mode_for_aspect(0u, true, (uint8_t)(i == 0 ? 0u : (i == 1 ? 255u : 120u)),
+                                              2560, 1440, k_attack_dims[i][0], k_attack_dims[i][1],
+                                              &w, &h, &hz);
+        ASSERT_TRUE(w >= ROSIE_VDISPLAY_MIN_W && w <= ROSIE_VDISPLAY_MAX_W && (w & 1) == 0);
+        ASSERT_TRUE(h >= ROSIE_VDISPLAY_MIN_H && h <= ROSIE_VDISPLAY_MAX_H && (h & 1) == 0);
+        ASSERT_TRUE(hz >= ROSIE_VDISPLAY_MIN_HZ && hz <= ROSIE_VDISPLAY_MAX_HZ);
+    }
+    /* Exact 16:10 tablet native match (Lenovo Idea Tab Pro 2560x1600@120 -> 0 black bars, 0 crop!) */
+    int32_t tw = 0, th = 0, thz = 0;
+    rosie_vdisplay_select_mode_for_aspect(0u, true, 120u, 2560, 1440, 2560u, 1600u, &tw, &th, &thz);
+    ASSERT_EQ_INT(tw, 2560);
+    ASSERT_EQ_INT(th, 1600);
+    ASSERT_EQ_INT(thz, 120);
+
+    /* VWP1.6 SCTRL client_w/client_h round-trip + legacy 14B & 22B backward compatibility */
+    VwpBuf sb;
+    vwp_buf_init(&sb, 64u);
+    VwpScreenCtrlMsg sc_in;
+    memset(&sc_in, 0, sizeof(sc_in));
+    sc_in.op = VWP_SCTRL_START;
+    sc_in.target_fps = 120u;
+    sc_in.flags = VWP_SCTRL_FLAG_NATIVE_RES | VWP_SCTRL_FLAG_MATCH_ASPECT;
+    sc_in.min_bitrate_kbps = 5000u;
+    sc_in.max_bitrate_kbps = 150000u;
+    sc_in.client_w = 2560u;
+    sc_in.client_h = 1600u;
+    ASSERT_TRUE(vwp_encode_screen_ctrl(&sb, 1u, &sc_in));
+    VwpScreenCtrlMsg sc_out;
+    ASSERT_TRUE(vwp_decode_screen_ctrl(sb.data + VWP_HDR_SIZE, sb.len - VWP_HDR_SIZE, &sc_out));
+    ASSERT_EQ_INT((int)sc_out.client_w, 2560);
+    ASSERT_EQ_INT((int)sc_out.client_h, 1600);
+    /* Truncated trailing bytes (24B instead of 26B) must safely default client_w/h to 0 without UB */
+    ASSERT_TRUE(vwp_decode_screen_ctrl(sb.data + VWP_HDR_SIZE, 24u, &sc_out));
+    ASSERT_EQ_INT((int)sc_out.client_w, 0);
+    ASSERT_EQ_INT((int)sc_out.client_h, 0);
+    vwp_buf_clear(&sb);
+
+    /* 2. Wire Codec Malformed / Truncation / Clamping Attack */
+    uint8_t fuzz[32];
+    memset(fuzz, 0xFF, sizeof(fuzz));
+    RosieGameKeyEvent dkey;
+    RosieGameRelMouseEvent dmse;
+    RosieGamepadReport dpad;
+    RosieRumbleMsg drmb;
+    for (size_t l = 0u; l < ROSIE_GAME_KEY_WIRE_BYTES; l++) {
+        ASSERT_TRUE(!rosie_game_decode_key(fuzz, l, &dkey));
+    }
+    ASSERT_TRUE(!rosie_game_decode_key(fuzz, sizeof(fuzz), &dkey)); /* hid=0xFFFF & pressed=0xFF rejected */
+    for (size_t l = 0u; l < ROSIE_GAME_MSE_WIRE_BYTES; l++) {
+        ASSERT_TRUE(!rosie_game_decode_rel_mouse(fuzz, l, &dmse));
+    }
+    for (size_t l = 0u; l < ROSIE_GAME_PAD_WIRE_BYTES; l++) {
+        ASSERT_TRUE(!rosie_game_decode_gamepad(fuzz, l, &dpad));
+    }
+    ASSERT_TRUE(!rosie_game_decode_gamepad(fuzz, sizeof(fuzz), &dpad)); /* pad_id=0xFF rejected */
+    for (size_t l = 0u; l < ROSIE_GAME_RMB_WIRE_BYTES; l++) {
+        ASSERT_TRUE(!rosie_game_decode_rumble(fuzz, l, &drmb));
+    }
+    ASSERT_TRUE(!rosie_game_decode_rumble(fuzz, sizeof(fuzz), &drmb)); /* pad_id=0xFF rejected */
+
+    /* Clamping extreme deltas (-32768/+32767 -> -4096/+4096) & extreme rumble duration (65535 -> 5000ms) */
+    uint8_t wire_m[ROSIE_GAME_MSE_WIRE_BYTES];
+    RosieGameRelMouseEvent big_m = { .seq = 7u, .dx = -32768, .dy = 32767, .wheel_x = -2, .wheel_y = 3, .buttons_mask = 0xFFu };
+    ASSERT_TRUE(rosie_game_encode_rel_mouse(&big_m, wire_m));
+    ASSERT_TRUE(rosie_game_decode_rel_mouse(wire_m, sizeof(wire_m), &dmse));
+    ASSERT_EQ_INT(dmse.dx, -ROSIE_GAME_REL_CLAMP);
+    ASSERT_EQ_INT(dmse.dy,  ROSIE_GAME_REL_CLAMP);
+    ASSERT_EQ_INT((int)dmse.buttons_mask, 0x1F);
+
+    uint8_t wire_r[ROSIE_GAME_RMB_WIRE_BYTES];
+    RosieRumbleMsg big_r = { .pad_id = 2u, .flags = 0u, .low_freq = 65535u, .high_freq = 32768u, .duration_ms = 65535u };
+    ASSERT_TRUE(rosie_game_encode_rumble(&big_r, wire_r));
+    ASSERT_TRUE(rosie_game_decode_rumble(wire_r, sizeof(wire_r), &drmb));
+    ASSERT_EQ_INT((int)drmb.pad_id, 2);
+    ASSERT_EQ_INT((int)drmb.duration_ms, 5000);
+
+    /* 3. Universal USB HID Translation Table Completeness & Zero-Collision Check (Linux + Win + macOS) */
+    uint16_t seen_linux[256];
+    uint16_t seen_mac[256];
+    memset(seen_linux, 0, sizeof(seen_linux));
+    memset(seen_mac, 0, sizeof(seen_mac));
+    static const uint16_t k_must_map[] = {
+        0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F,0x10,
+        0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1A,0x1B,0x1C,0x1D, /* A..Z */
+        0x1E,0x1F,0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,                /* 1..9, 0 */
+        0x28,0x29,0x2A,0x2B,0x2C,                                         /* Enter/Esc/Bksp/Tab/Space */
+        0x3A,0x3B,0x3C,0x3D,0x3E,0x3F,0x40,0x41,0x42,0x43,0x44,0x45,      /* F1..F12 */
+        0x4F,0x50,0x51,0x52,                                              /* Arrows */
+        0xE0,0xE1,0xE2,0xE3,0xE4,0xE5,0xE6,0xE7                           /* Modifiers */
+    };
+    for (size_t i = 0u; i < sizeof(k_must_map) / sizeof(k_must_map[0]); i++) {
+        uint16_t h = k_must_map[i];
+        uint16_t lev = rosie_hid_to_linux_evdev(h);
+        bool win_ext = false;
+        uint16_t wsc = rosie_hid_to_win_scancode(h, &win_ext);
+        uint16_t mac = rosie_hid_to_macos_keycode(h);
+        ASSERT_TRUE(lev > 0u && lev < 256u);
+        ASSERT_TRUE(wsc > 0u);
+        ASSERT_TRUE(mac < 256u);
+        ASSERT_EQ_INT((int)seen_linux[lev], 0); /* ZERO Linux evdev table collisions! */
+        ASSERT_EQ_INT((int)seen_mac[mac], 0);   /* ZERO macOS CGKeyCode table collisions! */
+        seen_linux[lev] = h;
+        seen_mac[mac]   = h;
+    }
+    ASSERT_EQ_INT((int)rosie_hid_to_linux_evdev(0u), 0);
+    ASSERT_EQ_INT((int)rosie_hid_to_linux_evdev(0xFFFFu), 0);
+    ASSERT_EQ_INT((int)rosie_hid_to_macos_keycode(0xFFFFu), 0xFFFF);
+
+    /* 4. Stuck-Key, 2x Redundancy, 32-bit Seq Wrap, Multi-Pad Isolation & Dead-Man Watchdog Torture */
+    MockGameInputCtx mock;
+    memset(&mock, 0, sizeof(mock));
+    RosieGameInputBackend be = {
+        .name = "mock-torture",
+        .send_key = mock_gi_key,
+        .send_rel_mouse = mock_gi_rel_mouse,
+        .send_gamepad = mock_gi_gamepad,
+        .disconnect_gamepad = mock_gi_pad_disc,
+        .ctx = &mock,
+    };
+    RosieGameInputState st;
+    rosie_game_input_state_init(&st);
+
+    /* 10 duplicate W-DOWN packets -> MUST emit exactly 1 key-down! */
+    for (uint32_t s = 1u; s <= 10u; s++) {
+        RosieGameKeyEvent ev = { .seq = s, .hid_usage = 0x1Au, .pressed = true };
+        ASSERT_TRUE(rosie_game_input_apply_key(&st, &be, &ev, 1000000LL));
+    }
+    ASSERT_EQ_INT(mock.key_down_cnt, 1);
+    ASSERT_EQ_INT(mock.key_up_cnt, 0);
+
+    /* 5 duplicate W-UP packets -> MUST emit exactly 1 key-up! */
+    for (uint32_t s = 11u; s <= 15u; s++) {
+        RosieGameKeyEvent ev = { .seq = s, .hid_usage = 0x1Au, .pressed = false };
+        ASSERT_TRUE(rosie_game_input_apply_key(&st, &be, &ev, 1005000LL));
+    }
+    ASSERT_EQ_INT(mock.key_up_cnt, 1);
+
+    /* Hold 40 keys across all 4 bitmap words + all 5 mouse buttons + 4 active gamepads */
+    int64_t t0 = 2000000LL;
+    for (size_t i = 0u; i < 40u; i++) {
+        RosieGameKeyEvent ev = { .seq = (uint32_t)(100u + i), .hid_usage = k_must_map[i], .pressed = true };
+        ASSERT_TRUE(rosie_game_input_apply_key(&st, &be, &ev, t0));
+    }
+    RosieGameRelMouseEvent mhold = { .seq = 1u, .dx = 12, .dy = -8, .buttons_mask = 0x1Fu };
+    ASSERT_TRUE(rosie_game_input_apply_rel_mouse(&st, &be, &mhold, t0));
+    ASSERT_EQ_INT((int)mock.last_btn_mask, 0x1F);
+
+    /* 32-bit sequence wrap-around attack on pad 0 + independent pad 1 (DS4) */
+    RosieGamepadReport p0 = { .seq = 0xFFFFFFFEu, .pad_id = 0u, .pad_kind = ROSIE_PAD_KIND_XBOX360,
+                              .buttons = ROSIE_PAD_A | ROSIE_PAD_RB, .lx = -32768, .ly = 32767, .rt = 255u };
+    ASSERT_TRUE(rosie_game_input_apply_gamepad(&st, &be, &p0, t0));
+    p0.seq = 0xFFFFFFFFu; ASSERT_TRUE(rosie_game_input_apply_gamepad(&st, &be, &p0, t0));
+    p0.seq = 0x00000000u; ASSERT_TRUE(rosie_game_input_apply_gamepad(&st, &be, &p0, t0));
+    p0.seq = 0x00000001u; ASSERT_TRUE(rosie_game_input_apply_gamepad(&st, &be, &p0, t0));
+    /* Stale packet from before wrap MUST be rejected! */
+    p0.seq = 0xFFFFFFFFu; p0.lx = 1234;
+    ASSERT_TRUE(!rosie_game_input_apply_gamepad(&st, &be, &p0, t0));
+    ASSERT_EQ_INT(mock.last_pad[0].lx, -32768);
+
+    RosieGamepadReport p1 = { .seq = 1u, .pad_id = 1u, .pad_kind = ROSIE_PAD_KIND_DS4,
+                              .buttons = ROSIE_PAD_X, .rx = 20000, .lt = 200u };
+    ASSERT_TRUE(rosie_game_input_apply_gamepad(&st, &be, &p1, t0));
+
+    /* Watchdog MUST NOT fire at 1.49s, MUST fire at 1.50s and release EVERY key, button & stick! */
+    ASSERT_TRUE(!rosie_game_input_check_watchdog(&st, &be, t0 + 1490000LL, 1500000LL));
+    ASSERT_TRUE(rosie_game_input_check_watchdog(&st, &be, t0 + 1500000LL, 1500000LL));
+    ASSERT_EQ_INT(mock.key_up_cnt, 1 + 40);
+    ASSERT_EQ_INT((int)mock.last_btn_mask, 0);
+    ASSERT_EQ_INT((int)mock.last_btn_changed, 0x1F);
+    ASSERT_EQ_INT(mock.last_pad[0].lx, 0);
+    ASSERT_EQ_INT((int)mock.last_pad[0].rt, 0);
+    ASSERT_EQ_INT((int)mock.last_pad[1].buttons, 0);
+    /* Second watchdog tick after release MUST be a quiet no-op */
+    ASSERT_TRUE(!rosie_game_input_check_watchdog(&st, &be, t0 + 5000000LL, 1500000LL));
+
+    /* Final disconnect tears down both active pads */
+    rosie_game_input_release_all(&st, &be, true);
+    ASSERT_EQ_INT(mock.pad_disconnects, 2);
+}
+
 int main(void) {
     printf("=== Rosie Slice 4/5/6/7/8/9 Screen Codec, DMA-BUF Zero-Copy, Cauchy RS-FEC, HW-AEAD, VWP1.5 & TLS 1.3 Suite ===\n");
     test_universal_keymap();
     test_virtual_display_core();
     test_udp_reliability_1pkt_adaptive_fec_and_arq();
+    test_gaming_input_and_aspect_torture();
     test_jpeg_codec_and_downscaler();
     test_vwp13_wire_and_fuzz();
     test_vwp14_frames_and_negotiation();

@@ -61,8 +61,12 @@ typedef enum {
     ROSIE_UDP_PKT_VIDEO_FEC     = 6, /* Server -> Client 1-packet XOR parity (frames <= 16 frags) */
     ROSIE_UDP_PKT_VIDEO_FEC_BLK = 7, /* Server -> Client block-interleaved XOR parity */
     ROSIE_UDP_PKT_INPUT_REL     = 8, /* Client -> Server 2x redundant click/key/scroll with seq dedup */
-    ROSIE_UDP_PKT_VIDEO_RS      = 9, /* Server -> Client systematic Cauchy Reed-Solomon GF(2^8) parity shard */
+    ROSIE_UDP_PKT_VIDEO_RS      = 9,  /* Server -> Client systematic Cauchy Reed-Solomon GF(2^8) parity shard */
     ROSIE_UDP_PKT_VIDEO_NACK    = 10, /* Client -> Server sub-frame missing-fragment NACK for 2ms LAN ARQ */
+    ROSIE_UDP_PKT_INPUT_KEY     = 11, /* Client -> Server 2x redundant USB HID KEY_DOWN / KEY_UP */
+    ROSIE_UDP_PKT_INPUT_REL_MSE = 12, /* Client -> Server raw unbuffered relative mouse (dx, dy) + buttons */
+    ROSIE_UDP_PKT_GAMEPAD       = 13, /* Client -> Server multi-controller Xbox360/DS4 state (20 B) */
+    ROSIE_UDP_PKT_RUMBLE        = 14, /* Server -> Client haptic force-feedback rumble (8 B) */
 } RosieUdpPktType;
 
 #define ROSIE_UDP_NACK_MAX_INDICES 32u /* Max missing fragment indices per sub-frame NACK */

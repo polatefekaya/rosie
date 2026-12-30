@@ -38,6 +38,7 @@
 #undef WIN32_LEAN_AND_MEAN
 #include "win_agent.h"
 #include "win_vdisplay.h"
+#include "win_game_input.h"
 #include "win_audio.h"
 #include "win_deliver.h"
 #include "win_game_guard.h"
@@ -92,6 +93,7 @@ typedef struct {
     RosieWinWake    *wake;
     RosieWinAgent    *win_agent;
     RosieWinVDisplay *win_vdisplay;
+    RosieWinGameInput *win_game_input;
     RosieRuntime     runtime;
     RosieSpeakerEncoder *spk_enc;
     RosieTts        *tts;
@@ -357,6 +359,7 @@ static void sync_network_server(void) {
         .deliver_to_desktop  = win_srv_deliver_to_desktop,
         .screen_capture      = g_app.win_agent ? rosie_win_agent_screen_capture_backend(g_app.win_agent) : NULL,
         .virtual_display     = g_app.win_vdisplay ? rosie_win_vdisplay_backend(g_app.win_vdisplay) : NULL,
+        .game_input          = g_app.win_game_input ? rosie_win_game_input_backend(g_app.win_game_input) : NULL,
         .remote_input        = win_srv_remote_input,
         .desktop_audio_toggle = win_srv_desktop_audio_toggle,
         .clipboard_set       = win_srv_clipboard_set,
@@ -2066,6 +2069,7 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     g_app.wake      = rosie_win_wake_create();
     g_app.win_agent    = rosie_win_agent_new(hinst, &g_app.cfg);
     g_app.win_vdisplay = rosie_win_vdisplay_new();
+    g_app.win_game_input = rosie_win_game_input_new();
     {
         RosieRuntimeHost rhost;
         memset(&rhost, 0, sizeof(rhost));
@@ -2126,6 +2130,7 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     rosie_win_settings_close_sync();
     if (rosie_win_picker_is_open())   rosie_win_picker_close();
     cancel_recording();
+    if (g_app.win_game_input) { rosie_win_game_input_free(g_app.win_game_input); g_app.win_game_input = NULL; }
     if (g_app.win_vdisplay) { rosie_win_vdisplay_free(g_app.win_vdisplay); g_app.win_vdisplay = NULL; }
     if (g_app.win_agent) { rosie_win_agent_free(g_app.win_agent); g_app.win_agent = NULL; }
     if (g_app.tts) { rosie_tts_free(g_app.tts); g_app.tts = NULL; }

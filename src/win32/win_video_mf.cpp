@@ -78,6 +78,14 @@ static const GUID k_MF_MT_TRANSFER_FUNCTION_L =
     { 0x5FB0FCE9, 0xBE5C, 0x4935, { 0xA8, 0x11, 0xEC, 0x83, 0x8F, 0x8E, 0xED, 0x93 } };
 static const GUID k_CODECAPI_AVEncMPVGOPSize_L =
     { 0x95F31B26, 0x95A4, 0x41AA, { 0x93, 0x03, 0x24, 0x6A, 0x7F, 0xC6, 0xEE, 0xF1 } };
+static const GUID k_CODECAPI_AVEncCommonMaxBitRate_L =
+    { 0x9651EAE4, 0x39B9, 0x4EBF, { 0x85, 0xEF, 0xD7, 0xF4, 0x44, 0xEC, 0x74, 0x65 } };
+static const GUID k_CODECAPI_AVEncCommonBufferSize_L =
+    { 0x0DB96574, 0xB6A4, 0x4C8B, { 0x81, 0x06, 0x37, 0x73, 0xDE, 0x03, 0x10, 0xCD } };
+static const GUID k_CODECAPI_AVEncCommonQualityVsSpeed_L =
+    { 0x98332DF8, 0x03CD, 0x476B, { 0x89, 0xFA, 0x3F, 0x9E, 0x44, 0x2D, 0xEC, 0x9F } };
+static const GUID k_CODECAPI_AVEncVideoIntraRefreshMode_L =
+    { 0x78C868E1, 0xB76E, 0x4261, { 0xB6, 0xD2, 0x83, 0xCF, 0x90, 0x83, 0x52, 0x19 } };
 
 typedef HRESULT (WINAPI *FnMFStartup)(ULONG, DWORD);
 typedef HRESULT (WINAPI *FnMFTEnumEx)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO *,
@@ -294,7 +302,19 @@ static RosieVideoEnc *mf_create(VwpScreenCodec codec,
     mf_set_bool_prop(capi, k_CODECAPI_AVLowLatencyMode_L, TRUE);
     mf_set_u32_prop(capi, k_CODECAPI_AVEncMPVDefaultBPictureCount_L, 0u);
     mf_set_u32_prop(capi, k_CODECAPI_AVEncMPVGOPSize_L, 3600u);
-    mf_set_u32_prop(capi, k_CODECAPI_AVEncCommonMeanBitRate_L, static_cast<UINT32>(bitrate_kbps) * 1000u);
+    /* Mirror Linux VA-API tight HRD VBV cap (<= 200 KB) + max speed + Periodic Intra-Refresh
+     * so NVENC / AMD AMF / Intel QSV never emit 350+ KB Wi-Fi IDR bombs! */
+    UINT32 br_bps = static_cast<UINT32>(bitrate_kbps) * 1000u;
+    UINT32 max_bps = (br_bps <= 3500000000u) ? ((br_bps / 100u) * 115u) : br_bps;
+    UINT32 frame_bytes = (br_bps / static_cast<UINT32>(fps > 0 ? fps : 60)) / 8u;
+    UINT32 vbv_bytes = (frame_bytes * 3u) / 2u;
+    if (vbv_bytes < 37500u)  vbv_bytes = 37500u;
+    if (vbv_bytes > 200000u) vbv_bytes = 200000u;
+    mf_set_u32_prop(capi, k_CODECAPI_AVEncCommonMeanBitRate_L, br_bps);
+    mf_set_u32_prop(capi, k_CODECAPI_AVEncCommonMaxBitRate_L, max_bps);
+    mf_set_u32_prop(capi, k_CODECAPI_AVEncCommonBufferSize_L, vbv_bytes);
+    mf_set_u32_prop(capi, k_CODECAPI_AVEncCommonQualityVsSpeed_L, 0u);
+    mf_set_u32_prop(capi, k_CODECAPI_AVEncVideoIntraRefreshMode_L, 1u);
 
     IMFMediaType *out_mt = nullptr;
     IMFMediaType *in_mt  = nullptr;

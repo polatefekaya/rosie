@@ -1,11 +1,17 @@
 package dev.rosie.android.ui.components
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.SurfaceTexture
+import android.os.Build
 import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.TextureView
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
@@ -85,6 +91,7 @@ import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.isTertiaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.input.ImeAction
@@ -95,6 +102,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.rosie.android.core.BitrateSliderCurve
 import dev.rosie.android.core.HardwareKeyMapper
+import dev.rosie.android.core.HidKeyMapper
 import dev.rosie.android.core.LiveOverlayMachine
 import dev.rosie.android.core.LiveOverlayStage
 import dev.rosie.android.core.LiveStreamConfig
@@ -181,8 +189,26 @@ fun LiveScreenWorkspace(
     var tapRipple by remember { mutableStateOf<TapRippleEvent?>(null) }
     var rippleSeq by remember { mutableLongStateOf(0L) }
     var hasLiveVideo by remember { mutableStateOf(false) }
+    var fpsPointerLocked by remember { mutableStateOf(false) }
     val hwKeyFocusRequester = remember { FocusRequester() }
     val fillMode = state.liveStreamConfig.scaleMode == StreamScaleMode.FILL
+    val keepAwake = state.liveStreamConfig.keepScreenAwake
+    val hostActivity = LocalContext.current.findHostActivity()
+
+    // Keep tablet/phone display awake while watching or gaming on Live Desktop (zero permissions,
+    // zero wake-lock leak — Android releases FLAG_KEEP_SCREEN_ON automatically on screen leave!)
+    DisposableEffect(hostActivity, isScreenActive, state.connected, keepAwake) {
+        val win = hostActivity?.window
+        val hold = win != null && isScreenActive && state.connected && keepAwake
+        if (hold) {
+            win?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            if (hold) {
+                win?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+    }
 
     // Reset zoom & pan cleanly whenever switching between Fit (Desktop) and Fill (Tablet)
     LaunchedEffect(fillMode) {
@@ -248,10 +274,29 @@ fun LiveScreenWorkspace(
             .focusable()
             .onPreviewKeyEvent { keyEv ->
                 val native = keyEv.nativeKeyEvent
-                if (native.action != android.view.KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
+                val isDown = native.action == android.view.KeyEvent.ACTION_DOWN
+                val isUp = native.action == android.view.KeyEvent.ACTION_UP
+                if (!isDown && !isUp) return@onPreviewKeyEvent false
                 if (!state.connected || !hasLiveVideo || showKeyboardBar || showWindowPicker || showStreamSettings) {
                     return@onPreviewKeyEvent false
                 }
+                // Ctrl+Alt+G toggles FPS Pointer Lock cleanly (and Esc unlocks if pointer-locked!)
+                if (isDown && native.repeatCount == 0 && native.isCtrlPressed && native.isAltPressed &&
+                    native.keyCode == HidKeyMapper.KEYCODE_A + 6
+                ) {
+                    fpsPointerLocked = !fpsPointerLocked
+                    controller.showToast(if (fpsPointerLocked) "FPS Mouse Lock ON (Ctrl+Alt+G to release)" else "FPS Mouse Lock OFF")
+                    return@onPreviewKeyEvent true
+                }
+                // True hardware keyboard KEY_DOWN / KEY_UP HID forwarding over AEAD-UDP (supports held WASD/Shift/Space!)
+                val hid = HidKeyMapper.androidKeyCodeToHid(native.keyCode)
+                if (hid > 0 && state.isUdpMediaActive) {
+                    if (native.repeatCount == 0) {
+                        controller.hub.sendGameKey(hid, pressed = isDown)
+                    }
+                    return@onPreviewKeyEvent true
+                }
+                if (!isDown) return@onPreviewKeyEvent false
                 val mapped = HardwareKeyMapper.mapKey(
                     keyCode = native.keyCode,
                     unicodeChar = native.unicodeChar,
@@ -298,6 +343,11 @@ fun LiveScreenWorkspace(
                 tapRipple = tapRipple,
                 interactive = overlayStage != LiveOverlayStage.FULL_PANEL,
                 showTelemetryBadge = overlayStage != LiveOverlayStage.HIDDEN,
+                fpsPointerLocked = fpsPointerLocked,
+                onFpsPointerLockChanged = { locked -> fpsPointerLocked = locked },
+                onGameRelMouse = { dx, dy, wx, wy, btns ->
+                    controller.hub.sendGameRelMouse(dx, dy, wx, wy, btns)
+                },
                 onLiveVideoChanged = { live -> hasLiveVideo = live },
                 onZoomPanChanged = { z, px, py ->
                     zoom = z
@@ -620,6 +670,18 @@ fun LiveScreenWorkspace(
                         )
                     }
                     RosieChip(
+                        text = if (fpsPointerLocked) "FPS Lock On" else "FPS Lock",
+                        icon = RosieIconId.FULLSCREEN,
+                        selected = fpsPointerLocked,
+                        onClick = {
+                            fpsPointerLocked = !fpsPointerLocked
+                            if (fpsPointerLocked) {
+                                overlayStage = LiveOverlayStage.HIDDEN
+                                controller.showToast("FPS Mouse Lock ON (Ctrl+Alt+G or Esc to exit)")
+                            }
+                        },
+                    )
+                    RosieChip(
                         text = "Type",
                         icon = RosieIconId.KEYBOARD,
                         selected = showKeyboardBar,
@@ -788,6 +850,9 @@ fun LiveScreenMiniPip(
             tapRipple = null,
             interactive = false,
             showTelemetryBadge = false,
+            fpsPointerLocked = false,
+            onFpsPointerLockChanged = {},
+            onGameRelMouse = { _, _, _, _, _ -> },
             onLiveVideoChanged = {},
             onZoomPanChanged = { _, _, _ -> },
             onResetZoom = {},
@@ -850,6 +915,9 @@ private fun LiveScreenCanvas(
     tapRipple: TapRippleEvent?,
     interactive: Boolean,
     showTelemetryBadge: Boolean,
+    fpsPointerLocked: Boolean,
+    onFpsPointerLockChanged: (Boolean) -> Unit,
+    onGameRelMouse: (dx: Int, dy: Int, wheelX: Int, wheelY: Int, buttonsMask: Int) -> Unit,
     onLiveVideoChanged: (Boolean) -> Unit,
     onZoomPanChanged: (Float, Float, Float) -> Unit,
     onResetZoom: () -> Unit,
@@ -1276,6 +1344,32 @@ private fun LiveScreenCanvas(
                     AndroidView(
                         factory = { ctx ->
                             SurfaceView(ctx).apply {
+                                isFocusable = true
+                                isFocusableInTouchMode = true
+                                if (Build.VERSION.SDK_INT >= 26) {
+                                    setOnCapturedPointerListener { _, ev ->
+                                        val dx = ev.x.roundToInt()
+                                        val dy = ev.y.roundToInt()
+                                        val wx = if (ev.actionMasked == MotionEvent.ACTION_SCROLL) {
+                                            ev.getAxisValue(MotionEvent.AXIS_HSCROLL).roundToInt()
+                                        } else {
+                                            0
+                                        }
+                                        val wy = if (ev.actionMasked == MotionEvent.ACTION_SCROLL) {
+                                            ev.getAxisValue(MotionEvent.AXIS_VSCROLL).roundToInt()
+                                        } else {
+                                            0
+                                        }
+                                        val bs = ev.buttonState
+                                        val bmask = (if ((bs and MotionEvent.BUTTON_PRIMARY) != 0) 1 else 0) or
+                                            (if ((bs and MotionEvent.BUTTON_TERTIARY) != 0) 2 else 0) or
+                                            (if ((bs and MotionEvent.BUTTON_SECONDARY) != 0) 4 else 0) or
+                                            (if ((bs and MotionEvent.BUTTON_BACK) != 0) 8 else 0) or
+                                            (if ((bs and MotionEvent.BUTTON_FORWARD) != 0) 16 else 0)
+                                        onGameRelMouse(dx, dy, wx, wy, bmask)
+                                        true
+                                    }
+                                }
                                 holder.addCallback(object : SurfaceHolder.Callback {
                                     override fun surfaceCreated(holder: SurfaceHolder) {
                                         hwDecoder.attachSurface(holder.surface)
@@ -1296,6 +1390,14 @@ private fun LiveScreenCanvas(
                             sv.scaleY = 1f
                             sv.translationX = panX
                             sv.translationY = panY
+                            if (Build.VERSION.SDK_INT >= 26) {
+                                if (fpsPointerLocked && !sv.hasPointerCapture()) {
+                                    sv.requestFocus()
+                                    sv.requestPointerCapture()
+                                } else if (!fpsPointerLocked && sv.hasPointerCapture()) {
+                                    sv.releasePointerCapture()
+                                }
+                            }
                         },
                         // requiredSize prevents Compose from clamping Fill/zoomed video back to 100%
                         // and physically resizes the Hardware Composer SurfaceControl at 120/144 Hz!
@@ -1653,6 +1755,8 @@ private fun LiveStreamSettingsDialog(
     var maxMbps by remember(currentConfig) { mutableFloatStateOf(currentConfig.maxBitrateMbps) }
     var scaleMode by remember(currentConfig) { mutableStateOf(currentConfig.scaleMode) }
     var hdr10Bit by remember(currentConfig) { mutableStateOf(currentConfig.hdr10Bit) }
+    var keepScreenAwake by remember(currentConfig) { mutableStateOf(currentConfig.keepScreenAwake) }
+    var matchDeviceAspect by remember(currentConfig) { mutableStateOf(currentConfig.matchDeviceAspect) }
     var codecChoice by remember(currentCodec) { mutableStateOf(currentCodec) }
 
     val fpsChoices = listOf(30, 60, 90, 120)
@@ -1686,6 +1790,8 @@ private fun LiveStreamSettingsDialog(
                         maxBitrateMbps = maxMbps,
                         scaleMode = scaleMode,
                         hdr10Bit = hdr10Bit,
+                        keepScreenAwake = keepScreenAwake,
+                        matchDeviceAspect = matchDeviceAspect,
                     ).normalized()
                     onApply(cfg, codecChoice)
                 },
@@ -1828,6 +1934,46 @@ private fun LiveStreamSettingsDialog(
                 RosieSwitch(
                     checked = hdr10Bit,
                     onCheckedChange = { hdr10Bit = it },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "Keep Screen Awake", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                    Text(
+                        text = "Prevents tablet/phone display sleep while watching video or gaming",
+                        style = RosieType.Caption,
+                        color = c.inkSecondary,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                RosieSwitch(
+                    checked = keepScreenAwake,
+                    onCheckedChange = { keepScreenAwake = it },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "Match Tablet Aspect", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                    Text(
+                        text = "Virtual display adapts to your device aspect ratio (0 black bars, 0 crop)",
+                        style = RosieType.Caption,
+                        color = c.inkSecondary,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                RosieSwitch(
+                    checked = matchDeviceAspect,
+                    onCheckedChange = { matchDeviceAspect = it },
                 )
             }
         }
@@ -2154,4 +2300,10 @@ private fun activeWindowLabel(windows: List<VwpProtocol.ScreenWindowItem>, activ
     if (activeWinId == 0L) return "Desktop"
     val match = windows.firstOrNull { it.winId == activeWinId } ?: return "Window"
     return match.appId.ifBlank { match.title }.ifBlank { "Window" }
+}
+
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
 }

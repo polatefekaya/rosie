@@ -1014,4 +1014,94 @@ class RosieScreenStreamTest {
         assertEquals(0, pt.x)
         assertEquals(5000, pt.y)
     }
+
+    @Test
+    fun `HidKeyMapper covers full gaming keyboard with ZERO collisions and rejects invalid codes`() {
+        val seen = HashSet<Int>()
+        val mustMap = buildList {
+            for (k in HidKeyMapper.KEYCODE_A..HidKeyMapper.KEYCODE_Z) add(k)
+            for (k in HidKeyMapper.KEYCODE_0..HidKeyMapper.KEYCODE_9) add(k)
+            for (k in HidKeyMapper.KEYCODE_F1..HidKeyMapper.KEYCODE_F12) add(k)
+            addAll(
+                listOf(
+                    HidKeyMapper.KEYCODE_ENTER, HidKeyMapper.KEYCODE_ESCAPE, HidKeyMapper.KEYCODE_DEL,
+                    HidKeyMapper.KEYCODE_TAB, HidKeyMapper.KEYCODE_SPACE,
+                    HidKeyMapper.KEYCODE_DPAD_UP, HidKeyMapper.KEYCODE_DPAD_DOWN,
+                    HidKeyMapper.KEYCODE_DPAD_LEFT, HidKeyMapper.KEYCODE_DPAD_RIGHT,
+                    HidKeyMapper.KEYCODE_CTRL_LEFT, HidKeyMapper.KEYCODE_SHIFT_LEFT,
+                    HidKeyMapper.KEYCODE_ALT_LEFT, HidKeyMapper.KEYCODE_META_LEFT,
+                    HidKeyMapper.KEYCODE_CTRL_RIGHT, HidKeyMapper.KEYCODE_SHIFT_RIGHT,
+                    HidKeyMapper.KEYCODE_ALT_RIGHT, HidKeyMapper.KEYCODE_META_RIGHT,
+                ),
+            )
+        }
+        for (kc in mustMap) {
+            val hid = HidKeyMapper.androidKeyCodeToHid(kc)
+            assertTrue("KeyCode $kc must map to valid HID (got $hid)", hid in 1..255)
+            assertTrue("Duplicate HID mapping collision $hid for keyCode $kc!", seen.add(hid))
+        }
+        // Adversarial out-of-range keycodes fail closed to 0
+        assertEquals(0, HidKeyMapper.androidKeyCodeToHid(-1))
+        assertEquals(0, HidKeyMapper.androidKeyCodeToHid(0))
+        assertEquals(0, HidKeyMapper.androidKeyCodeToHid(99999))
+    }
+
+    @Test
+    fun `GamepadMapper torture test handles NaN Inf deadzone saturation DS4 detection and rumble bounds`() {
+        // Adversarial NaN / Infinity / extreme values must NEVER throw or produce garbage
+        assertEquals(0, GamepadMapper.stickAxisToI16(Float.NaN))
+        assertEquals(0, GamepadMapper.stickAxisToI16(Float.POSITIVE_INFINITY))
+        assertEquals(0, GamepadMapper.stickAxisToI16(Float.NEGATIVE_INFINITY))
+        assertEquals(32767, GamepadMapper.stickAxisToI16(999f))
+        assertEquals(-32767, GamepadMapper.stickAxisToI16(-999f))
+        // Deadzone kills stick drift strictly inside +-0.08 and scales smoothly outside
+        assertEquals(0, GamepadMapper.stickAxisToI16(0.079f))
+        assertEquals(0, GamepadMapper.stickAxisToI16(-0.079f))
+        assertTrue(GamepadMapper.stickAxisToI16(0.15f) > 0)
+        assertTrue(GamepadMapper.stickAxisToI16(-0.15f) < 0)
+
+        // Trigger conversion bounds
+        assertEquals(0, GamepadMapper.triggerAxisToU8(Float.NaN))
+        assertEquals(0, GamepadMapper.triggerAxisToU8(-5f))
+        assertEquals(255, GamepadMapper.triggerAxisToU8(5f))
+        assertEquals(128, GamepadMapper.triggerAxisToU8(0.5f))
+
+        // Controller identity detection (Sony VID 0x054C / DualSense / Xbox / generic)
+        assertEquals(GamepadMapper.PAD_KIND_DS4, GamepadMapper.detectPadKind("Wireless Controller", 0x054C))
+        assertEquals(GamepadMapper.PAD_KIND_DS4, GamepadMapper.detectPadKind("DualSense Wireless Controller", 0))
+        assertEquals(GamepadMapper.PAD_KIND_XBOX360, GamepadMapper.detectPadKind("Xbox Wireless Controller", 0x045E))
+
+        // Rumble amplitude clamping
+        assertEquals(0, GamepadMapper.rumbleAmplitudeU8(0, 0))
+        assertEquals(0, GamepadMapper.rumbleAmplitudeU8(-100, -50))
+        assertEquals(255, GamepadMapper.rumbleAmplitudeU8(65535, 65535))
+        assertEquals(255, GamepadMapper.rumbleAmplitudeU8(999999, 0))
+        assertTrue(GamepadMapper.rumbleAmplitudeU8(1, 0) >= 1)
+    }
+
+    @Test
+    fun `VWP1_6 SCREEN_CTRL client viewport aspect round-trip and LiveStreamConfig defaults`() {
+        val defCfg = LiveStreamConfig()
+        assertTrue("Keep Screen Awake must default to ON!", defCfg.keepScreenAwake)
+        assertTrue("Match Device Aspect must default to ON!", defCfg.matchDeviceAspect)
+
+        val msg = VwpProtocol.ScreenCtrlMsg(
+            op = VwpProtocol.SCTRL_START,
+            targetFps = 120,
+            quality = 88,
+            flags = VwpProtocol.SCTRL_FLAG_NATIVE_RES or VwpProtocol.SCTRL_FLAG_MATCH_ASPECT,
+            maxDim = 0,
+            winId = 0L,
+            minBitrateKbps = 5000,
+            maxBitrateKbps = 200_000,
+            clientW = 2560,
+            clientH = 1600,
+        )
+        val wire = VwpProtocol.encodeScreenCtrl(7, msg)
+        val dec = VwpProtocol.decodeScreenCtrl(wire)!!
+        assertEquals(2560, dec.clientW)
+        assertEquals(1600, dec.clientH)
+        assertEquals(120, dec.targetFps)
+        assertEquals(200_000, dec.maxBitrateKbps)
+    }
 }

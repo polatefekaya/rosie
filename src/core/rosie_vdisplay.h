@@ -77,7 +77,20 @@ void rosie_vdisplay_mgr_init(RosieVirtualDisplayManager       *mgr,
 void rosie_vdisplay_mgr_clear(RosieVirtualDisplayManager *mgr);
 
 /* Compute a clean, even-dimension virtual display mode from client SCREEN_CTRL parameters.
- * Never returns invalid/odd dimensions or out-of-range refresh rates. */
+ * When `client_w >= 320 && client_h >= 240`, preserves the client device's native aspect ratio
+ * (e.g., 2560x1600 for 16:10 tablets, 2560x1440 for 16:9, 2400x1080 for 20:9 phones) while
+ * bounding dimensions safely to even integers inside [640..3840] x [480..2160]. */
+void rosie_vdisplay_select_mode_for_aspect(uint16_t max_dim,
+                                           bool     native_res,
+                                           uint8_t  target_fps,
+                                           int32_t  last_phys_w,
+                                           int32_t  last_phys_h,
+                                           uint16_t client_w,
+                                           uint16_t client_h,
+                                           int32_t *w_out,
+                                           int32_t *h_out,
+                                           int32_t *hz_out);
+
 void rosie_vdisplay_select_mode(uint16_t max_dim,
                                 bool     native_res,
                                 uint8_t  target_fps,
@@ -93,6 +106,15 @@ void rosie_vdisplay_select_mode(uint16_t max_dim,
  *   and records its physical resolution for future headless sessions.
  * - If the host is headless (DPMS off / FALLBACK / no physical monitor), ensures a high-res
  *   virtual display exists at the requested mode and populates `*info_out` (returns true). */
+bool rosie_vdisplay_mgr_acquire_ex(RosieVirtualDisplayManager *mgr,
+                                   bool                        is_new_session,
+                                   uint16_t                    max_dim,
+                                   bool                        native_res,
+                                   uint8_t                     target_fps,
+                                   uint16_t                    client_w,
+                                   uint16_t                    client_h,
+                                   RosieVirtualDisplayInfo    *info_out);
+
 bool rosie_vdisplay_mgr_acquire(RosieVirtualDisplayManager *mgr,
                                 bool                        is_new_session,
                                 uint16_t                    max_dim,

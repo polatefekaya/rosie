@@ -277,6 +277,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_fec.c \
              src/core/rosie_udp_media.c \
              src/core/rosie_vdisplay.c \
+             src/core/rosie_game_input.c \
              src/core/rosie_screen_stream.c \
              src/core/rosie_iot.c \
              src/core/rosie_action_bus.c \
@@ -332,6 +333,7 @@ SRCS := $(CORE_SRCS) \
         src/cu/capture_x11.c \
         src/cu/capture_linux.c \
         src/cu/vdisplay_linux.c \
+        src/cu/game_input_linux.c \
         src/cu/cu_onnx_reid.c \
         src/cu/a11y_atspi.c \
         src/cu/ocr_onnx.c \
@@ -812,6 +814,7 @@ WIN_SRCS := $(CORE_SRCS) \
             src/win32/win_input.c \
             src/win32/win_agent.c \
             src/win32/win_vdisplay.c \
+            src/win32/win_game_input.c \
             src/win32/win_settings.c \
             src/win32/win_main.c
 WIN_NET_CFLAGS := $(if $(wildcard build/win32-deps/include/mbedtls/ssl.h),-DROSIE_HAS_TLS=1 -isystem build/win32-deps/include,) \

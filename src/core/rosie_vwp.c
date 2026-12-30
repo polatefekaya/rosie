@@ -740,8 +740,12 @@ bool vwp_encode_screen_ctrl(VwpBuf *out, uint32_t seq, const VwpScreenCtrlMsg *m
               put_u8(out, m->flags) &&
               put_u16(out, m->max_dim) &&
               put_u64(out, m->win_id);
-    if (ok && (m->min_bitrate_kbps > 0u || m->max_bitrate_kbps > 0u)) {
+    if (ok && (m->min_bitrate_kbps > 0u || m->max_bitrate_kbps > 0u ||
+               m->client_w > 0u || m->client_h > 0u)) {
         ok = put_u32(out, m->min_bitrate_kbps) && put_u32(out, m->max_bitrate_kbps);
+        if (ok && (m->client_w > 0u || m->client_h > 0u)) {
+            ok = put_u16(out, m->client_w) && put_u16(out, m->client_h);
+        }
     }
     return ok;
 }
@@ -1365,6 +1369,10 @@ bool vwp_decode_screen_ctrl(const uint8_t *payload, size_t len, VwpScreenCtrlMsg
     if (r.len - r.pos >= 8u) {
         (void)get_u32(&r, &out->min_bitrate_kbps);
         (void)get_u32(&r, &out->max_bitrate_kbps);
+    }
+    if (r.len - r.pos >= 4u) {
+        (void)get_u16(&r, &out->client_w);
+        (void)get_u16(&r, &out->client_h);
     }
     return true;
 }

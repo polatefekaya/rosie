@@ -53,6 +53,10 @@ object RosieUdpCrypto {
     const val PKT_INPUT_REL: Int = 8
     const val PKT_VIDEO_RS: Int = 9
     const val PKT_VIDEO_NACK: Int = 10
+    const val PKT_INPUT_KEY: Int = 11
+    const val PKT_INPUT_REL_MSE: Int = 12
+    const val PKT_GAMEPAD: Int = 13
+    const val PKT_RUMBLE: Int = 14
     const val NACK_MAX_INDICES: Int = 32
 
     /** Discover active RFC 1918 local Wi-Fi/Ethernet IPv4 (excludes loopback & Tailscale 100.64/10). */
@@ -889,12 +893,16 @@ class RosieUdpMediaClient(
     private val onUdpStateChanged: (ready: Boolean) -> Unit,
     private val onDirectLanChanged: (isDirectLan: Boolean) -> Unit = {},
     private val onUnrecoverableVideoLoss: (droppedSeq: Int) -> Unit = {},
+    private val onGamepadRumble: (padId: Int, lowFreq: Int, highFreq: Int, durationMs: Int) -> Unit = { _, _, _, _ -> },
 ) {
     private val udpKey: ByteArray = key.copyOf()
     private val txCrypto = RosieUdpCrypto.SessionCrypto(udpKey)
     private val rxCrypto = RosieUdpCrypto.SessionCrypto(udpKey)
     private val txSeq = AtomicLong(0L)
     private val relInputSeq = AtomicInteger(0)
+    private val gameKeySeq = AtomicInteger(0)
+    private val gameRelSeq = AtomicInteger(0)
+    private val gamepadSeq = AtomicInteger(0)
     private val running = AtomicBoolean(false)
     private val readyFlag = AtomicBoolean(false)
     private val directLanFlag = AtomicBoolean(false)
@@ -1047,6 +1055,17 @@ class RosieUdpMediaClient(
                         }
                         RosieUdpCrypto.PKT_VIDEO_RS -> {
                             reassembler.feedRsParity(opened.payload, opened.payloadLen)
+                        }
+                        RosieUdpCrypto.PKT_RUMBLE -> {
+                            if (opened.payloadLen >= 8) {
+                                val rbb = ByteBuffer.wrap(opened.payload, 0, 8).order(ByteOrder.LITTLE_ENDIAN)
+                                val padId = rbb.get().toInt() and 0xFF
+                                rbb.get() // flags
+                                val lowF = rbb.short.toInt() and 0xFFFF
+                                val highF = rbb.short.toInt() and 0xFFFF
+                                val durMs = (rbb.short.toInt() and 0xFFFF).coerceIn(0, 5000)
+                                onGamepadRumble(padId, lowF, highF, durMs)
+                            }
                         }
                         RosieUdpCrypto.PKT_AUDIO_PCM -> {
                             if (opened.payloadLen > 8) {
@@ -1220,6 +1239,72 @@ class RosieUdpMediaClient(
                 bb.putShort(missing[i].toShort())
             }
             return sendSealedToLocked(addr, RosieUdpCrypto.PKT_VIDEO_NACK, totalLen)
+        }
+    }
+
+    /** 2x redundant USB HID KEY_DOWN / KEY_UP fast lane (for held WASD / Shift / Space gaming). */
+    fun sendGameKey(hidUsage: Int, pressed: Boolean): Boolean {
+        if (!readyFlag.get() || hidUsage !in 1..255) return false
+        val addr = activePeerAddr ?: return false
+        val seq = gameKeySeq.incrementAndGet()
+        synchronized(sendLock) {
+            val bb = ByteBuffer.wrap(txPlainBuf, 0, 8).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(seq)
+            bb.putShort(hidUsage.toShort())
+            bb.put((if (pressed) 1 else 0).toByte())
+            bb.put(0.toByte())
+            val ok1 = sendSealedToLocked(addr, RosieUdpCrypto.PKT_INPUT_KEY, 8)
+            val ok2 = sendSealedToLocked(addr, RosieUdpCrypto.PKT_INPUT_KEY, 8)
+            return ok1 || ok2
+        }
+    }
+
+    /** Raw unbuffered relative FPS mouse delta + wheel + button mask (11 B). */
+    fun sendGameRelMouse(dx: Int, dy: Int, wheelX: Int, wheelY: Int, buttonsMask: Int): Boolean {
+        if (!readyFlag.get()) return false
+        val addr = activePeerAddr ?: return false
+        val seq = gameRelSeq.incrementAndGet()
+        synchronized(sendLock) {
+            val bb = ByteBuffer.wrap(txPlainBuf, 0, 11).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(seq)
+            bb.putShort(dx.coerceIn(-4096, 4096).toShort())
+            bb.putShort(dy.coerceIn(-4096, 4096).toShort())
+            bb.put(wheelX.coerceIn(-127, 127).toByte())
+            bb.put(wheelY.coerceIn(-127, 127).toByte())
+            bb.put((buttonsMask and 0x1F).toByte())
+            return sendSealedToLocked(addr, RosieUdpCrypto.PKT_INPUT_REL_MSE, 11)
+        }
+    }
+
+    /** Full-rate multi-controller Xbox 360 / DualShock 4 gamepad state packet (20 B). */
+    fun sendGamepadReport(
+        padId: Int,
+        padKind: Int,
+        buttons: Int,
+        lx: Int,
+        ly: Int,
+        rx: Int,
+        ry: Int,
+        lt: Int,
+        rt: Int,
+    ): Boolean {
+        if (!readyFlag.get() || padId !in 0 until 4) return false
+        val addr = activePeerAddr ?: return false
+        val seq = gamepadSeq.incrementAndGet()
+        synchronized(sendLock) {
+            val bb = ByteBuffer.wrap(txPlainBuf, 0, 20).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(seq)
+            bb.put(padId.toByte())
+            bb.put(padKind.coerceIn(0, 1).toByte())
+            bb.putShort((buttons and 0xFFFF).toShort())
+            bb.putShort(lx.coerceIn(-32768, 32767).toShort())
+            bb.putShort(ly.coerceIn(-32768, 32767).toShort())
+            bb.putShort(rx.coerceIn(-32768, 32767).toShort())
+            bb.putShort(ry.coerceIn(-32768, 32767).toShort())
+            bb.put(lt.coerceIn(0, 255).toByte())
+            bb.put(rt.coerceIn(0, 255).toByte())
+            bb.putShort(0)
+            return sendSealedToLocked(addr, RosieUdpCrypto.PKT_GAMEPAD, 20)
         }
     }
 

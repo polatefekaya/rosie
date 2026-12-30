@@ -333,6 +333,7 @@ typedef struct {
     uint64_t               udp_tx_seq;
     RosieUdpReplayWin      udp_rx_replay;
     RosieUdpReplayWin      udp_input_dedup;
+    RosieUdpReplayWin      udp_game_key_dedup;
     RosieUdpFecAdapt       udp_fec_adapt;
     RosieUdpAddr           udp_peer;
     bool                   udp_peer_is_lan;
@@ -439,8 +440,8 @@ struct RosieServer {
     RosieMutex         audio_enc_mu;
 #ifdef ROSIE_HAS_OPUS
     OpusEncoder       *desk_opus_enc;
-    float              desk_opus_ring[480 * 2]; /* 10 ms stereo @ 48 kHz accumulator */
-    size_t             desk_opus_fill;          /* frames currently buffered (0..479) */
+    float              desk_opus_ring[240 * 2]; /* 5 ms ultra-low-latency stereo @ 48 kHz accumulator */
+    size_t             desk_opus_fill;          /* frames currently buffered (0..239) */
 #endif
     uint8_t            video_codec_mask;
     RosieSocket        udp_fd;
@@ -490,6 +491,17 @@ struct RosieServer {
     } input_ring[32];
     uint32_t           input_head;
     uint32_t           input_tail;
+    /* Dedicated 64-slot gaming input ring (HID held keys, FPS rel mouse, Xbox/DS4 gamepads). */
+    struct {
+        uint8_t kind; /* 1=key, 2=rel_mouse, 3=gamepad, 4=release_all(disconnect) */
+        union {
+            RosieGameKeyEvent      key;
+            RosieGameRelMouseEvent mse;
+            RosieGamepadReport     pad;
+        } u;
+    } game_ring[64];
+    uint32_t           game_head;
+    uint32_t           game_tail;
     SrvThread          input_thread;
 
 #ifndef _WIN32
@@ -1659,6 +1671,52 @@ static void server_apply_vdisplay_output(RosieServer *srv, const char *output_na
     }
 }
 
+static void server_push_game_release_all(RosieServer *srv) {
+    if (!srv || !srv->hooks.game_input) return;
+    rosie_mutex_lock(&srv->input_mu);
+    uint32_t next_tail = (srv->game_tail + 1u) & 63u;
+    if (next_tail != srv->game_head) {
+        memset(&srv->game_ring[srv->game_tail], 0, sizeof(srv->game_ring[0]));
+        srv->game_ring[srv->game_tail].kind = 4u;
+        srv->game_tail = next_tail;
+    }
+    rosie_mutex_unlock(&srv->input_mu);
+    srv_event_signal(&srv->input_ev);
+}
+
+static void server_on_gamepad_rumble(const RosieRumbleMsg *rmb, void *ud) {
+    RosieServer *srv = (RosieServer *)ud;
+    if (!srv || !rmb || srv->udp_fd == ROSIE_INVALID_SOCKET) return;
+    uint8_t pt[ROSIE_GAME_RMB_WIRE_BYTES];
+    if (!rosie_game_encode_rumble(rmb, pt)) return;
+
+    RosieUdpAddr peer;
+    uint8_t      pkt[ROSIE_UDP_MAX_PACKET];
+    size_t       pkt_len = 0u;
+    memset(&peer, 0, sizeof(peer));
+
+    rosie_mutex_lock(&srv->mu);
+    for (int i = 0; i < ROSIE_SERVER_MAX_CLIENTS; i++) {
+        ServerClient *c = &srv->clients[i];
+        if (c->in_use && c->state == CLI_STATE_READY && c->is_owner && !c->is_satellite &&
+            c->udp_configured && c->udp_peer_ready && c->udp_session_id != 0u) {
+            uint64_t nseq = ++c->udp_tx_seq;
+            pkt_len = c->udp_aead
+                ? rosie_udp_seal_ctx(c->udp_aead, ROSIE_UDP_DIR_S2C, ROSIE_UDP_PKT_RUMBLE,
+                                     c->udp_session_id, nseq, pt, sizeof(pt), pkt, sizeof(pkt))
+                : rosie_udp_seal(c->udp_key, ROSIE_UDP_DIR_S2C, ROSIE_UDP_PKT_RUMBLE,
+                                 c->udp_session_id, nseq, pt, sizeof(pt), pkt, sizeof(pkt));
+            peer = c->udp_peer;
+            break;
+        }
+    }
+    rosie_mutex_unlock(&srv->mu);
+
+    if (pkt_len > 0u && peer.valid) {
+        (void)rosie_udp_sendto(srv->udp_fd, &peer, pkt, pkt_len);
+    }
+}
+
 static void close_client_slot(RosieServer *srv, int idx) {
     char peer_copy[64] = "", dev_copy[64] = "";
     bool was_ready = false;
@@ -1720,6 +1778,9 @@ static void close_client_slot(RosieServer *srv, int idx) {
     rosie_mutex_unlock(&srv->screen_mu);
     if (disable_audio && srv->hooks.desktop_audio_toggle) {
         srv->hooks.desktop_audio_toggle(false, srv->hooks.userdata);
+    }
+    if (had_screen) {
+        server_push_game_release_all(srv);
     }
     c->in_use = false;
     rosie_mutex_unlock(&srv->mu);
@@ -2719,6 +2780,8 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
             bool vd_is_new     = false;
             bool vd_native     = false;
             uint16_t vd_max_dim = 0u;
+            uint16_t vd_cli_w   = 0u;
+            uint16_t vd_cli_h   = 0u;
             uint8_t  vd_fps     = 0u;
             rosie_mutex_lock(&srv->screen_mu);
             if (sc.op == (uint8_t)VWP_SCTRL_STOP) {
@@ -2746,7 +2809,9 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                 cli->udp_aead = NULL;
                 rosie_udp_replay_reset(&cli->udp_rx_replay);
                 rosie_udp_replay_reset(&cli->udp_input_dedup);
+                rosie_udp_replay_reset(&cli->udp_game_key_dedup);
                 rosie_secure_zero(cli->udp_key, sizeof(cli->udp_key));
+                server_push_game_release_all(srv);
             } else {
                 if (!cli->screen_initialized) {
                     rosie_screen_stream_init(&cli->screen_stream, NULL);
@@ -2764,6 +2829,10 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                     vd_native     = native_res;
                     vd_max_dim    = sc.max_dim;
                     vd_fps        = sc.target_fps;
+                    if ((sc.flags & VWP_SCTRL_FLAG_MATCH_ASPECT) != 0u) {
+                        vd_cli_w = sc.client_w;
+                        vd_cli_h = sc.client_h;
+                    }
                     if (sc.op == (uint8_t)VWP_SCTRL_START) {
                         cli->screen_win_id = sc.win_id;
                         rosie_screen_stream_request_keyframe(&cli->screen_stream);
@@ -2796,8 +2865,9 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                     rosie_vdisplay_mgr_release(&srv->vdisplay_mgr);
                 } else if (vd_do_acquire) {
                     RosieVirtualDisplayInfo vinfo;
-                    (void)rosie_vdisplay_mgr_acquire(&srv->vdisplay_mgr, vd_is_new,
-                                                     vd_max_dim, vd_native, vd_fps, &vinfo);
+                    (void)rosie_vdisplay_mgr_acquire_ex(&srv->vdisplay_mgr, vd_is_new,
+                                                        vd_max_dim, vd_native, vd_fps,
+                                                        vd_cli_w, vd_cli_h, &vinfo);
                 }
                 server_apply_vdisplay_output(srv, rosie_vdisplay_mgr_active_output(&srv->vdisplay_mgr));
                 rosie_mutex_unlock(&srv->vdisplay_mu);
@@ -2910,6 +2980,7 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                     memset(&cli->udp_punch_addr, 0, sizeof(cli->udp_punch_addr));
                     rosie_udp_replay_reset(&cli->udp_rx_replay);
                     rosie_udp_replay_reset(&cli->udp_input_dedup);
+                    rosie_udp_replay_reset(&cli->udp_game_key_dedup);
                     rosie_udp_fec_adapt_init(&cli->udp_fec_adapt);
                     cli->udp_configured = true;
                 }
@@ -3218,6 +3289,13 @@ static void pump_udp_rx(RosieServer *srv) {
         uint32_t     retx_sid = 0u, retx_fseq = 0u, retx_mcnt = 0u;
         uint16_t     retx_idx[ROSIE_UDP_NACK_MAX_INDICES];
         memset(&retx_peer, 0, sizeof(retx_peer));
+        uint8_t                 game_kind = 0u;
+        RosieGameKeyEvent       game_key;
+        RosieGameRelMouseEvent  game_mse;
+        RosieGamepadReport      game_pad;
+        memset(&game_key, 0, sizeof(game_key));
+        memset(&game_mse, 0, sizeof(game_mse));
+        memset(&game_pad, 0, sizeof(game_pad));
 
         /* Lock ONLY srv->mu (NEVER srv->screen_mu!) so incoming UDP mouse moves, probes, and
          * IDR NACKs execute with 0.0 ms contention even while GPU/CPU video encoding runs! */
@@ -3321,6 +3399,20 @@ static void pump_udp_rx(RosieServer *srv) {
                     memcpy(retx_key, c->udp_key, sizeof(retx_key));
                     push_retx = true;
                 }
+            } else if (auth_h.pkt_type == (uint8_t)ROSIE_UDP_PKT_INPUT_KEY) {
+                if (rosie_game_decode_key(pt, pt_len, &game_key) &&
+                    (game_key.seq == 0u ||
+                     rosie_udp_replay_check_and_accept(&c->udp_game_key_dedup, (uint64_t)game_key.seq))) {
+                    game_kind = 1u;
+                }
+            } else if (auth_h.pkt_type == (uint8_t)ROSIE_UDP_PKT_INPUT_REL_MSE) {
+                if (rosie_game_decode_rel_mouse(pt, pt_len, &game_mse)) {
+                    game_kind = 2u;
+                }
+            } else if (auth_h.pkt_type == (uint8_t)ROSIE_UDP_PKT_GAMEPAD) {
+                if (rosie_game_decode_gamepad(pt, pt_len, &game_pad)) {
+                    game_kind = 3u;
+                }
             }
             break;
         }
@@ -3328,6 +3420,19 @@ static void pump_udp_rx(RosieServer *srv) {
 
         if (!matched) continue;
         if (reply_len > 0u) (void)rosie_udp_sendto(srv->udp_fd, &from, reply_pkt, reply_len);
+        if (game_kind != 0u && srv->hooks.game_input) {
+            rosie_mutex_lock(&srv->input_mu);
+            uint32_t next_tail = (srv->game_tail + 1u) & 63u;
+            if (next_tail != srv->game_head) {
+                srv->game_ring[srv->game_tail].kind = game_kind;
+                if (game_kind == 1u)      srv->game_ring[srv->game_tail].u.key = game_key;
+                else if (game_kind == 2u) srv->game_ring[srv->game_tail].u.mse = game_mse;
+                else if (game_kind == 3u) srv->game_ring[srv->game_tail].u.pad = game_pad;
+                srv->game_tail = next_tail;
+            }
+            rosie_mutex_unlock(&srv->input_mu);
+            srv_event_signal(&srv->input_ev);
+        }
         if (push_retx) {
             rosie_mutex_lock(&srv->udp_tx_mu);
             uint32_t next_tail = (srv->udp_retx_tail + 1u) & 15u;
@@ -3904,15 +4009,34 @@ static void server_screen_main(void *ud) {
 
 static void server_input_main(void *ud) {
     RosieServer *srv = (RosieServer *)ud;
-    if (!srv->hooks.remote_input) return;
+    if (!srv->hooks.remote_input && !srv->hooks.game_input) return;
+
+    RosieGameInputState gstate;
+    rosie_game_input_state_init(&gstate);
 
     while (!atomic_load(&srv->stop_flag)) {
+        bool has_game = false;
+        uint8_t gkind = 0u;
+        RosieGameKeyEvent      gkey;
+        RosieGameRelMouseEvent gmse;
+        RosieGamepadReport     gpad;
+        memset(&gkey, 0, sizeof(gkey));
+        memset(&gmse, 0, sizeof(gmse));
+        memset(&gpad, 0, sizeof(gpad));
+
         VwpRemoteInputMsg msg;
         int32_t sx = 0, sy = 0, sw = 0, sh = 0;
         bool has = false;
 
         rosie_mutex_lock(&srv->input_mu);
-        if (srv->input_head != srv->input_tail) {
+        if (srv->game_head != srv->game_tail) {
+            gkind = srv->game_ring[srv->game_head].kind;
+            if (gkind == 1u)      gkey = srv->game_ring[srv->game_head].u.key;
+            else if (gkind == 2u) gmse = srv->game_ring[srv->game_head].u.mse;
+            else if (gkind == 3u) gpad = srv->game_ring[srv->game_head].u.pad;
+            srv->game_head = (srv->game_head + 1u) & 63u;
+            has_game = true;
+        } else if (srv->input_head != srv->input_tail) {
             msg = srv->input_ring[srv->input_head].msg;
             sx  = srv->input_ring[srv->input_head].src_x;
             sy  = srv->input_ring[srv->input_head].src_y;
@@ -3923,11 +4047,44 @@ static void server_input_main(void *ud) {
         }
         rosie_mutex_unlock(&srv->input_mu);
 
-        if (!has) {
-            srv_event_wait_ms(&srv->input_ev, 0u); /* 0.00% idle CPU! */
+        int64_t now_us = rosie_time_monotonic_us();
+        if (has_game && srv->hooks.game_input) {
+            if (gkind == 1u) {
+                (void)rosie_game_input_apply_key(&gstate, srv->hooks.game_input, &gkey, now_us);
+            } else if (gkind == 2u) {
+                (void)rosie_game_input_apply_rel_mouse(&gstate, srv->hooks.game_input, &gmse, now_us);
+            } else if (gkind == 3u) {
+                (void)rosie_game_input_apply_gamepad(&gstate, srv->hooks.game_input, &gpad, now_us);
+            } else if (gkind == 4u) {
+                rosie_game_input_release_all(&gstate, srv->hooks.game_input, true);
+            }
             continue;
         }
-        (void)srv->hooks.remote_input(&msg, sx, sy, sw, sh, srv->hooks.userdata);
+        if (has && srv->hooks.remote_input) {
+            (void)srv->hooks.remote_input(&msg, sx, sy, sw, sh, srv->hooks.userdata);
+            continue;
+        }
+
+        if (srv->hooks.game_input) {
+            (void)rosie_game_input_check_watchdog(&gstate, srv->hooks.game_input, now_us, 1500000LL);
+        }
+        /* Wait 250ms only if any key/button/pad is actively held (for 1.5s dead-man safety), else
+         * block indefinitely for 0.00% idle CPU! */
+        bool any_held = (gstate.held_keys[0] | gstate.held_keys[1] | gstate.held_keys[2] | gstate.held_keys[3]) != 0ULL ||
+                        gstate.held_mouse_btns != 0u;
+        for (uint32_t i = 0u; !any_held && i < ROSIE_GAMEPAD_MAX_PADS; i++) {
+            if (gstate.pad_connected[i] &&
+                (gstate.pad_last[i].buttons != 0u || gstate.pad_last[i].lx != 0 ||
+                 gstate.pad_last[i].ly != 0 || gstate.pad_last[i].rx != 0 ||
+                 gstate.pad_last[i].ry != 0 || gstate.pad_last[i].lt != 0u || gstate.pad_last[i].rt != 0u)) {
+                any_held = true;
+            }
+        }
+        srv_event_wait_ms(&srv->input_ev, any_held ? 250u : 0u);
+    }
+
+    if (srv->hooks.game_input) {
+        rosie_game_input_release_all(&gstate, srv->hooks.game_input, true);
     }
 }
 
@@ -4016,11 +4173,16 @@ RosieServer *rosie_server_start(
     srv_wake_init(srv);
     atomic_store(&srv->stop_flag, false);
 
+    if (srv->hooks.game_input && srv->hooks.game_input->set_rumble_cb) {
+        srv->hooks.game_input->set_rumble_cb(srv->hooks.game_input->ctx, server_on_gamepad_rumble, srv);
+    }
+
     if (!srv_thread_start(&srv->worker_thread, server_worker_main, srv) ||
         !srv_thread_start(&srv->io_thread, server_io_main, srv) ||
         (srv->hooks.screen_capture && !srv_thread_start(&srv->udp_tx_thread, server_udp_tx_main, srv)) ||
         (srv->hooks.screen_capture && !srv_thread_start(&srv->screen_thread, server_screen_main, srv)) ||
-        (srv->hooks.remote_input && !srv_thread_start(&srv->input_thread, server_input_main, srv))) {
+        ((srv->hooks.remote_input || srv->hooks.game_input) &&
+         !srv_thread_start(&srv->input_thread, server_input_main, srv))) {
         rosie_server_stop(srv);
         return NULL;
     }
@@ -4210,17 +4372,17 @@ void rosie_server_push_desktop_audio_ex(RosieServer *srv, const float *interleav
                     opus_encoder_destroy(enc);
                 }
             }
-            size_t need = 480u - srv->desk_opus_fill;
+            size_t need = 240u - srv->desk_opus_fill;
             size_t take = n_frames - pos;
             if (take > need) take = need;
             memcpy(srv->desk_opus_ring + srv->desk_opus_fill * 2u,
                    interleaved_pcm + pos * 2u, take * 2u * sizeof(float));
             srv->desk_opus_fill += take;
             pos += take;
-            if (srv->desk_opus_fill == 480u) {
+            if (srv->desk_opus_fill == 240u) {
                 srv->desk_opus_fill = 0u;
                 if (srv->desk_opus_enc) {
-                    opus_len = opus_encode_float(srv->desk_opus_enc, srv->desk_opus_ring, 480,
+                    opus_len = opus_encode_float(srv->desk_opus_enc, srv->desk_opus_ring, 240,
                                                  opus_pkt, (opus_int32)sizeof(opus_pkt));
                 }
             }
@@ -4325,6 +4487,9 @@ void rosie_server_get_status(const RosieServer *srv, RosieServerStatus *out) {
 
 void rosie_server_stop(RosieServer *srv) {
     if (!srv) return;
+    if (srv->hooks.game_input && srv->hooks.game_input->set_rumble_cb) {
+        srv->hooks.game_input->set_rumble_cb(srv->hooks.game_input->ctx, NULL, NULL);
+    }
     atomic_store(&srv->stop_flag, true);
     srv_event_signal(&srv->screen_ev);
     srv_event_signal(&srv->udp_tx_ev);
@@ -4342,6 +4507,9 @@ void rosie_server_stop(RosieServer *srv) {
             rosie_secure_zero(srv->udp_tx_ring[i].key, sizeof(srv->udp_tx_ring[i].key));
             srv->udp_tx_ring[i].occupied = false;
         }
+    }
+    for (int i = 0; i < 16; i++) {
+        rosie_secure_zero(srv->udp_retx_ring[i].key, sizeof(srv->udp_retx_ring[i].key));
     }
     srv_wake_close(srv);
     if (srv->udp_fd != ROSIE_INVALID_SOCKET) {
