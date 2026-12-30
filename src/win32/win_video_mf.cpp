@@ -488,7 +488,7 @@ static bool mf_encode_rgba(RosieVideoEnc *e,
 static void mf_set_bitrate(RosieVideoEnc *e, int32_t bitrate_kbps) {
     if (!e || !e->codec_api) return;
     if (bitrate_kbps < 500) bitrate_kbps = 500;
-    if (bitrate_kbps > 25000) bitrate_kbps = 25000;
+    if (bitrate_kbps > 500000) bitrate_kbps = 500000;
     mf_set_u32_prop(e->codec_api, k_CODECAPI_AVEncCommonMeanBitRate_L, static_cast<UINT32>(bitrate_kbps) * 1000u);
 }
 

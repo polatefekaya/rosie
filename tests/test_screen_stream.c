@@ -29,7 +29,13 @@
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_drm.h>
 #endif
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#else
+#include <netinet/in.h>
 #include <unistd.h>
 #endif
 
@@ -837,7 +843,7 @@ static void test_udp_aead_crypto_replay_and_frag(void) {
     (void)fake_f;
 
     /* XOR FEC single-drop recovery test across every fragment position (including uneven last chunk!) */
-    uint8_t orig[3500];
+    uint8_t orig[4508];
     for (size_t i = 0; i < sizeof(orig); i++) orig[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
     ASSERT_EQ_INT(rosie_udp_video_packet_count(sizeof(orig)), 5); /* 4 data frags + 1 XOR FEC */
     ASSERT_EQ_INT(rosie_udp_video_packet_count(500u), 1);         /* 1 data frag -> no FEC needed */
@@ -847,7 +853,7 @@ static void test_udp_aead_crypto_replay_and_frag(void) {
     uint32_t nfrags = rosie_udp_compute_xor_fec(orig, sizeof(orig), parity, &plen_fec, &last_len);
     ASSERT_EQ_INT(nfrags, 4);
     ASSERT_EQ_INT(plen_fec, ROSIE_UDP_VIDEO_MAX_CHUNK);
-    ASSERT_EQ_INT(last_len, 3500 - 3 * ROSIE_UDP_VIDEO_MAX_CHUNK);
+    ASSERT_EQ_INT(last_len, 4508 - 3 * ROSIE_UDP_VIDEO_MAX_CHUNK);
 
     for (uint32_t drop = 0u; drop < nfrags; drop++) {
         uint8_t rec[ROSIE_UDP_VIDEO_MAX_CHUNK];
@@ -1155,30 +1161,30 @@ static void test_real_hw_dmabuf_zero_copy(void) {
 #endif
 
 static void test_slice8_block_fec_and_vwp15_lan_opus(void) {
-    /* 1. Block-interleaved XOR FEC: 200 KB native 1440p IDR (196 frags -> 13 blocks of 16).
-     * Drop ONE fragment in EVERY block simultaneously (13 drops in 1 frame!) and prove 100%
-     * exact byte-for-byte recovery with 0 retransmits! */
-    const size_t total = 200u * 1024u - 333u; /* uneven tail fragment */
+    /* 1. Block-interleaved XOR FEC: 200 KB native 1440p IDR at 1360B LAN-MTU with 8-frag IDR blocks!
+     * Drop ONE fragment in EVERY block simultaneously and prove 100% exact byte-for-byte recovery! */
+    const size_t total = 200u * 1024u - 333u; /* 204467 bytes -> uneven tail fragment */
     uint8_t *orig = (uint8_t *)malloc(total);
     ASSERT_TRUE(orig != NULL);
     for (size_t i = 0u; i < total; i++) orig[i] = (uint8_t)((i * 131u + 17u) & 0xFFu);
 
     uint32_t nfrags = (uint32_t)((total + ROSIE_UDP_VIDEO_MAX_CHUNK - 1u) / ROSIE_UDP_VIDEO_MAX_CHUNK);
-    ASSERT_EQ_INT((int)nfrags, 200);
-    uint32_t nblocks = (nfrags + ROSIE_UDP_FEC_GROUP - 1u) / ROSIE_UDP_FEC_GROUP;
-    ASSERT_EQ_INT((int)nblocks, 13);
-    ASSERT_EQ_INT((int)rosie_udp_video_packet_count(total), (int)(nfrags + nblocks));
+    ASSERT_EQ_INT((int)nfrags, 151); /* ceil(204467 / 1360) = 151 */
+    uint32_t nblocks = (nfrags + ROSIE_UDP_FEC_GROUP_IDR - 1u) / ROSIE_UDP_FEC_GROUP_IDR;
+    ASSERT_EQ_INT((int)nblocks, 19); /* ceil(151 / 8) = 19 */
+    ASSERT_EQ_INT((int)rosie_udp_video_packet_count_ex(total, ROSIE_UDP_VIDEO_MAX_CHUNK, ROSIE_UDP_FEC_GROUP_IDR),
+                  (int)(nfrags + nblocks));
 
     for (uint32_t b = 0u; b < nblocks; b++) {
-        uint32_t gstart = b * ROSIE_UDP_FEC_GROUP;
+        uint32_t gstart = b * ROSIE_UDP_FEC_GROUP_IDR;
         uint32_t gcnt   = nfrags - gstart;
-        if (gcnt > ROSIE_UDP_FEC_GROUP) gcnt = ROSIE_UDP_FEC_GROUP;
+        if (gcnt > ROSIE_UDP_FEC_GROUP_IDR) gcnt = ROSIE_UDP_FEC_GROUP_IDR;
         uint8_t parity[ROSIE_UDP_VIDEO_MAX_CHUNK];
         uint16_t par_len = 0u, last_len = 0u;
-        ASSERT_TRUE(rosie_udp_compute_block_fec(orig, total, gstart, gcnt, parity, &par_len, &last_len));
+        ASSERT_TRUE(rosie_udp_compute_block_fec_ex(orig, total, ROSIE_UDP_VIDEO_MAX_CHUNK,
+                                                   gstart, gcnt, parity, &par_len, &last_len));
         ASSERT_EQ_INT((int)par_len, (int)ROSIE_UDP_VIDEO_MAX_CHUNK);
 
-        /* Drop the last fragment on the final block (uneven tail) and rotating indices on others */
         uint32_t drop_local = (b == nblocks - 1u) ? (gcnt - 1u) : (b % gcnt);
         uint32_t drop_idx   = gstart + drop_local;
         uint8_t rec[ROSIE_UDP_VIDEO_MAX_CHUNK];
@@ -1198,6 +1204,69 @@ static void test_slice8_block_fec_and_vwp15_lan_opus(void) {
         ASSERT_EQ_INT((int)rec_len, (int)expected_len);
         ASSERT_TRUE(memcmp(rec, orig + drop_off, expected_len) == 0);
     }
+
+    /* 1b. Live loopback UDP socket wire verification of PKT_VIDEO_FEC_BLK header byte offsets
+     * (offset 4 = blk_start, offset 34 = blk_len, offset 36 = blk_last_len -> prevents swap bugs!) */
+    uint16_t rx_port = 0u, tx_port = 0u;
+    RosieSocket rx_fd = rosie_udp_bind("127.0.0.1", 0u, &rx_port);
+    RosieSocket tx_fd = rosie_udp_bind("127.0.0.1", 0u, &tx_port);
+    ASSERT_TRUE(rx_fd != ROSIE_INVALID_SOCKET && tx_fd != ROSIE_INVALID_SOCKET && rx_port > 0u);
+    RosieUdpAddr peer;
+    memset(&peer, 0, sizeof(peer));
+    {
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port   = htons(rx_port);
+        sa.sin_addr.s_addr = htonl(0x7F000001u); /* 127.0.0.1 */
+        memcpy(peer.raw, &sa, sizeof(sa));
+        peer.len   = (uint32_t)sizeof(sa);
+        peer.valid = true;
+        ASSERT_TRUE(rosie_udp_addr_is_lan(&peer));
+        /* Verify Tailscale 100.77.198.115 is NOT classified as LAN */
+        RosieUdpAddr ts_peer = peer;
+        struct sockaddr_in tsa = sa;
+        tsa.sin_addr.s_addr = htonl((100u << 24) | (77u << 16) | (198u << 8) | 115u);
+        memcpy(ts_peer.raw, &tsa, sizeof(tsa));
+        ASSERT_TRUE(!rosie_udp_addr_is_lan(&ts_peer));
+    }
+    uint8_t ukey[ROSIE_AES256_KEY_BYTES];
+    for (size_t i = 0u; i < sizeof(ukey); i++) ukey[i] = (uint8_t)(0xA0u + i);
+    VwpScreenFrameMsg uf;
+    memset(&uf, 0, sizeof(uf));
+    uf.frame_seq = 77u;
+    uf.flags     = VWP_SFRAME_FLAG_KEYFRAME;
+    uf.codec     = (uint8_t)VWP_SCODEC_AV1;
+    uf.src_w = 2560u; uf.src_h = 1440u; uf.stream_w = 2560u; uf.stream_h = 1440u;
+    uf.data      = orig;
+    uf.data_len  = 25000u; /* 19 frags @ 1360B -> 3 blocks (0..7, 8..15, 16..18) */
+    uint64_t tx_seq = 0u;
+    uint32_t sent_n = rosie_udp_send_video_frame_ex(tx_fd, &peer, ukey, 0x1234u, &tx_seq, &uf,
+                                                    ROSIE_UDP_VIDEO_MAX_CHUNK, ROSIE_UDP_FEC_GROUP_IDR, 250000u);
+    ASSERT_EQ_INT((int)sent_n, 22); /* 19 frags + 3 block FEC packets */
+    RosieUdpReplayWin rx_rep;
+    rosie_udp_replay_reset(&rx_rep);
+    int fec_blk_seen = 0;
+    for (int iter = 0; iter < 64; iter++) {
+        uint8_t rbuf[ROSIE_UDP_MAX_PACKET], pt[ROSIE_UDP_MAX_PAYLOAD];
+        int rn = rosie_udp_recvfrom(rx_fd, rbuf, sizeof(rbuf), NULL);
+        if (rn <= 0) break;
+        RosieUdpHeader uh;
+        size_t pt_len = 0u;
+        ASSERT_TRUE(rosie_udp_open(ukey, ROSIE_UDP_DIR_S2C, &rx_rep, rbuf, (size_t)rn, &uh, pt, sizeof(pt), &pt_len));
+        if (uh.pkt_type == ROSIE_UDP_PKT_VIDEO_FEC_BLK) {
+            uint16_t blk_start = (uint16_t)((uint16_t)pt[4] | ((uint16_t)pt[5] << 8));
+            uint16_t frag_cnt  = (uint16_t)((uint16_t)pt[6] | ((uint16_t)pt[7] << 8));
+            uint16_t blk_len   = (uint16_t)((uint16_t)pt[34] | ((uint16_t)pt[35] << 8));
+            ASSERT_EQ_INT((int)frag_cnt, 19);
+            ASSERT_EQ_INT((int)blk_start, fec_blk_seen * 8);
+            ASSERT_EQ_INT((int)blk_len, (fec_blk_seen == 2) ? 3 : 8);
+            fec_blk_seen++;
+        }
+    }
+    ASSERT_EQ_INT(fec_blk_seen, 3);
+    rosie_sock_close(rx_fd);
+    rosie_sock_close(tx_fd);
     free(orig);
 
     /* 2. VWP1.5 MediaSetupMsg lan_ip round-trip + backward-compatible empty lan_ip */
@@ -1229,7 +1298,7 @@ static void test_slice8_block_fec_and_vwp15_lan_opus(void) {
     ASSERT_TRUE(vwp_decode_media_setup(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &ms_dec));
     ASSERT_TRUE(ms_dec.lan_ip[0] == '\0');
 
-    /* 3. VWP1.5 ScreenCtrl HDR10_P010 flag + min/max bitrate round-trip */
+    /* 3. VWP1.5 ScreenCtrl HDR10_P010 flag + 500 Mbps (500000 kbps) round-trip */
     VwpScreenCtrlMsg sc = {
         .op               = (uint8_t)VWP_SCTRL_CONFIG,
         .target_fps       = 120u,
@@ -1237,16 +1306,24 @@ static void test_slice8_block_fec_and_vwp15_lan_opus(void) {
         .flags            = VWP_SCTRL_FLAG_AUTO_QUALITY | VWP_SCTRL_FLAG_NATIVE_RES | VWP_SCTRL_FLAG_HDR10_P010,
         .max_dim          = 0u,
         .win_id           = 0u,
-        .min_bitrate_kbps = 4000u,
-        .max_bitrate_kbps = 28000u,
+        .min_bitrate_kbps = 25000u,
+        .max_bitrate_kbps = 500000u,
     };
     ASSERT_TRUE(vwp_encode_screen_ctrl(&buf, 77u, &sc));
     VwpScreenCtrlMsg sc_dec;
     ASSERT_TRUE(vwp_decode_screen_ctrl(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &sc_dec));
     ASSERT_EQ_INT((int)sc_dec.target_fps, 120);
     ASSERT_TRUE((sc_dec.flags & VWP_SCTRL_FLAG_HDR10_P010) != 0u);
-    ASSERT_EQ_INT((int)sc_dec.min_bitrate_kbps, 4000);
-    ASSERT_EQ_INT((int)sc_dec.max_bitrate_kbps, 28000);
+    ASSERT_EQ_INT((int)sc_dec.min_bitrate_kbps, 25000);
+    ASSERT_EQ_INT((int)sc_dec.max_bitrate_kbps, 500000);
+
+    /* Verify RosieScreenStream honors 500 Mbps ceiling without clamping to 50 Mbps */
+    RosieScreenStream st500;
+    rosie_screen_stream_init(&st500, NULL);
+    rosie_screen_stream_configure_ext(&st500, 0u, true, 120u, 88u, true, 25000u, 500000u);
+    ASSERT_EQ_INT(st500.min_bitrate_kbps, 25000);
+    ASSERT_EQ_INT(st500.max_bitrate_kbps, 500000);
+    rosie_screen_stream_clear(&st500);
     vwp_buf_clear(&buf);
 }
 

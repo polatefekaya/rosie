@@ -480,8 +480,8 @@ class RosieScreenStreamTest {
 
     @Test
     fun `UdpVideoReassembler 1-packet XOR FEC recovers any single dropped fragment in 0 ms`() {
-        // 3500-byte payload split into 4 fragments (3x 1024 + 428) + 1 XOR parity packet
-        val orig = ByteArray(3500) { i -> ((i * 73 + 19) and 0xFF).toByte() }
+        // 4508-byte payload split into 4 fragments (3x 1360 + 428) + 1 XOR parity packet
+        val orig = ByteArray(4508) { i -> ((i * 73 + 19) and 0xFF).toByte() }
         val maxChunk = RosieUdpCrypto.VIDEO_MAX_CHUNK
         val nfrags = (orig.size + maxChunk - 1) / maxChunk
         assertEquals(4, nfrags)
@@ -628,21 +628,23 @@ class RosieScreenStreamTest {
     }
 
     @Test
-    fun `UdpVideoReassembler block-interleaved XOR FEC recovers 13 simultaneous drops in 200 KB IDR`() {
+    fun `UdpVideoReassembler block-interleaved XOR FEC recovers 19 simultaneous IDR drops at 1360B MTU`() {
         val total = 200 * 1024 - 333
         val orig = ByteArray(total) { i -> ((i * 131 + 17) and 0xFF).toByte() }
-        val maxChunk = RosieUdpCrypto.VIDEO_MAX_CHUNK
-        val groupSz = RosieUdpCrypto.FEC_GROUP_SIZE
+        val maxChunk = RosieUdpCrypto.VIDEO_MAX_CHUNK // 1360 B LAN-MTU
+        val groupSz = RosieUdpCrypto.FEC_GROUP_IDR    // 8-frag IDR blocks
         val nfrags = (total + maxChunk - 1) / maxChunk
         val nblocks = (nfrags + groupSz - 1) / groupSz
-        assertEquals(200, nfrags)
-        assertEquals(13, nblocks)
+        assertEquals(151, nfrags)
+        assertEquals(19, nblocks)
 
         val completed = mutableListOf<VwpProtocol.ScreenFrameMsg>()
         val losses = mutableListOf<Int>()
+        var fecRecoveries = 0
         val reasm = UdpVideoReassembler(
             onFrameComplete = { completed.add(it) },
             onPacketLoss = { losses.add(it) },
+            onFecRecovered = { fecRecoveries++ },
         )
 
         fun makeFrag(seq: Int, idx: Int, chunk: ByteArray): ByteArray {
@@ -668,7 +670,7 @@ class RosieScreenStreamTest {
             return bb.array()
         }
 
-        // Drop 1 fragment in EVERY SINGLE 16-frag block (13 simultaneous drops, including uneven last frag!)
+        // Drop 1 fragment in EVERY SINGLE 8-frag IDR block (19 simultaneous drops, including uneven last frag!)
         for (b in 0 until nblocks) {
             val gStart = b * groupSz
             val gCnt = minOf(groupSz, nfrags - gStart)
@@ -692,9 +694,30 @@ class RosieScreenStreamTest {
             reasm.feedBlockFecParity(makeBlkFec(500, gStart, gCnt, lastLen, parity))
         }
 
-        assertEquals("13 simultaneous block drops must recover cleanly", 1, completed.size)
+        assertEquals("19 simultaneous block drops must recover cleanly", 1, completed.size)
+        assertEquals("Exact 19 FEC recoveries expected", 19, fecRecoveries)
         assertTrue("Zero packet loss callbacks expected", losses.isEmpty())
         assertArrayEquals(orig, completed[0].data)
+    }
+
+    @Test
+    fun `BitrateSliderCurve maps 0_5 to 500 Mbps monotonically and LiveStreamConfig honors 500 Mbps`() {
+        assertEquals(0.5f, BitrateSliderCurve.sliderToMbps(0f), 0.01f)
+        assertEquals(40.0f, BitrateSliderCurve.sliderToMbps(0.5f), 0.5f)
+        assertEquals(150.0f, BitrateSliderCurve.sliderToMbps(0.8f), 5.0f)
+        assertEquals(500.0f, BitrateSliderCurve.sliderToMbps(1.0f), 0.01f)
+
+        var prev = 0f
+        for (i in 0..100) {
+            val v = BitrateSliderCurve.sliderToMbps(i / 100f)
+            assertTrue("Curve must be non-decreasing at i=$i", v >= prev)
+            prev = v
+        }
+        val cfg500 = LiveStreamConfig(minBitrateMbps = 25f, maxBitrateMbps = 500f).normalized()
+        assertEquals(25_000, cfg500.minBitrateKbps)
+        assertEquals(500_000, cfg500.maxBitrateKbps)
+        assertEquals("500 Mbps", BitrateSliderCurve.formatMbps(500f))
+        assertEquals("12.5 Mbps", BitrateSliderCurve.formatMbps(12.5f))
     }
 
     @Test

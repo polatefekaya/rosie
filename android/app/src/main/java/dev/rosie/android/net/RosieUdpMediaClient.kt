@@ -5,19 +5,23 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlin.math.abs
 
 /**
  * Pure-JVM 1:1 mirror of `src/core/rosie_udp_media.{h,c}`:
  *  - Zero-allocation reusable thread-confined `AES/GCM/NoPadding` ciphers (`SessionCrypto`)
  *  - 64-packet anti-replay sliding window
- *  - Block-interleaved XOR FEC (`16`-fragment groups across up to `1024` fragments / 1 MB native
- *    4K/1440p keyframes) + backward-compatible legacy whole-frame XOR FEC
- *  - Automatic Direct-LAN UDP fast-lane bypass (parallel probe to LAN IP + Tailscale IP)
+ *  - Path-aware MTU (`1360 B` LAN-UDP / `1160 B` WAN-UDP), up to `2048` fragments (~2.78 MB frames)
+ *  - Block-interleaved XOR FEC (`8`-frag IDR blocks / `16`-frag P-frame blocks) + legacy FEC
+ *  - Wi-Fi WMM `AC_VI` Video DSCP priority (`trafficClass = 0xA0`)
+ *  - 2x redundant all-input fast lane (`PKT_INPUT_REL`) with O(1) server-side seq dedup
  */
 object RosieUdpCrypto {
     const val MAGIC0: Byte = 0x52 // 'R'
@@ -25,13 +29,14 @@ object RosieUdpCrypto {
     const val VERSION: Byte = 1
     const val HDR_BYTES: Int = 16
     const val TAG_BYTES: Int = 16
-    const val MAX_PAYLOAD: Int = 1200
+    const val MAX_PAYLOAD: Int = 1416
     const val VIDEO_FRAG_HDR: Int = 34
     const val VIDEO_FEC_HDR: Int = 36
     const val VIDEO_FEC_BLK_HDR: Int = 38
-    const val VIDEO_MAX_CHUNK: Int = 1024
-    const val VIDEO_MAX_FRAGS: Int = 1024
+    const val VIDEO_MAX_CHUNK: Int = 1360
+    const val VIDEO_MAX_FRAGS: Int = 2048
     const val FEC_GROUP_SIZE: Int = 16
+    const val FEC_GROUP_IDR: Int = 8
     const val DIR_S2C: Int = 0
     const val DIR_C2S: Int = 1
 
@@ -42,6 +47,7 @@ object RosieUdpCrypto {
     const val PKT_IDR_NACK: Int = 5
     const val PKT_VIDEO_FEC: Int = 6
     const val PKT_VIDEO_FEC_BLK: Int = 7
+    const val PKT_INPUT_REL: Int = 8
 
     data class OpenedPacket(
         val pktType: Int,
@@ -254,26 +260,35 @@ object RosieUdpCrypto {
     }
 }
 
+data class UdpMediaTelemetry(
+    val fecRecoveredCount: Long = 0L,
+    val droppedFramesCount: Long = 0L,
+    val udpRttMs: Float = 0f,
+    val udpJitterMs: Float = 0f,
+)
+
 /**
  * Pure-JVM latest-frame-wins video fragment reassembler with Block-Interleaved XOR FEC
- * (up to 1024 fragments / 1 MB native 4K/1440p keyframes; recovers 1 drop per 16-fragment block
- * in 0 ms!).
+ * supporting BOTH `8`-fragment IDR blocks and `16`-fragment P-frame blocks across up to
+ * `2048` fragments (~2.78 MB frames) with 0 ms single-drop recovery per block!
  */
 class UdpVideoReassembler(
     private val onFrameComplete: (VwpProtocol.ScreenFrameMsg) -> Unit,
     private val onPacketLoss: (droppedFrameSeq: Int) -> Unit = {},
+    private val onFecRecovered: () -> Unit = {},
 ) {
     private var curSeq: Int = -1
     private var curFragCount: Int = 0
     private var receivedCount: Int = 0
     private var frags: Array<ByteArray?> = emptyArray()
 
-    // Legacy single-block FEC (fcnt 2..16)
+    // Legacy single-block FEC (small frames <= 16 frags)
     private var fecParity: ByteArray? = null
     private var fecLastChunkLen: Int = 0
 
-    // Slice 8A/8D: Block-interleaved XOR FEC (1 parity packet per 16-fragment group)
+    // Variable-stride Block XOR FEC (indexed by `groupStart / 8` -> handles BOTH 8-frag IDR & 16-frag P blocks!)
     private var blkParity: Array<ByteArray?> = emptyArray()
+    private var blkStart: IntArray = IntArray(0)
     private var blkLastLen: IntArray = IntArray(0)
     private var blkGroupCount: IntArray = IntArray(0)
 
@@ -300,6 +315,7 @@ class UdpVideoReassembler(
         fecParity = null
         fecLastChunkLen = 0
         blkParity = emptyArray()
+        blkStart = IntArray(0)
         blkLastLen = IntArray(0)
         blkGroupCount = IntArray(0)
         lastCompletedSeq = -1
@@ -333,10 +349,11 @@ class UdpVideoReassembler(
         frags = arrayOfNulls(fcnt)
         fecParity = null
         fecLastChunkLen = 0
-        val nBlocks = (fcnt + RosieUdpCrypto.FEC_GROUP_SIZE - 1) / RosieUdpCrypto.FEC_GROUP_SIZE
-        blkParity = arrayOfNulls(nBlocks)
-        blkLastLen = IntArray(nBlocks)
-        blkGroupCount = IntArray(nBlocks)
+        val nSlots = (fcnt + RosieUdpCrypto.FEC_GROUP_IDR - 1) / RosieUdpCrypto.FEC_GROUP_IDR
+        blkParity = arrayOfNulls(nSlots)
+        blkStart = IntArray(nSlots)
+        blkLastLen = IntArray(nSlots)
+        blkGroupCount = IntArray(nSlots)
         flags = fFlags
         codec = fCodec
         srcW = fSrcW
@@ -352,13 +369,12 @@ class UdpVideoReassembler(
         encodeUs = fEncUs
     }
 
-    private fun tryRecoverBlock(blkIdx: Int) {
-        if (blkIdx < 0 || blkIdx >= blkParity.size) return
-        val par = blkParity[blkIdx] ?: return
-        val gStart = blkIdx * RosieUdpCrypto.FEC_GROUP_SIZE
-        val gCnt = blkGroupCount[blkIdx].takeIf { it >= 2 }
-            ?: minOf(RosieUdpCrypto.FEC_GROUP_SIZE, curFragCount - gStart)
-        if (gCnt < 2 || gStart + gCnt > curFragCount) return
+    private fun tryRecoverBlock(slot: Int) {
+        if (slot < 0 || slot >= blkParity.size) return
+        val par = blkParity[slot] ?: return
+        val gStart = blkStart[slot]
+        val gCnt = blkGroupCount[slot]
+        if (gCnt < 2 || gStart < 0 || gStart + gCnt > curFragCount) return
 
         var missingIdx = -1
         var missingCount = 0
@@ -380,26 +396,25 @@ class UdpVideoReassembler(
             }
         }
         val exactLen = if (missingIdx == gStart + gCnt - 1) {
-            blkLastLen[blkIdx].coerceIn(1, recovered.size)
+            blkLastLen[slot].coerceIn(1, recovered.size)
         } else {
             recovered.size
         }
         frags[missingIdx] = if (exactLen == recovered.size) recovered else recovered.copyOf(exactLen)
-        blkParity[blkIdx] = null
+        blkParity[slot] = null
         receivedCount++
+        onFecRecovered()
     }
 
     private fun tryCompleteFrame() {
         if (curSeq < 0 || curFragCount <= 0) return
 
-        // Attempt 0-RTT block-interleaved XOR FEC recovery across all blocks
         if (receivedCount < curFragCount && blkParity.isNotEmpty()) {
-            for (b in blkParity.indices) {
-                if (blkParity[b] != null) tryRecoverBlock(b)
+            for (s in blkParity.indices) {
+                if (blkParity[s] != null) tryRecoverBlock(s)
             }
         }
 
-        // Legacy whole-frame XOR FEC recovery (frames 2..16 frags)
         if (receivedCount == curFragCount - 1 && fecParity != null && curFragCount >= 2) {
             var missingIdx = -1
             for (i in 0 until curFragCount) {
@@ -425,6 +440,7 @@ class UdpVideoReassembler(
                 }
                 frags[missingIdx] = if (exactLen == recovered.size) recovered else recovered.copyOf(exactLen)
                 receivedCount++
+                onFecRecovered()
             }
         }
 
@@ -580,7 +596,7 @@ class UdpVideoReassembler(
 
         val parLen = payloadLen - RosieUdpCrypto.VIDEO_FEC_BLK_HDR
         if (parLen <= 0 || groupCount < 2 || groupStart + groupCount > fcnt || lastLen <= 0 || lastLen > parLen) return
-        val blkIdx = groupStart / RosieUdpCrypto.FEC_GROUP_SIZE
+        val slot = groupStart / RosieUdpCrypto.FEC_GROUP_IDR
         val parity = ByteArray(parLen)
         System.arraycopy(payload, RosieUdpCrypto.VIDEO_FEC_BLK_HDR, parity, 0, parLen)
 
@@ -592,20 +608,22 @@ class UdpVideoReassembler(
             )
         }
 
-        if (blkIdx < blkParity.size) {
-            blkParity[blkIdx] = parity
-            blkLastLen[blkIdx] = lastLen
-            blkGroupCount[blkIdx] = groupCount
+        if (slot in blkParity.indices) {
+            blkParity[slot] = parity
+            blkStart[slot] = groupStart
+            blkLastLen[slot] = lastLen
+            blkGroupCount[slot] = groupCount
         }
         tryCompleteFrame()
     }
 }
 
 /**
- * Live zero-allocation AEAD-UDP client socket with automatic Direct-LAN fast-lane bypass:
- *  - Probes BOTH `lanHost` (if provided) and primary `host` (e.g. Tailscale) in parallel.
- *  - Automatically locks onto Direct-LAN whenever reachable on the same Wi-Fi/subnet!
- *  - Reuses thread-confined `SessionCrypto` ciphers & scratch buffers for 0 GC stalls at 120 fps.
+ * Live zero-allocation AEAD-UDP client socket with:
+ *  - Automatic Direct-LAN fast-lane bypass (probes LAN IP + Tailscale IP in parallel)
+ *  - Wi-Fi WMM `AC_VI` video priority (`trafficClass = 0xA0`) & 4 MB RX buffer
+ *  - 2x redundant all-input fast lane (`sendReliableInput`) with server-side seq dedup
+ *  - Real-time UDP RTT, Jitter, FEC recovery, and drop telemetry for the Performance Debug HUD
  */
 class RosieUdpMediaClient(
     private val host: String,
@@ -623,15 +641,22 @@ class RosieUdpMediaClient(
     private val txCrypto = RosieUdpCrypto.SessionCrypto(udpKey)
     private val rxCrypto = RosieUdpCrypto.SessionCrypto(udpKey)
     private val txSeq = AtomicLong(0L)
+    private val relInputSeq = AtomicInteger(0)
     private val running = AtomicBoolean(false)
     private val readyFlag = AtomicBoolean(false)
     private val directLanFlag = AtomicBoolean(false)
     private val rxReplay = RosieUdpCrypto.ReplayWindow()
     private val sendLock = Any()
 
+    // Live atomic telemetry for the Performance Debug HUD
+    private val fecRecoveredCounter = AtomicLong(0L)
+    private val droppedFramesCounter = AtomicLong(0L)
+    @Volatile private var smoothUdpRttMs: Float = 0f
+    @Volatile private var smoothUdpJitterMs: Float = 0f
+
     // TX scratch buffers guarded by `sendLock` (0 per-packet heap allocs!)
-    private val txPlainBuf = ByteArray(64)
-    private val txWireBuf = ByteArray(RosieUdpCrypto.HDR_BYTES + 64 + RosieUdpCrypto.TAG_BYTES)
+    private val txPlainBuf = ByteArray(300)
+    private val txWireBuf = ByteArray(RosieUdpCrypto.HDR_BYTES + 300 + RosieUdpCrypto.TAG_BYTES)
 
     @Volatile private var socket: DatagramSocket? = null
     @Volatile private var primaryAddr: InetAddress? = null
@@ -644,6 +669,7 @@ class RosieUdpMediaClient(
     private val reassembler = UdpVideoReassembler(
         onFrameComplete = { msg -> onVideoFrame(msg) },
         onPacketLoss = { droppedSeq ->
+            droppedFramesCounter.incrementAndGet()
             onUnrecoverableVideoLoss(droppedSeq)
             val now = System.currentTimeMillis()
             if (now - lastNackMs >= 100L) {
@@ -651,10 +677,20 @@ class RosieUdpMediaClient(
                 sendAckOrNack(ackedSeq = droppedSeq, decodeUs = 0, requestIdr = true)
             }
         },
+        onFecRecovered = {
+            fecRecoveredCounter.incrementAndGet()
+        },
     )
 
     val isReady: Boolean get() = readyFlag.get()
     val isDirectLan: Boolean get() = directLanFlag.get()
+
+    fun telemetry(): UdpMediaTelemetry = UdpMediaTelemetry(
+        fecRecoveredCount = fecRecoveredCounter.get(),
+        droppedFramesCount = droppedFramesCounter.get(),
+        udpRttMs = smoothUdpRttMs,
+        udpJitterMs = smoothUdpJitterMs,
+    )
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -669,8 +705,9 @@ class RosieUdpMediaClient(
                 val ds = DatagramSocket()
                 ds.soTimeout = 500
                 try {
-                    ds.receiveBufferSize = 2 * 1024 * 1024
-                    ds.sendBufferSize = 256 * 1024
+                    ds.trafficClass = 0xA0 // DSCP CS5 -> Wi-Fi WMM AC_VI Video priority!
+                    ds.receiveBufferSize = 4 * 1024 * 1024
+                    ds.sendBufferSize = 512 * 1024
                 } catch (_: Throwable) {
                 }
                 primaryAddr = pAddr
@@ -681,7 +718,7 @@ class RosieUdpMediaClient(
                 startProbeLoop()
                 sendProbes()
 
-                val rxWireBuf = ByteArray(1500)
+                val rxWireBuf = ByteArray(1600)
                 val rxPlainBuf = ByteArray(RosieUdpCrypto.MAX_PAYLOAD + 32)
                 val pkt = DatagramPacket(rxWireBuf, rxWireBuf.size)
                 while (running.get()) {
@@ -702,7 +739,6 @@ class RosieUdpMediaClient(
                         outPlaintext = rxPlainBuf,
                     ) ?: continue
 
-                    // Direct-LAN auto-upgrade: if authenticated packet arrived from LAN IP, lock onto LAN!
                     val fromLan = lAddr != null && pkt.address == lAddr
                     if (fromLan && directLanFlag.compareAndSet(false, true)) {
                         activePeerAddr = lAddr
@@ -714,6 +750,20 @@ class RosieUdpMediaClient(
                     }
 
                     when (opened.pktType) {
+                        RosieUdpCrypto.PKT_PROBE -> {
+                            if (opened.payloadLen >= 8) {
+                                val sentNs = ByteBuffer.wrap(opened.payload, 0, 8)
+                                    .order(ByteOrder.LITTLE_ENDIAN).long
+                                val rttMs = ((System.nanoTime() - sentNs).coerceAtLeast(100_000L)) / 1_000_000f
+                                if (rttMs in 0.1f..2000f) {
+                                    val prev = smoothUdpRttMs
+                                    smoothUdpRttMs = if (prev <= 0.01f) rttMs else (prev * 0.7f + rttMs * 0.3f)
+                                    val diff = abs(rttMs - smoothUdpRttMs)
+                                    val pj = smoothUdpJitterMs
+                                    smoothUdpJitterMs = if (pj <= 0.01f) diff else (pj * 0.75f + diff * 0.25f)
+                                }
+                            }
+                        }
                         RosieUdpCrypto.PKT_VIDEO_FRAG -> {
                             reassembler.feedFragment(opened.payload, opened.payloadLen)
                         }
@@ -758,7 +808,8 @@ class RosieUdpMediaClient(
             var probes = 0
             while (running.get()) {
                 try {
-                    Thread.sleep(if (!readyFlag.get() && probes < 6) 220L else 4000L)
+                    // Probe every 1.2s once ready to keep live UDP RTT & jitter fresh for Debug HUD
+                    Thread.sleep(if (!readyFlag.get() && probes < 6) 220L else 1200L)
                 } catch (_: InterruptedException) {
                     return@Thread
                 }
@@ -769,23 +820,21 @@ class RosieUdpMediaClient(
         }, "rosie-udp-probe").apply { isDaemon = true; start() }
     }
 
-    private fun sendSealedTo(addr: InetAddress, pktType: Int, payloadLen: Int): Boolean {
+    private fun sendSealedToLocked(addr: InetAddress, pktType: Int, payloadLen: Int): Boolean {
         val ds = socket ?: return false
         val seq = txSeq.incrementAndGet()
+        val wireLen = txCrypto.sealInto(
+            dir = RosieUdpCrypto.DIR_C2S,
+            pktType = pktType,
+            sessionId = sessionId,
+            nonceSeq = seq,
+            plaintext = txPlainBuf,
+            plaintextLen = payloadLen,
+            outPacket = txWireBuf,
+        )
+        if (wireLen <= 0) return false
         return try {
-            synchronized(sendLock) {
-                val wireLen = txCrypto.sealInto(
-                    dir = RosieUdpCrypto.DIR_C2S,
-                    pktType = pktType,
-                    sessionId = sessionId,
-                    nonceSeq = seq,
-                    plaintext = txPlainBuf,
-                    plaintextLen = payloadLen,
-                    outPacket = txWireBuf,
-                )
-                if (wireLen <= 0) return false
-                ds.send(DatagramPacket(txWireBuf, wireLen, addr, udpPort))
-            }
+            ds.send(DatagramPacket(txWireBuf, wireLen, addr, udpPort))
             true
         } catch (_: Throwable) {
             false
@@ -796,28 +845,23 @@ class RosieUdpMediaClient(
         val nowNs = System.nanoTime()
         val lAddr = lanAddr
         val pAddr = primaryAddr
-        // Always probe Direct-LAN first if known (once locked on LAN, keepalive ONLY LAN so host stays on LAN!)
-        if (directLanFlag.get() && lAddr != null) {
-            synchronized(sendLock) {
+        synchronized(sendLock) {
+            if (directLanFlag.get() && lAddr != null) {
                 ByteBuffer.wrap(txPlainBuf, 0, 9).order(ByteOrder.LITTLE_ENDIAN)
                     .putLong(nowNs).put(1.toByte())
+                sendSealedToLocked(lAddr, RosieUdpCrypto.PKT_PROBE, 9)
+                return
             }
-            sendSealedTo(lAddr, RosieUdpCrypto.PKT_PROBE, 9)
-            return
-        }
-        if (lAddr != null) {
-            synchronized(sendLock) {
+            if (lAddr != null) {
                 ByteBuffer.wrap(txPlainBuf, 0, 9).order(ByteOrder.LITTLE_ENDIAN)
                     .putLong(nowNs).put(1.toByte())
+                sendSealedToLocked(lAddr, RosieUdpCrypto.PKT_PROBE, 9)
             }
-            sendSealedTo(lAddr, RosieUdpCrypto.PKT_PROBE, 9)
-        }
-        if (pAddr != null) {
-            synchronized(sendLock) {
+            if (pAddr != null) {
                 ByteBuffer.wrap(txPlainBuf, 0, 9).order(ByteOrder.LITTLE_ENDIAN)
                     .putLong(nowNs).put(0.toByte())
+                sendSealedToLocked(pAddr, RosieUdpCrypto.PKT_PROBE, 9)
             }
-            sendSealedTo(pAddr, RosieUdpCrypto.PKT_PROBE, 9)
         }
     }
 
@@ -830,7 +874,44 @@ class RosieUdpMediaClient(
             bb.put(button.toByte())
             bb.putShort(xNorm.coerceIn(0, 10000).toShort())
             bb.putShort(yNorm.coerceIn(0, 10000).toShort())
-            return sendSealedTo(addr, RosieUdpCrypto.PKT_INPUT_MOVE, 6)
+            return sendSealedToLocked(addr, RosieUdpCrypto.PKT_INPUT_MOVE, 6)
+        }
+    }
+
+    /**
+     * 2x micro-redundant reliable-UDP input fast lane for clicks, pointer down/up, scroll wheel,
+     * and keyboard combos/short text (< 1 ms on LAN, immune to single Wi-Fi packet loss!).
+     */
+    fun sendReliableInput(
+        kind: Int,
+        button: Int = 0,
+        xNorm: Int = 0,
+        yNorm: Int = 0,
+        dx: Int = 0,
+        dy: Int = 0,
+        text: String = "",
+    ): Boolean {
+        if (!readyFlag.get()) return false
+        val addr = activePeerAddr ?: return false
+        val tb = if (text.isNotEmpty()) text.toByteArray(StandardCharsets.UTF_8) else ByteArray(0)
+        if (tb.size > 200) return false // long pastes go over TCP cleanly
+        val iseq = relInputSeq.incrementAndGet()
+        synchronized(sendLock) {
+            val totalLen = 15 + tb.size
+            val bb = ByteBuffer.wrap(txPlainBuf, 0, totalLen).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(iseq)
+            bb.put(kind.toByte())
+            bb.put(button.toByte())
+            bb.putShort(xNorm.coerceIn(0, 10000).toShort())
+            bb.putShort(yNorm.coerceIn(0, 10000).toShort())
+            bb.putShort(dx.coerceIn(-32768, 32767).toShort())
+            bb.putShort(dy.coerceIn(-32768, 32767).toShort())
+            bb.put(tb.size.toByte())
+            if (tb.isNotEmpty()) bb.put(tb)
+            // Send 2 redundant copies with distinct AEAD nonces; server deduplicates `iseq` in O(1)!
+            val ok1 = sendSealedToLocked(addr, RosieUdpCrypto.PKT_INPUT_REL, totalLen)
+            val ok2 = sendSealedToLocked(addr, RosieUdpCrypto.PKT_INPUT_REL, totalLen)
+            return ok1 || ok2
         }
     }
 
@@ -842,7 +923,7 @@ class RosieUdpMediaClient(
             bb.putInt(ackedSeq)
             bb.putInt(decodeUs.coerceAtLeast(0))
             bb.put((if (requestIdr) 1 else 0).toByte())
-            return sendSealedTo(addr, RosieUdpCrypto.PKT_IDR_NACK, 9)
+            return sendSealedToLocked(addr, RosieUdpCrypto.PKT_IDR_NACK, 9)
         }
     }
 

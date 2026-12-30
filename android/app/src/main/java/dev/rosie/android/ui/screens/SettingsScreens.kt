@@ -183,6 +183,15 @@ fun SettingsHubScreen(
                         showChevron = true,
                         onClick = { controller.push(RosieRoute.SettingsKeyboard) },
                     )
+                    RosieRowDivider(startIndent = 50.dp)
+                    RosieToggleRow(
+                        title = "Live Stream Debug HUD",
+                        subtitle = "Show click-through FPS, Enc/Net/Dec latency, bitrate, FEC & drop telemetry",
+                        checked = state.cfg.liveDebugHud,
+                        onCheckedChange = { enabled ->
+                            controller.hub.updateConfig { it.copy(liveDebugHud = enabled) }
+                        },
+                    )
                 }
             }
 

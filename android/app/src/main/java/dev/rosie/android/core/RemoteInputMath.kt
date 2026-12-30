@@ -22,27 +22,68 @@ enum class StreamScaleMode(val label: String) {
 }
 
 /**
+ * Pure-Kotlin piecewise bitrate slider curve spanning `0.5 .. 500 Mbps`:
+ *  - `0.0 .. 0.5` -> `0.5 .. 40 Mbps`  (0.5 Mbps precision for everyday Wi-Fi / WAN)
+ *  - `0.5 .. 0.8` -> `40 .. 150 Mbps`  (5 Mbps steps for Wi-Fi 6 / 5 GHz LAN)
+ *  - `0.8 .. 1.0` -> `150 .. 500 Mbps` (10 Mbps steps for Wi-Fi 6E / 7 near-lossless LAN)
+ */
+object BitrateSliderCurve {
+    const val MIN_MBPS = 0.5f
+    const val MAX_MBPS = 500.0f
+
+    fun sliderToMbps(t: Float): Float {
+        val x = t.coerceIn(0f, 1f)
+        return when {
+            x <= 0.5f -> {
+                val raw = MIN_MBPS + (x / 0.5f) * (40.0f - MIN_MBPS)
+                ((raw * 2f).roundToInt() / 2f).coerceIn(MIN_MBPS, 40.0f)
+            }
+            x <= 0.8f -> {
+                val raw = 40.0f + ((x - 0.5f) / 0.3f) * (150.0f - 40.0f)
+                (((raw / 5f).roundToInt()) * 5f).coerceIn(40.0f, 150.0f)
+            }
+            else -> {
+                val raw = 150.0f + ((x - 0.8f) / 0.2f) * (MAX_MBPS - 150.0f)
+                (((raw / 10f).roundToInt()) * 10f).coerceIn(150.0f, MAX_MBPS)
+            }
+        }
+    }
+
+    fun mbpsToSlider(mbps: Float): Float {
+        val m = mbps.coerceIn(MIN_MBPS, MAX_MBPS)
+        return when {
+            m <= 40.0f -> ((m - MIN_MBPS) / (40.0f - MIN_MBPS)) * 0.5f
+            m <= 150.0f -> 0.5f + ((m - 40.0f) / (150.0f - 40.0f)) * 0.3f
+            else -> 0.8f + ((m - 150.0f) / (MAX_MBPS - 150.0f)) * 0.2f
+        }.coerceIn(0f, 1f)
+    }
+
+    fun formatMbps(mbps: Float): String =
+        if (mbps >= 40f) "${mbps.roundToInt()} Mbps" else "${"%.1f".format(mbps)} Mbps"
+}
+
+/**
  * Portable fine-grained Live Desktop stream settings (persisted on Android & 1:1 portable to iOS).
- * Defaults to **Native resolution @ 60 fps, 3–14 Mbps auto-adaptive** so you never lose sharpness!
+ * Defaults to **Native resolution @ 60 fps, 3–25 Mbps auto-adaptive** (adjustable up to 500 Mbps!).
  */
 data class LiveStreamConfig(
     val resCap: StreamResCap = StreamResCap.NATIVE,
     val targetFps: Int = 60,
     val autoBitrate: Boolean = true,
     val minBitrateMbps: Float = 3.0f,
-    val maxBitrateMbps: Float = 14.0f,
+    val maxBitrateMbps: Float = 25.0f,
     val scaleMode: StreamScaleMode = StreamScaleMode.FIT,
     val hdr10Bit: Boolean = false,
 ) {
     fun normalized(): LiveStreamConfig {
         val fps = targetFps.coerceIn(15, 120)
-        val maxMb = maxBitrateMbps.coerceIn(1.0f, 40.0f)
-        val minMb = if (autoBitrate) minBitrateMbps.coerceIn(0.5f, maxMb) else maxMb
+        val maxMb = maxBitrateMbps.coerceIn(1.0f, BitrateSliderCurve.MAX_MBPS)
+        val minMb = if (autoBitrate) minBitrateMbps.coerceIn(BitrateSliderCurve.MIN_MBPS, maxMb) else maxMb
         return copy(targetFps = fps, minBitrateMbps = minMb, maxBitrateMbps = maxMb)
     }
 
-    val minBitrateKbps: Int get() = (normalized().minBitrateMbps * 1000f).roundToInt().coerceIn(500, 40000)
-    val maxBitrateKbps: Int get() = (normalized().maxBitrateMbps * 1000f).roundToInt().coerceIn(1000, 40000)
+    val minBitrateKbps: Int get() = (normalized().minBitrateMbps * 1000f).roundToInt().coerceIn(500, 500_000)
+    val maxBitrateKbps: Int get() = (normalized().maxBitrateMbps * 1000f).roundToInt().coerceIn(1000, 500_000)
     val jpegQuality: Int
         get() = when {
             maxBitrateMbps >= 18f -> 88

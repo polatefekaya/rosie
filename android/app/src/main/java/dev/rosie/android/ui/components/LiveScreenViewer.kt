@@ -92,6 +92,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import dev.rosie.android.core.BitrateSliderCurve
 import dev.rosie.android.core.HardwareKeyMapper
 import dev.rosie.android.core.LiveOverlayMachine
 import dev.rosie.android.core.LiveOverlayStage
@@ -275,6 +276,9 @@ fun LiveScreenWorkspace(
                 isUdpActive = state.isUdpMediaActive,
                 isDirectLanUdp = state.isDirectLanUdp,
                 fillMode = fillMode,
+                liveConfig = state.liveStreamConfig,
+                showDebugHud = state.cfg.liveDebugHud,
+                udpTelemetryProvider = { controller.hub.udpTelemetry() },
                 attachHwSurface = true,
                 useDirectSurfaceView = true,
                 rttMs = state.rttMs,
@@ -711,18 +715,22 @@ fun LiveScreenWorkspace(
         )
     }
 
-    // Fine-Grained Live Stream Settings Modal (Resolution, FPS, Codec, Min/Max Mbps)
+    // Fine-Grained Live Stream Settings Modal (Resolution, FPS, Codec, 0.5-500 Mbps, Scale, 10-bit, Debug HUD)
     if (showStreamSettings) {
         LiveStreamSettingsDialog(
             currentConfig = state.liveStreamConfig,
             currentCodec = state.screenCodecChoice,
             negotiatedCodec = state.negotiatedScreenCodec,
+            debugHudEnabled = state.cfg.liveDebugHud,
             hello = state.hello,
             onDismiss = { showStreamSettings = false },
+            onToggleDebugHud = { enabled ->
+                controller.hub.updateConfig { it.copy(liveDebugHud = enabled) }
+            },
             onApply = { cfg, codec ->
                 controller.hub.updateLiveStreamConfig(cfg, codec)
                 showStreamSettings = false
-                controller.showToast("${cfg.resCap.label} · ${cfg.targetFps}fps · ${"%.0f".format(cfg.maxBitrateMbps)} Mbps")
+                controller.showToast("${cfg.resCap.label} · ${cfg.targetFps}fps · ${BitrateSliderCurve.formatMbps(cfg.maxBitrateMbps)}")
             },
         )
     }
@@ -758,6 +766,9 @@ fun LiveScreenMiniPip(
             isUdpActive = isUdpActive,
             isDirectLanUdp = false,
             fillMode = false,
+            liveConfig = LiveStreamConfig(),
+            showDebugHud = false,
+            udpTelemetryProvider = { dev.rosie.android.net.UdpMediaTelemetry() },
             attachHwSurface = true,
             useDirectSurfaceView = false,
             rttMs = rttMs,
@@ -817,6 +828,9 @@ private fun LiveScreenCanvas(
     isUdpActive: Boolean,
     isDirectLanUdp: Boolean,
     fillMode: Boolean,
+    liveConfig: LiveStreamConfig,
+    showDebugHud: Boolean,
+    udpTelemetryProvider: () -> dev.rosie.android.net.UdpMediaTelemetry,
     attachHwSurface: Boolean,
     useDirectSurfaceView: Boolean,
     rttMs: Double,
@@ -1402,7 +1416,7 @@ private fun LiveScreenCanvas(
 
         // Layer 3: Compact telemetry badge ONLY when user deliberately revealed controls via 3-finger tap
         AnimatedVisibility(
-            visible = showTelemetryBadge,
+            visible = showTelemetryBadge && !showDebugHud,
             enter = fadeIn(tween(if (reduceMotion) 60 else 160)),
             exit = fadeOut(tween(if (reduceMotion) 60 else 140)),
             modifier = Modifier
@@ -1435,8 +1449,8 @@ private fun LiveScreenCanvas(
                         val s = hwSnap!!
                         val cname = VwpProtocol.screenCodecName(s.codec)
                         val fps = s.fps.roundToInt().coerceAtLeast(0)
-                        val kbps = s.kbPerSec.roundToInt().coerceAtLeast(0)
-                        "$cname · $lane · $fps fps · ${rttMs.toInt()} ms · $kbps KB/s"
+                        val mbps = (s.kbPerSec * 8f) / 1000f
+                        "$cname · $lane · $fps fps · ${rttMs.toInt()} ms · ${"%.1f".format(mbps)} Mbps"
                     } else if (jpegSnap != null) {
                         val s = jpegSnap!!
                         val fps = s.fps.roundToInt().coerceAtLeast(0)
@@ -1455,6 +1469,127 @@ private fun LiveScreenCanvas(
                 }
             }
         }
+
+        // Layer 4: Pro Click-Through Performance Debug HUD (Moonlight-style, zero touch interception!)
+        if (showDebugHud) {
+            LivePerformanceDebugHud(
+                hwSnap = hwSnap,
+                jpegSnap = jpegSnap,
+                negotiatedCodec = negotiatedCodec,
+                isUdpActive = isUdpActive,
+                isDirectLanUdp = isDirectLanUdp,
+                tcpRttMs = rttMs,
+                liveConfig = liveConfig,
+                udpTelemetryProvider = udpTelemetryProvider,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(start = 14.dp, top = if (showTelemetryBadge) 60.dp else 10.dp),
+            )
+        }
+    }
+}
+
+/**
+ * Click-through translucent performance overlay showing exact real-time pipeline latency
+ * (Encode + Net + Decode), FPS vs Target, Live Mbps vs Cap, FEC recoveries, Drops, and IDRs.
+ * Refreshes UDP stats at 4 Hz with ZERO pointer interception!
+ */
+@Composable
+private fun LivePerformanceDebugHud(
+    hwSnap: HwVideoTelemetry?,
+    jpegSnap: ScreenFrameSnap?,
+    negotiatedCodec: Int,
+    isUdpActive: Boolean,
+    isDirectLanUdp: Boolean,
+    tcpRttMs: Double,
+    liveConfig: LiveStreamConfig,
+    udpTelemetryProvider: () -> dev.rosie.android.net.UdpMediaTelemetry,
+    modifier: Modifier = Modifier,
+) {
+    val c = LocalRosieColors.current
+    var udpStats by remember { mutableStateOf(udpTelemetryProvider()) }
+    LaunchedEffect(isUdpActive) {
+        while (true) {
+            udpStats = udpTelemetryProvider()
+            delay(250L)
+        }
+    }
+
+    val pathLabel = when {
+        isUdpActive && isDirectLanUdp -> "LAN-UDP"
+        isUdpActive -> "TS-UDP"
+        else -> "TCP"
+    }
+    val pathTint = when {
+        isUdpActive && isDirectLanUdp -> c.sage
+        isUdpActive -> c.accent
+        else -> c.amber
+    }
+
+    val netRttMs = if (isUdpActive && udpStats.udpRttMs > 0.05f) udpStats.udpRttMs else tcpRttMs.toFloat().coerceAtLeast(0f)
+    val oneWayNetMs = netRttMs * 0.5f
+    val bitTag = if (liveConfig.hdr10Bit) "10b" else "8b"
+
+    val line1: String
+    val line2: String
+    val line3: String
+
+    if (hwSnap != null) {
+        val cname = VwpProtocol.screenCodecName(hwSnap.codec)
+        val liveMbps = (hwSnap.kbPerSec * 8f) / 1000f
+        val estTotalMs = hwSnap.encodeMs + oneWayNetMs + hwSnap.decodeMs
+        line1 = "$cname($bitTag) · ${hwSnap.streamW}×${hwSnap.streamH} · ${hwSnap.fps.roundToInt()}/${liveConfig.targetFps} fps · ${"%.1f".format(liveMbps)}/${BitrateSliderCurve.formatMbps(liveConfig.maxBitrateMbps)}"
+        line2 = "Enc ${"%.1f".format(hwSnap.encodeMs)}ms · Net ${"%.1f".format(oneWayNetMs)}ms (±${"%.1f".format(udpStats.udpJitterMs)}) · Dec ${"%.1f".format(hwSnap.decodeMs)}ms · Est ${"%.1f".format(estTotalMs)}ms"
+        line3 = "FEC +${udpStats.fecRecoveredCount} · Drop ${udpStats.droppedFramesCount} · IDR ${hwSnap.idrCount} · Frm ${"%.0f".format(hwSnap.avgFrameKb)}/${"%.0f".format(hwSnap.peakFrameKb)}KB · Q ${hwSnap.queueDepth}"
+    } else if (jpegSnap != null) {
+        val liveMbps = (jpegSnap.kbPerSec * 8f) / 1000f
+        val estTotalMs = jpegSnap.encodeMs + oneWayNetMs + jpegSnap.decodeMs
+        line1 = "JPEG · ${jpegSnap.streamW}×${jpegSnap.streamH} · ${jpegSnap.fps.roundToInt()}/${liveConfig.targetFps} fps · ${"%.1f".format(liveMbps)} Mbps"
+        line2 = "Enc ${"%.1f".format(jpegSnap.encodeMs)}ms · Net ${"%.1f".format(oneWayNetMs)}ms · Dec ${"%.1f".format(jpegSnap.decodeMs)}ms · Est ${"%.1f".format(estTotalMs)}ms"
+        line3 = "FEC +${udpStats.fecRecoveredCount} · Drop ${udpStats.droppedFramesCount} · RTT ${"%.1f".format(netRttMs)}ms"
+    } else {
+        line1 = "${VwpProtocol.screenCodecName(negotiatedCodec)} · Connecting · Target ${liveConfig.targetFps} fps"
+        line2 = "RTT ${"%.1f".format(netRttMs)}ms · Cap ${BitrateSliderCurve.formatMbps(liveConfig.maxBitrateMbps)}"
+        line3 = "FEC +${udpStats.fecRecoveredCount} · Drop ${udpStats.droppedFramesCount}"
+    }
+
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xC8090B10))
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(pathTint),
+            )
+            Text(
+                text = "$pathLabel · $line1",
+                style = RosieType.MonoCaption,
+                color = c.inkPrimary,
+                maxLines = 1,
+            )
+        }
+        Text(
+            text = line2,
+            style = RosieType.MonoCaption,
+            color = c.inkSecondary,
+            maxLines = 1,
+        )
+        Text(
+            text = line3,
+            style = RosieType.MonoCaption,
+            color = c.inkMuted,
+            maxLines = 1,
+        )
     }
 }
 
@@ -1463,8 +1598,10 @@ private fun LiveStreamSettingsDialog(
     currentConfig: LiveStreamConfig,
     currentCodec: ScreenCodecChoice,
     negotiatedCodec: Int,
+    debugHudEnabled: Boolean,
     hello: VwpProtocol.HelloMsg?,
     onDismiss: () -> Unit,
+    onToggleDebugHud: (Boolean) -> Unit,
     onApply: (LiveStreamConfig, ScreenCodecChoice) -> Unit,
 ) {
     val c = LocalRosieColors.current
@@ -1571,29 +1708,47 @@ private fun LiveStreamSettingsDialog(
             if (autoBitrate) {
                 RosieContinuousSlider(
                     label = "Minimum Bitrate",
-                    valueText = "${"%.1f".format(minMbps)} Mbps",
-                    value = minMbps.coerceAtMost(maxMbps),
-                    range = 0.5f..25.0f,
-                    onValueChange = { v ->
-                        val stepped = (v * 2f).roundToInt() / 2f
-                        minMbps = stepped.coerceIn(0.5f, maxMbps)
+                    valueText = BitrateSliderCurve.formatMbps(minMbps.coerceAtMost(maxMbps)),
+                    value = BitrateSliderCurve.mbpsToSlider(minMbps.coerceAtMost(maxMbps)),
+                    range = 0f..1f,
+                    onValueChange = { t ->
+                        minMbps = BitrateSliderCurve.sliderToMbps(t).coerceIn(BitrateSliderCurve.MIN_MBPS, maxMbps)
                     },
-                    hapticTicks = 24,
+                    hapticTicks = 28,
                 )
             }
 
             RosieContinuousSlider(
-                label = if (autoBitrate) "Maximum Bitrate" else "Target Bitrate",
-                valueText = "${"%.1f".format(maxMbps)} Mbps",
-                value = maxMbps,
-                range = 1.0f..40.0f,
-                onValueChange = { v ->
-                    val stepped = (v * 2f).roundToInt() / 2f
-                    maxMbps = stepped.coerceIn(1.0f, 40.0f)
+                label = if (autoBitrate) "Maximum Bitrate (up to 500 Mbps)" else "Target Bitrate (up to 500 Mbps)",
+                valueText = BitrateSliderCurve.formatMbps(maxMbps),
+                value = BitrateSliderCurve.mbpsToSlider(maxMbps),
+                range = 0f..1f,
+                onValueChange = { t ->
+                    maxMbps = BitrateSliderCurve.sliderToMbps(t).coerceIn(1.0f, BitrateSliderCurve.MAX_MBPS)
                     if (minMbps > maxMbps) minMbps = maxMbps
                 },
-                hapticTicks = 39,
+                hapticTicks = 36,
             )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "Performance Debug HUD", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                    Text(
+                        text = "Click-through live FPS, Enc/Net/Dec latency, bitrate, FEC & drop overlay",
+                        style = RosieType.Caption,
+                        color = c.inkSecondary,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                RosieSwitch(
+                    checked = debugHudEnabled,
+                    onCheckedChange = onToggleDebugHud,
+                )
+            }
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(text = "Display Scaling", style = RosieType.RowTitleMedium, color = c.inkPrimary)

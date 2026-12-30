@@ -114,20 +114,26 @@ static void ff_destroy(RosieVideoEnc *e) {
 }
 
 static int vaapi_cqp_for_bitrate(VwpScreenCodec codec, int32_t bitrate_kbps) {
-    /* Fine-grained 0.5..50 Mbps bitrate-to-CQP curve for crisp native/4K 60-120fps streaming! */
+    /* Fine-grained 0.5..500 Mbps bitrate-to-CQP curve (fallback if driver rejects VBR). */
     if (codec == VWP_SCODEC_AV1) {
-        if (bitrate_kbps >= 24000) return 48;
-        if (bitrate_kbps >= 16000) return 58;
-        if (bitrate_kbps >= 10000) return 70;
-        if (bitrate_kbps >= 6000)  return 82;
-        if (bitrate_kbps >= 3000)  return 96;
+        if (bitrate_kbps >= 200000) return 24;
+        if (bitrate_kbps >= 100000) return 32;
+        if (bitrate_kbps >= 50000)  return 40;
+        if (bitrate_kbps >= 24000)  return 48;
+        if (bitrate_kbps >= 16000)  return 58;
+        if (bitrate_kbps >= 10000)  return 70;
+        if (bitrate_kbps >= 6000)   return 82;
+        if (bitrate_kbps >= 3000)   return 96;
         return 112;
     }
-    if (bitrate_kbps >= 24000) return 15;
-    if (bitrate_kbps >= 16000) return 18;
-    if (bitrate_kbps >= 10000) return 20;
-    if (bitrate_kbps >= 6000)  return 23;
-    if (bitrate_kbps >= 3000)  return 26;
+    if (bitrate_kbps >= 200000) return 10;
+    if (bitrate_kbps >= 100000) return 12;
+    if (bitrate_kbps >= 50000)  return 14;
+    if (bitrate_kbps >= 24000)  return 16;
+    if (bitrate_kbps >= 16000)  return 18;
+    if (bitrate_kbps >= 10000)  return 20;
+    if (bitrate_kbps >= 6000)   return 23;
+    if (bitrate_kbps >= 3000)   return 26;
     return 30;
 }
 
@@ -217,10 +223,17 @@ static bool try_open_encoder(RosieVideoEnc *e,
         }
         ctx->pix_fmt        = AV_PIX_FMT_VAAPI;
         ctx->hw_frames_ctx  = av_buffer_ref(hw_frames);
-        int qp = vaapi_cqp_for_bitrate(e->codec_id, bitrate_kbps);
-        ctx->global_quality = qp;
-        (void)av_opt_set(ctx->priv_data, "rc_mode", "CQP", 0);
-        (void)av_opt_set_int(ctx->priv_data, "qp", qp, 0);
+        /* True hardware VBR rate control with tight VBV buffer (~2 frames):
+         * honors 0.5..500 Mbps targets AND live bitrate updates with ZERO mid-stream teardowns! */
+        int64_t br_bps      = (int64_t)bitrate_kbps * 1000LL;
+        int64_t max_bps     = (br_bps * 5LL) / 4LL;
+        int64_t vbv_bits    = (br_bps / (int64_t)(fps > 0 ? fps : 60)) * 2LL;
+        if (vbv_bits < 250000LL) vbv_bits = 250000LL;
+        if (vbv_bits > 64000000LL) vbv_bits = 64000000LL;
+        ctx->bit_rate       = br_bps;
+        ctx->rc_max_rate    = max_bps;
+        ctx->rc_buffer_size = (int)vbv_bits;
+        (void)av_opt_set(ctx->priv_data, "rc_mode", "VBR", 0);
         (void)av_opt_set_int(ctx->priv_data, "idr_interval", 0, 0);
         (void)av_opt_set_int(ctx->priv_data, "async_depth", 1, 0);
         if (strcmp(enc_name, "h264_vaapi") == 0) {
@@ -246,10 +259,27 @@ static bool try_open_encoder(RosieVideoEnc *e,
     }
 
     if (avcodec_open2(ctx, codec, NULL) < 0) {
-        avcodec_free_context(&ctx);
-        if (hw_frames) av_buffer_unref(&hw_frames);
-        if (hw_dev)    av_buffer_unref(&hw_dev);
-        return false;
+        if (is_vaapi) {
+            /* Graceful fallback to CQP if a VA-API driver rejects VBR mode */
+            int qp = vaapi_cqp_for_bitrate(e->codec_id, bitrate_kbps);
+            ctx->bit_rate       = 0;
+            ctx->rc_max_rate    = 0;
+            ctx->rc_buffer_size = 0;
+            ctx->global_quality = qp;
+            (void)av_opt_set(ctx->priv_data, "rc_mode", "CQP", 0);
+            (void)av_opt_set_int(ctx->priv_data, "qp", qp, 0);
+            if (avcodec_open2(ctx, codec, NULL) < 0) {
+                avcodec_free_context(&ctx);
+                if (hw_frames) av_buffer_unref(&hw_frames);
+                if (hw_dev)    av_buffer_unref(&hw_dev);
+                return false;
+            }
+        } else {
+            avcodec_free_context(&ctx);
+            if (hw_frames) av_buffer_unref(&hw_frames);
+            if (hw_dev)    av_buffer_unref(&hw_dev);
+            return false;
+        }
     }
 
     AVFrame *sw = av_frame_alloc();
@@ -527,22 +557,13 @@ static bool ff_encode_rgba(RosieVideoEnc *e,
 static void ff_set_bitrate(RosieVideoEnc *e, int32_t bitrate_kbps) {
     if (!e || !e->ctx) return;
     if (bitrate_kbps < 500) bitrate_kbps = 500;
-    if (bitrate_kbps > 50000) bitrate_kbps = 50000;
-    int old_qp = vaapi_cqp_for_bitrate(e->codec_id, e->bitrate_kbps);
-    int new_qp = vaapi_cqp_for_bitrate(e->codec_id, bitrate_kbps);
+    if (bitrate_kbps > 500000) bitrate_kbps = 500000;
     e->bitrate_kbps = bitrate_kbps;
-    if (e->use_vaapi) {
-        /* Live CQP update when user drags bitrate slider or adaptive RTT crosses a tier! */
-        if (old_qp != new_qp && e->enc_name[0] != '\0') {
-            char saved_name[32];
-            rosie_strlcpy(saved_name, e->enc_name, sizeof(saved_name));
-            int32_t sw = e->width, sh = e->height, sfps = e->fps;
-            ff_release_codec_only(e);
-            (void)try_open_encoder(e, saved_name, true, sw, sh, sfps, bitrate_kbps);
-        }
-    } else {
-        e->ctx->bit_rate    = (int64_t)bitrate_kbps * 1000LL;
-        e->ctx->rc_max_rate = (int64_t)bitrate_kbps * 1250LL;
+    /* Update live VBR bitrate in-place with ZERO mid-stream encoder teardown! */
+    if (e->ctx->bit_rate > 0 || !e->use_vaapi) {
+        int64_t br_bps = (int64_t)bitrate_kbps * 1000LL;
+        e->ctx->bit_rate    = br_bps;
+        e->ctx->rc_max_rate = (br_bps * 5LL) / 4LL;
     }
 }
 

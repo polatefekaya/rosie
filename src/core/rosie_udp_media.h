@@ -38,14 +38,16 @@ extern "C" {
 #define ROSIE_UDP_VERSION          1u
 #define ROSIE_UDP_HDR_BYTES        16u
 #define ROSIE_UDP_TAG_BYTES        16u
-#define ROSIE_UDP_MAX_PAYLOAD      1200u
+#define ROSIE_UDP_MAX_PAYLOAD      1416u /* 16 + 1416 + 16 = 1448 B (<= 1472 Ethernet/Wi-Fi 1500 MTU) */
 #define ROSIE_UDP_MAX_PACKET       (ROSIE_UDP_HDR_BYTES + ROSIE_UDP_MAX_PAYLOAD + ROSIE_UDP_TAG_BYTES)
 #define ROSIE_UDP_VIDEO_FRAG_HDR    34u
 #define ROSIE_UDP_VIDEO_FEC_HDR     36u  /* 34B frag hdr + u16 last_chunk_len (small frames <= 16 frags) */
-#define ROSIE_UDP_VIDEO_FEC_BLK_HDR 38u  /* 34B base hdr + u16 blk_start + u16 blk_last_len (block FEC) */
-#define ROSIE_UDP_VIDEO_MAX_CHUNK   1024u /* 16 + 38 + 1024 + 16 = 1094 B (< 1280 WireGuard/IPv6 MTU!) */
-#define ROSIE_UDP_VIDEO_MAX_FRAGS   1024u /* Up to 1 MB native 4K 10-bit keyframes over AEAD-UDP! */
-#define ROSIE_UDP_FEC_GROUP         16u   /* 1 XOR parity packet per 16 data fragments (burst recovery!) */
+#define ROSIE_UDP_VIDEO_FEC_BLK_HDR 38u  /* 34B base hdr + u16 blk_len + u16 blk_last_len (block FEC) */
+#define ROSIE_UDP_VIDEO_MAX_CHUNK   1360u /* LAN-UDP MTU-safe (1430 B wire -> 33% fewer syscalls & GCM ops!) */
+#define ROSIE_UDP_VIDEO_WAN_CHUNK   1160u /* Tailscale/WireGuard 1280-MTU safe (1230 B wire) */
+#define ROSIE_UDP_VIDEO_MAX_FRAGS   2048u /* Up to ~2.78 MB frames for 500 Mbps native 4K/1440p! */
+#define ROSIE_UDP_FEC_GROUP         16u   /* 1 XOR parity per 16 P-frame fragments */
+#define ROSIE_UDP_FEC_GROUP_IDR     8u    /* 2x denser XOR parity on large IDRs (burst resilient!) */
 #define ROSIE_UDP_DIR_S2C           0u
 #define ROSIE_UDP_DIR_C2S           1u
 
@@ -56,7 +58,8 @@ typedef enum {
     ROSIE_UDP_PKT_INPUT_MOVE    = 4, /* Client -> Server high-rate pointer move / live drag */
     ROSIE_UDP_PKT_IDR_NACK      = 5, /* Client -> Server ACK + optional instant IDR request */
     ROSIE_UDP_PKT_VIDEO_FEC     = 6, /* Server -> Client 1-packet XOR parity (frames <= 16 frags) */
-    ROSIE_UDP_PKT_VIDEO_FEC_BLK = 7, /* Server -> Client block-interleaved XOR parity (1 per 16 frags) */
+    ROSIE_UDP_PKT_VIDEO_FEC_BLK = 7, /* Server -> Client block-interleaved XOR parity */
+    ROSIE_UDP_PKT_INPUT_REL     = 8, /* Client -> Server 2x redundant click/key/scroll with seq dedup */
 } RosieUdpPktType;
 
 /* 64-packet sliding anti-replay window (one per authenticated client session). */
@@ -111,14 +114,15 @@ bool rosie_udp_open(const uint8_t      key[ROSIE_AES256_KEY_BYTES],
 /* Bind a non-blocking UDP socket (port_hint == 0 chooses ephemeral OS port). */
 RosieSocket rosie_udp_bind(const char *bind_addr, uint16_t port_hint, uint16_t *actual_port_out);
 
-/* Non-blocking sendto/recvfrom helpers. */
+/* Non-blocking sendto/recvfrom helpers & LAN path detection. */
 bool rosie_udp_sendto(RosieSocket fd, const RosieUdpAddr *addr, const uint8_t *buf, size_t len);
 int  rosie_udp_recvfrom(RosieSocket fd, uint8_t *buf, size_t cap, RosieUdpAddr *from_out);
+bool rosie_udp_addr_is_lan(const RosieUdpAddr *addr);
 
-/* Fragment and transmit a complete `VwpScreenFrameMsg` over AEAD-UDP (plus 1-packet XOR FEC
- * parity whenever `frag_cnt >= 2` so any single lost fragment recovers in 0 ms!).
+/* Fragment and transmit a complete `VwpScreenFrameMsg` over AEAD-UDP with block-interleaved XOR FEC.
  * Increments `*tx_seq_io` once per emitted datagram. Returns number of datagrams sent (0 on err). */
 uint32_t rosie_udp_video_packet_count(uint32_t data_len);
+uint32_t rosie_udp_video_packet_count_ex(uint32_t data_len, uint32_t chunk_size, uint32_t fec_group);
 
 uint32_t rosie_udp_send_video_frame(RosieSocket              fd,
                                     const RosieUdpAddr      *peer,
@@ -127,17 +131,24 @@ uint32_t rosie_udp_send_video_frame(RosieSocket              fd,
                                     uint64_t                *tx_seq_io,
                                     const VwpScreenFrameMsg *frame);
 
-/* Compute XOR parity over `data[0..data_len)` segmented into `ROSIE_UDP_VIDEO_MAX_CHUNK` blocks.
- * Writes `parity_len_out` bytes (<= `ROSIE_UDP_VIDEO_MAX_CHUNK`) into `parity_out` and sets
- * `*last_chunk_len_out`. Returns `frag_cnt` (0 on invalid input). Pure-C17 testable helper! */
+uint32_t rosie_udp_send_video_frame_ex(RosieSocket              fd,
+                                       const RosieUdpAddr      *peer,
+                                       const uint8_t            key[ROSIE_AES256_KEY_BYTES],
+                                       uint32_t                 session_id,
+                                       uint64_t                *tx_seq_io,
+                                       const VwpScreenFrameMsg *frame,
+                                       uint32_t                 chunk_size,
+                                       uint32_t                 fec_group,
+                                       uint32_t                 target_kbps);
+
+/* Compute XOR parity over `data[0..data_len)` segmented into `chunk_size` blocks. */
 uint32_t rosie_udp_compute_xor_fec(const uint8_t *data,
                                    uint32_t       data_len,
                                    uint8_t       *parity_out,
                                    uint16_t      *parity_len_out,
                                    uint16_t      *last_chunk_len_out);
 
-/* Compute block-interleaved XOR parity over fragments `[blk_start .. blk_start + blk_len)`.
- * Allows recovering up to 1 dropped packet per 16-fragment block simultaneously in 0 ms! */
+/* Compute block-interleaved XOR parity over fragments `[blk_start .. blk_start + blk_len)`. */
 bool rosie_udp_compute_block_fec(const uint8_t *data,
                                  uint32_t       data_len,
                                  uint32_t       blk_start,
@@ -145,6 +156,15 @@ bool rosie_udp_compute_block_fec(const uint8_t *data,
                                  uint8_t       *parity_out,
                                  uint16_t      *parity_len_out,
                                  uint16_t      *blk_last_len_out);
+
+bool rosie_udp_compute_block_fec_ex(const uint8_t *data,
+                                    uint32_t       data_len,
+                                    uint32_t       chunk_size,
+                                    uint32_t       blk_start,
+                                    uint32_t       blk_len,
+                                    uint8_t       *parity_out,
+                                    uint16_t      *parity_len_out,
+                                    uint16_t      *blk_last_len_out);
 
 /* Send one desktop audio packet over AEAD-UDP. */
 bool rosie_udp_send_audio(RosieSocket              fd,

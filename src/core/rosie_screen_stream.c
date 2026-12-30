@@ -163,9 +163,9 @@ void rosie_screen_stream_configure_ext(RosieScreenStream *st,
     if (max_bitrate_kbps > 0u || min_bitrate_kbps > 0u) {
         int32_t lo = (int32_t)(min_bitrate_kbps > 0u ? min_bitrate_kbps : 1500u);
         int32_t hi = (int32_t)(max_bitrate_kbps > 0u ? max_bitrate_kbps : 14000u);
-        if (lo < 500)   lo = 500;
-        if (hi > 50000) hi = 50000;
-        if (hi < lo)    hi = lo;
+        if (lo < 500)    lo = 500;
+        if (hi > 500000) hi = 500000;
+        if (hi < lo)     hi = lo;
         st->min_bitrate_kbps = lo;
         st->max_bitrate_kbps = hi;
         int32_t next_br = auto_quality ? hi : hi;
@@ -213,7 +213,9 @@ void rosie_screen_stream_request_keyframe(RosieScreenStream *st) {
 uint64_t rosie_screen_stream_next_wait_us(const RosieScreenStream *st, uint64_t now_us) {
     if (!st) return 16000ULL;
     uint8_t fps = st->target_fps ? st->target_fps : (uint8_t)ROSIE_SSTREAM_DEFAULT_FPS;
-    uint64_t min_interval_us = 1000000ULL / (uint64_t)fps;
+    uint64_t min_interval_us = st->udp_mode
+        ? ((1000000ULL * 85ULL) / ((uint64_t)fps * 100ULL))
+        : (1000000ULL / (uint64_t)fps);
     if (st->last_sent_us == 0u || now_us <= st->last_sent_us) return 0ULL;
     uint64_t elapsed = now_us - st->last_sent_us;
     if (elapsed >= min_interval_us) return 0ULL;
@@ -223,7 +225,11 @@ uint64_t rosie_screen_stream_next_wait_us(const RosieScreenStream *st, uint64_t 
 bool rosie_screen_stream_can_send(RosieScreenStream *st, uint64_t now_us) {
     if (!st) return false;
     uint8_t fps = st->target_fps ? st->target_fps : (uint8_t)ROSIE_SSTREAM_DEFAULT_FPS;
-    uint64_t min_interval_us = 1000000ULL / (uint64_t)fps;
+    /* In VBlank-pushed UDP mode, allow 15% cadence jitter tolerance so compositor frames arriving
+     * 0.5-1 ms early encode immediately without sleeping an entire extra frame! */
+    uint64_t min_interval_us = st->udp_mode
+        ? ((1000000ULL * 85ULL) / ((uint64_t)fps * 100ULL))
+        : (1000000ULL / (uint64_t)fps);
     if (st->last_sent_us > 0u && now_us >= st->last_sent_us &&
         (now_us - st->last_sent_us) < min_interval_us) {
         return false;
@@ -287,12 +293,15 @@ void rosie_screen_stream_on_ack(RosieScreenStream *st, const VwpScreenAckMsg *ac
             if (st->video_enc) {
                 int32_t lo = st->min_bitrate_kbps >= 500 ? st->min_bitrate_kbps : 1500;
                 int32_t hi = st->max_bitrate_kbps >= lo  ? st->max_bitrate_kbps : 14000;
+                int32_t span = hi - lo;
+                int32_t dn_step = span > 12000 ? (span / 12) : 800;
+                int32_t up_step = span > 16000 ? (span / 16) : 600;
                 int32_t next_br = st->video_bitrate_kbps;
                 if (st->stats.ewma_rtt_us > 60000.0 && next_br > lo) {
-                    next_br -= 600;
+                    next_br -= dn_step;
                     if (next_br < lo) next_br = lo;
                 } else if (st->stats.ewma_rtt_us < 28000.0 && next_br < hi) {
-                    next_br += 500;
+                    next_br += up_step;
                     if (next_br > hi) next_br = hi;
                 }
                 if (next_br != st->video_bitrate_kbps) {

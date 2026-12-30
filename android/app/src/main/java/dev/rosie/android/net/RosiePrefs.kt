@@ -37,6 +37,7 @@ data class RosieConfigData(
     val autoSendVoice: Boolean = true,
     val incognito: Boolean = false,
     val desktopMicDefault: Boolean = false,
+    val liveDebugHud: Boolean = false,
     // Smart Home unified broker settings (synced to server via commands)
     val iotMqttHost: String = "",
     val iotMqttPort: Int = 1883,
@@ -138,6 +139,7 @@ class RosiePrefs(context: Context) {
         autoSendVoice = sp.getBoolean("auto_send_voice", true),
         incognito = sp.getBoolean("incognito", false),
         desktopMicDefault = sp.getBoolean("desktop_mic_default", false),
+        liveDebugHud = sp.getBoolean("live_debug_hud", false),
         iotMqttHost = sp.getString("iot_mqtt_host", "") ?: "",
         iotMqttPort = sp.getInt("iot_mqtt_port", 1883),
         iotHaUrl = sp.getString("iot_ha_url", "") ?: "",
@@ -174,6 +176,7 @@ class RosiePrefs(context: Context) {
             .putBoolean("auto_send_voice", cfg.autoSendVoice)
             .putBoolean("incognito", cfg.incognito)
             .putBoolean("desktop_mic_default", cfg.desktopMicDefault)
+            .putBoolean("live_debug_hud", cfg.liveDebugHud)
             .putString("iot_mqtt_host", cfg.iotMqttHost.trim())
             .putInt("iot_mqtt_port", cfg.iotMqttPort.coerceIn(1, 65535))
             .putString("iot_ha_url", cfg.iotHaUrl.trim())

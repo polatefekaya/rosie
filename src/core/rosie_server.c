@@ -331,6 +331,7 @@ typedef struct {
     uint8_t                udp_key[ROSIE_AES256_KEY_BYTES];
     uint64_t               udp_tx_seq;
     RosieUdpReplayWin      udp_rx_replay;
+    RosieUdpReplayWin      udp_input_dedup;
     RosieUdpAddr           udp_peer;
     /* Lock-free atomic bridge so UDP mouse input & IDR NACKs NEVER stall on video encoding! */
     atomic_int             screen_src_x;
@@ -2668,6 +2669,7 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                 cli->udp_session_id = 0u;
                 cli->udp_tx_seq     = 0u;
                 rosie_udp_replay_reset(&cli->udp_rx_replay);
+                rosie_udp_replay_reset(&cli->udp_input_dedup);
                 rosie_secure_zero(cli->udp_key, sizeof(cli->udp_key));
             } else {
                 if (!cli->screen_initialized) {
@@ -2801,6 +2803,7 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                     cli->udp_tx_seq     = 0u;
                     cli->udp_peer_ready = false;
                     rosie_udp_replay_reset(&cli->udp_rx_replay);
+                    rosie_udp_replay_reset(&cli->udp_input_dedup);
                     cli->udp_configured = true;
                 }
                 if (cli->udp_configured) {
@@ -3100,6 +3103,30 @@ static void pump_udp_rx(RosieServer *srv) {
                 sw = (int32_t)atomic_load(&c->screen_src_w);
                 sh = (int32_t)atomic_load(&c->screen_src_h);
                 push_inp = true;
+            } else if (auth_h.pkt_type == (uint8_t)ROSIE_UDP_PKT_INPUT_REL && pt_len >= 15u) {
+                /* 2x redundant reliable-UDP input (clicks, down/up, scroll, keys): deduplicate by input_seq! */
+                uint32_t iseq = (uint32_t)pt[0] | ((uint32_t)pt[1] << 8) |
+                                ((uint32_t)pt[2] << 16) | ((uint32_t)pt[3] << 24);
+                if (rosie_udp_replay_check_and_accept(&c->udp_input_dedup, (uint64_t)iseq)) {
+                    ri.req_id = iseq;
+                    ri.kind   = pt[4];
+                    ri.button = pt[5];
+                    ri.x_norm = (uint16_t)((uint16_t)pt[6] | ((uint16_t)pt[7] << 8));
+                    ri.y_norm = (uint16_t)((uint16_t)pt[8] | ((uint16_t)pt[9] << 8));
+                    ri.dx     = (int16_t)((uint16_t)pt[10] | ((uint16_t)pt[11] << 8));
+                    ri.dy     = (int16_t)((uint16_t)pt[12] | ((uint16_t)pt[13] << 8));
+                    size_t tlen = (size_t)pt[14];
+                    if (tlen > 0u && 15u + tlen <= pt_len) {
+                        if (tlen >= sizeof(ri.text)) tlen = sizeof(ri.text) - 1u;
+                        memcpy(ri.text, pt + 15u, tlen);
+                        ri.text[tlen] = '\0';
+                    }
+                    sx = (int32_t)atomic_load(&c->screen_src_x);
+                    sy = (int32_t)atomic_load(&c->screen_src_y);
+                    sw = (int32_t)atomic_load(&c->screen_src_w);
+                    sh = (int32_t)atomic_load(&c->screen_src_h);
+                    push_inp = true;
+                }
             } else if (auth_h.pkt_type == (uint8_t)ROSIE_UDP_PKT_IDR_NACK && pt_len >= 9u) {
                 uint32_t aseq = (uint32_t)pt[0] | ((uint32_t)pt[1] << 8) |
                                 ((uint32_t)pt[2] << 16) | ((uint32_t)pt[3] << 24);
@@ -3424,35 +3451,45 @@ static void server_screen_main(void *ud) {
                 rosie_mutex_unlock(&srv->screen_mu);
 
                 /* Step 2: Microsecond lock on srv->mu strictly to snapshot UDP peer & reserve FEC-aware seqs */
+                uint32_t udp_chunk_sz  = ROSIE_UDP_VIDEO_MAX_CHUNK;
+                uint32_t udp_fec_grp   = (frame.flags & VWP_SFRAME_FLAG_KEYFRAME)
+                                       ? ROSIE_UDP_FEC_GROUP_IDR : ROSIE_UDP_FEC_GROUP;
+                uint32_t udp_target_br = 40000u;
                 if ((res == ROSIE_SFRAME_KEYFRAME || res == ROSIE_SFRAME_DELTA) &&
                     srv->udp_fd != ROSIE_INVALID_SOCKET &&
                     frame.data_len > 0u &&
                     frame.data_len <= ROSIE_UDP_VIDEO_MAX_FRAGS * ROSIE_UDP_VIDEO_MAX_CHUNK) {
-                    uint32_t npkts = rosie_udp_video_packet_count(frame.data_len);
-                    if (npkts > 0u) {
-                        rosie_mutex_lock(&srv->mu);
-                        for (int k = 0; k < ROSIE_SERVER_MAX_CLIENTS; k++) {
-                            ServerClient *c = &srv->clients[k];
-                            if (c->in_use && c->conn_id == subs[j].conn_id &&
-                                c->udp_configured && c->udp_peer_ready) {
+                    rosie_mutex_lock(&srv->mu);
+                    for (int k = 0; k < ROSIE_SERVER_MAX_CLIENTS; k++) {
+                        ServerClient *c = &srv->clients[k];
+                        if (c->in_use && c->conn_id == subs[j].conn_id &&
+                            c->udp_configured && c->udp_peer_ready) {
+                            udp_chunk_sz  = rosie_udp_addr_is_lan(&c->udp_peer)
+                                          ? ROSIE_UDP_VIDEO_MAX_CHUNK : ROSIE_UDP_VIDEO_WAN_CHUNK;
+                            udp_target_br = c->screen_stream.video_bitrate_kbps > 0
+                                          ? (uint32_t)c->screen_stream.video_bitrate_kbps : 40000u;
+                            uint32_t npkts = rosie_udp_video_packet_count_ex(
+                                frame.data_len, udp_chunk_sz, udp_fec_grp);
+                            if (npkts > 0u) {
                                 use_udp    = true;
                                 udp_peer   = c->udp_peer;
                                 udp_sid    = c->udp_session_id;
                                 udp_tx_seq = c->udp_tx_seq;
                                 memcpy(udp_key, c->udp_key, sizeof(udp_key));
                                 c->udp_tx_seq += npkts;
-                                break;
                             }
+                            break;
                         }
-                        rosie_mutex_unlock(&srv->mu);
                     }
+                    rosie_mutex_unlock(&srv->mu);
                 }
 
                 if (res == ROSIE_SFRAME_KEYFRAME || res == ROSIE_SFRAME_DELTA) {
                     bool sent_udp = false;
                     if (use_udp) {
-                        sent_udp = rosie_udp_send_video_frame(
-                            srv->udp_fd, &udp_peer, udp_key, udp_sid, &udp_tx_seq, &frame) > 0u;
+                        sent_udp = rosie_udp_send_video_frame_ex(
+                            srv->udp_fd, &udp_peer, udp_key, udp_sid, &udp_tx_seq, &frame,
+                            udp_chunk_sz, udp_fec_grp, udp_target_br) > 0u;
                         rosie_secure_zero(udp_key, sizeof(udp_key));
                     }
                     if (!sent_udp && vwp_encode_screen_frame(&wire, frame.frame_seq, &frame)) {

@@ -1564,6 +1564,9 @@ class RosieSessionHub(context: Context) {
         return client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
     }
 
+    fun udpTelemetry(): dev.rosie.android.net.UdpMediaTelemetry =
+        udpClient?.telemetry() ?: dev.rosie.android.net.UdpMediaTelemetry()
+
     fun sendRemoteMove(xNorm: Int, yNorm: Int): Boolean {
         if (!connected) return false
         val x = xNorm.coerceIn(0, 10000)
@@ -1579,45 +1582,95 @@ class RosieSessionHub(context: Context) {
         ) > 0
     }
 
-    fun sendRemotePointerDown(xNorm: Int, yNorm: Int, button: Int = 1): Boolean =
-        connected && client.sendRemoteInput(
+    fun sendRemotePointerDown(xNorm: Int, yNorm: Int, button: Int = 1): Boolean {
+        if (!connected) return false
+        val x = xNorm.coerceIn(0, 10000)
+        val y = yNorm.coerceIn(0, 10000)
+        val udp = udpClient
+        if (udp != null && udp.isReady &&
+            udp.sendReliableInput(VwpProtocol.RINPUT_POINTER_DOWN, button = button, xNorm = x, yNorm = y)
+        ) {
+            return true
+        }
+        return client.sendRemoteInput(
             kind = VwpProtocol.RINPUT_POINTER_DOWN,
             button = button,
-            xNorm = xNorm.coerceIn(0, 10000),
-            yNorm = yNorm.coerceIn(0, 10000),
+            xNorm = x,
+            yNorm = y,
         ) > 0
+    }
 
-    fun sendRemotePointerUp(xNorm: Int, yNorm: Int, button: Int = 1): Boolean =
-        connected && client.sendRemoteInput(
+    fun sendRemotePointerUp(xNorm: Int, yNorm: Int, button: Int = 1): Boolean {
+        if (!connected) return false
+        val x = xNorm.coerceIn(0, 10000)
+        val y = yNorm.coerceIn(0, 10000)
+        val udp = udpClient
+        if (udp != null && udp.isReady &&
+            udp.sendReliableInput(VwpProtocol.RINPUT_POINTER_UP, button = button, xNorm = x, yNorm = y)
+        ) {
+            return true
+        }
+        return client.sendRemoteInput(
             kind = VwpProtocol.RINPUT_POINTER_UP,
             button = button,
-            xNorm = xNorm.coerceIn(0, 10000),
-            yNorm = yNorm.coerceIn(0, 10000),
+            xNorm = x,
+            yNorm = y,
         ) > 0
+    }
 
-    fun sendRemoteClick(xNorm: Int, yNorm: Int, button: Int = 1): Boolean =
-        connected && client.sendRemoteInput(
+    fun sendRemoteClick(xNorm: Int, yNorm: Int, button: Int = 1): Boolean {
+        if (!connected) return false
+        val x = xNorm.coerceIn(0, 10000)
+        val y = yNorm.coerceIn(0, 10000)
+        val udp = udpClient
+        if (udp != null && udp.isReady &&
+            udp.sendReliableInput(VwpProtocol.RINPUT_CLICK, button = button, xNorm = x, yNorm = y)
+        ) {
+            return true
+        }
+        return client.sendRemoteInput(
             kind = VwpProtocol.RINPUT_CLICK,
             button = button,
-            xNorm = xNorm.coerceIn(0, 10000),
-            yNorm = yNorm.coerceIn(0, 10000),
+            xNorm = x,
+            yNorm = y,
         ) > 0
+    }
 
-    fun sendRemoteDoubleClick(xNorm: Int, yNorm: Int): Boolean =
-        connected && client.sendRemoteInput(
+    fun sendRemoteDoubleClick(xNorm: Int, yNorm: Int): Boolean {
+        if (!connected) return false
+        val x = xNorm.coerceIn(0, 10000)
+        val y = yNorm.coerceIn(0, 10000)
+        val udp = udpClient
+        if (udp != null && udp.isReady &&
+            udp.sendReliableInput(VwpProtocol.RINPUT_DBLCLICK, button = 1, xNorm = x, yNorm = y)
+        ) {
+            return true
+        }
+        return client.sendRemoteInput(
             kind = VwpProtocol.RINPUT_DBLCLICK,
             button = 1,
-            xNorm = xNorm.coerceIn(0, 10000),
-            yNorm = yNorm.coerceIn(0, 10000),
+            xNorm = x,
+            yNorm = y,
         ) > 0
+    }
 
-    fun sendRemoteRightClick(xNorm: Int, yNorm: Int): Boolean =
-        connected && client.sendRemoteInput(
+    fun sendRemoteRightClick(xNorm: Int, yNorm: Int): Boolean {
+        if (!connected) return false
+        val x = xNorm.coerceIn(0, 10000)
+        val y = yNorm.coerceIn(0, 10000)
+        val udp = udpClient
+        if (udp != null && udp.isReady &&
+            udp.sendReliableInput(VwpProtocol.RINPUT_RIGHTCLICK, button = 3, xNorm = x, yNorm = y)
+        ) {
+            return true
+        }
+        return client.sendRemoteInput(
             kind = VwpProtocol.RINPUT_RIGHTCLICK,
             button = 3,
-            xNorm = xNorm.coerceIn(0, 10000),
-            yNorm = yNorm.coerceIn(0, 10000),
+            xNorm = x,
+            yNorm = y,
         ) > 0
+    }
 
     fun sendRemoteDrag(x1Norm: Int, y1Norm: Int, x2Norm: Int, y2Norm: Int, button: Int = 1): Boolean =
         connected && client.sendRemoteInput(
@@ -1629,23 +1682,45 @@ class RosieSessionHub(context: Context) {
             y2Norm = y2Norm.coerceIn(0, 10000),
         ) > 0
 
-    fun sendRemoteScroll(xNorm: Int, yNorm: Int, dx: Int, dy: Int): Boolean =
-        connected && client.sendRemoteInput(
+    fun sendRemoteScroll(xNorm: Int, yNorm: Int, dx: Int, dy: Int): Boolean {
+        if (!connected) return false
+        val x = xNorm.coerceIn(0, 10000)
+        val y = yNorm.coerceIn(0, 10000)
+        val udp = udpClient
+        if (udp != null && udp.isReady &&
+            udp.sendReliableInput(VwpProtocol.RINPUT_SCROLL, xNorm = x, yNorm = y, dx = dx, dy = dy)
+        ) {
+            return true
+        }
+        return client.sendRemoteInput(
             kind = VwpProtocol.RINPUT_SCROLL,
-            xNorm = xNorm.coerceIn(0, 10000),
-            yNorm = yNorm.coerceIn(0, 10000),
+            xNorm = x,
+            yNorm = y,
             dx = dx,
             dy = dy,
         ) > 0
+    }
 
     fun sendRemoteTypeText(text: String): Boolean {
         if (!connected || text.isEmpty()) return false
+        val udp = udpClient
+        if (udp != null && udp.isReady && text.length <= 64 &&
+            udp.sendReliableInput(VwpProtocol.RINPUT_TYPE_UTF8, text = text)
+        ) {
+            return true
+        }
         return client.sendRemoteInput(kind = VwpProtocol.RINPUT_TYPE_UTF8, text = text) > 0
     }
 
     fun sendRemoteKeyCombo(combo: String): Boolean {
         val c = combo.trim()
         if (!connected || c.isEmpty()) return false
+        val udp = udpClient
+        if (udp != null && udp.isReady &&
+            udp.sendReliableInput(VwpProtocol.RINPUT_KEY_COMBO, text = c)
+        ) {
+            return true
+        }
         return client.sendRemoteInput(kind = VwpProtocol.RINPUT_KEY_COMBO, text = c) > 0
     }
 
