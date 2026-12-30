@@ -64,6 +64,20 @@ static const GUID k_IID_IMFTransform_L =
     { 0xBF94C121, 0x5B05, 0x4E6F, { 0x80, 0x00, 0xBA, 0x59, 0x89, 0x61, 0x41, 0x4D } };
 static const GUID k_IID_ICodecAPI_L =
     { 0x901DB4C7, 0x31CE, 0x41A2, { 0x85, 0xDC, 0x8F, 0xA0, 0xBF, 0x41, 0xB8, 0xDA } };
+static const IID k_IID_ID3D11Texture2D_L =
+    { 0x6F15AAF2, 0xD208, 0x4E89, { 0x9A, 0xB4, 0x48, 0x95, 0x35, 0xD3, 0x4F, 0x9C } };
+static const IID k_IID_ID3D11VideoDevice_L =
+    { 0x10EC4D5B, 0x975A, 0x4689, { 0xB9, 0xE4, 0xD0, 0xAA, 0xC3, 0x0F, 0xE3, 0x33 } };
+static const IID k_IID_ID3D11VideoContext_L =
+    { 0x61F21C45, 0x3C0E, 0x4A74, { 0x9C, 0xEA, 0x67, 0x10, 0x0D, 0x9A, 0xD5, 0xE4 } };
+static const GUID k_MF_MT_YUV_MATRIX_L =
+    { 0x3E23D450, 0x2C75, 0x4D25, { 0xA0, 0x0E, 0xB9, 0x16, 0x70, 0xD1, 0x23, 0x27 } };
+static const GUID k_MF_MT_VIDEO_PRIMARIES_L =
+    { 0xDBFBE4D7, 0x0740, 0x4EE0, { 0x81, 0x92, 0x85, 0x0A, 0xB0, 0xE2, 0x19, 0x35 } };
+static const GUID k_MF_MT_TRANSFER_FUNCTION_L =
+    { 0x5FB0FCE9, 0xBE5C, 0x4935, { 0xA8, 0x11, 0xEC, 0x83, 0x8F, 0x8E, 0xED, 0x93 } };
+static const GUID k_CODECAPI_AVEncMPVGOPSize_L =
+    { 0x95F31B26, 0x95A4, 0x41AA, { 0x93, 0x03, 0x24, 0x6A, 0x7F, 0xC6, 0xEE, 0xF1 } };
 
 typedef HRESULT (WINAPI *FnMFStartup)(ULONG, DWORD);
 typedef HRESULT (WINAPI *FnMFTEnumEx)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO *,
@@ -171,6 +185,16 @@ struct RosieVideoEnc {
     IMFDXGIDeviceManager  *dxgi_mgr;
     bool                   dxgi_mgr_tried;
     bool                   dxgi_direct_ok;
+    /* Slice 8C: True zero-copy GPU BGRA -> NV12 + scaling via ID3D11VideoProcessor */
+    ID3D11VideoDevice              *vdev;
+    ID3D11VideoContext             *vctx;
+    ID3D11VideoProcessorEnumerator *vpenum;
+    ID3D11VideoProcessor           *vproc;
+    ID3D11Texture2D                *nv12_tex;
+    ID3D11VideoProcessorOutputView *nv12_oview;
+    int32_t                         vp_in_w;
+    int32_t                         vp_in_h;
+    bool                            vp_failed;
 };
 
 static void mf_set_u32_prop(ICodecAPI *api, const GUID &key, UINT32 val) {
@@ -191,8 +215,21 @@ static void mf_set_bool_prop(ICodecAPI *api, const GUID &key, BOOL val) {
     (void)api->SetValue(&key, &v);
 }
 
+static void mf_release_vproc(RosieVideoEnc *e) {
+    if (!e) return;
+    if (e->nv12_oview) { e->nv12_oview->Release(); e->nv12_oview = nullptr; }
+    if (e->nv12_tex)   { e->nv12_tex->Release();   e->nv12_tex   = nullptr; }
+    if (e->vproc)      { e->vproc->Release();      e->vproc      = nullptr; }
+    if (e->vpenum)     { e->vpenum->Release();     e->vpenum     = nullptr; }
+    if (e->vctx)       { e->vctx->Release();       e->vctx       = nullptr; }
+    if (e->vdev)       { e->vdev->Release();       e->vdev       = nullptr; }
+    e->vp_in_w = 0;
+    e->vp_in_h = 0;
+}
+
 static void mf_destroy(RosieVideoEnc *e) {
     if (!e) return;
+    mf_release_vproc(e);
     if (e->dxgi_staging) e->dxgi_staging->Release();
     if (e->dxgi_mgr)     e->dxgi_mgr->Release();
     if (e->mft) {
@@ -256,6 +293,7 @@ static RosieVideoEnc *mf_create(VwpScreenCodec codec,
     (void)mft->QueryInterface(k_IID_ICodecAPI_L, reinterpret_cast<void **>(&capi));
     mf_set_bool_prop(capi, k_CODECAPI_AVLowLatencyMode_L, TRUE);
     mf_set_u32_prop(capi, k_CODECAPI_AVEncMPVDefaultBPictureCount_L, 0u);
+    mf_set_u32_prop(capi, k_CODECAPI_AVEncMPVGOPSize_L, 600u);
     mf_set_u32_prop(capi, k_CODECAPI_AVEncCommonMeanBitRate_L, static_cast<UINT32>(bitrate_kbps) * 1000u);
 
     IMFMediaType *out_mt = nullptr;
@@ -269,6 +307,9 @@ static RosieVideoEnc *mf_create(VwpScreenCodec codec,
         out_mt->SetUINT64(k_MF_MT_FRAME_SIZE_L, pack_u64(static_cast<UINT32>(width), static_cast<UINT32>(height)));
         out_mt->SetUINT64(k_MF_MT_FRAME_RATE_L, pack_u64(static_cast<UINT32>(fps), 1u));
         out_mt->SetUINT64(k_MF_MT_PIXEL_ASPECT_RATIO_L, pack_u64(1u, 1u));
+        out_mt->SetUINT32(k_MF_MT_YUV_MATRIX_L, MFVideoTransferMatrix_BT709);
+        out_mt->SetUINT32(k_MF_MT_VIDEO_PRIMARIES_L, MFVideoPrimaries_BT709);
+        out_mt->SetUINT32(k_MF_MT_TRANSFER_FUNCTION_L, MFVideoTransFunc_709);
 
         in_mt->SetGUID(k_MF_MT_MAJOR_TYPE_L, k_MFMediaType_Video_L);
         in_mt->SetGUID(k_MF_MT_SUBTYPE_L, k_MFVideoFormat_NV12_L);
@@ -276,6 +317,9 @@ static RosieVideoEnc *mf_create(VwpScreenCodec codec,
         in_mt->SetUINT64(k_MF_MT_FRAME_SIZE_L, pack_u64(static_cast<UINT32>(width), static_cast<UINT32>(height)));
         in_mt->SetUINT64(k_MF_MT_FRAME_RATE_L, pack_u64(static_cast<UINT32>(fps), 1u));
         in_mt->SetUINT64(k_MF_MT_PIXEL_ASPECT_RATIO_L, pack_u64(1u, 1u));
+        in_mt->SetUINT32(k_MF_MT_YUV_MATRIX_L, MFVideoTransferMatrix_BT709);
+        in_mt->SetUINT32(k_MF_MT_VIDEO_PRIMARIES_L, MFVideoPrimaries_BT709);
+        in_mt->SetUINT32(k_MF_MT_TRANSFER_FUNCTION_L, MFVideoTransFunc_709);
 
         if (SUCCEEDED(mft->SetOutputType(0, out_mt, 0)) &&
             SUCCEEDED(mft->SetInputType(0, in_mt, 0))) {
@@ -480,6 +524,126 @@ static void bgra_to_nv12_scaled(const uint8_t *bgra, int32_t sw, int32_t sh, int
     }
 }
 
+/* Shared helper to drain one encoded Media Foundation output sample. */
+static bool mf_drain_output(RosieVideoEnc *e, uint8_t **out_buf, size_t *out_len, bool *is_idr_out) {
+    MFT_OUTPUT_DATA_BUFFER odb = {};
+    odb.dwStreamID = 0;
+    IMFSample *alloc_out = nullptr;
+    if (!e->mft_owns_output) {
+        IMFMediaBuffer *ob = nullptr;
+        if (FAILED(g_mf.pCreateSample(&alloc_out)) ||
+            FAILED(g_mf.pCreateMemoryBuffer(e->out_buf_size, &ob))) {
+            if (ob) ob->Release();
+            if (alloc_out) alloc_out->Release();
+            return false;
+        }
+        alloc_out->AddBuffer(ob);
+        ob->Release();
+        odb.pSample = alloc_out;
+    }
+
+    DWORD status = 0u;
+    HRESULT hr = e->mft->ProcessOutput(0, 1, &odb, &status);
+    if (odb.pEvents) odb.pEvents->Release();
+    if (FAILED(hr) || !odb.pSample) {
+        if (alloc_out) alloc_out->Release();
+        return false;
+    }
+
+    UINT32 clean_pt = 0u;
+    bool is_key = SUCCEEDED(odb.pSample->GetUINT32(k_MFSampleExtension_CleanPoint_L, &clean_pt)) && clean_pt != 0u;
+    IMFMediaBuffer *contig = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(odb.pSample->ConvertToContiguousBuffer(&contig)) && contig) {
+        BYTE *odata = nullptr;
+        DWORD olen = 0u;
+        if (SUCCEEDED(contig->Lock(&odata, nullptr, &olen)) && odata && olen > 0u) {
+            uint8_t *copy = static_cast<uint8_t *>(malloc(olen));
+            if (copy) {
+                memcpy(copy, odata, olen);
+                *out_buf = copy;
+                *out_len = olen;
+                if (is_idr_out) *is_idr_out = is_key;
+                ok = true;
+            }
+            contig->Unlock();
+        }
+        contig->Release();
+    }
+    odb.pSample->Release();
+    return ok;
+}
+
+/* Slice 8C: Lazily build GPU ID3D11VideoProcessor (BGRA -> NV12 + GPU scaling, zero CPU readback!). */
+static bool mf_ensure_vproc(RosieVideoEnc *e, ID3D11Device *dev, ID3D11DeviceContext *dctx,
+                            int32_t in_w, int32_t in_h) {
+    if (e->vp_failed) return false;
+    if (e->vproc && e->nv12_tex && e->nv12_oview && e->vp_in_w == in_w && e->vp_in_h == in_h) {
+        return true;
+    }
+    mf_release_vproc(e);
+
+    if (FAILED(dev->QueryInterface(k_IID_ID3D11VideoDevice_L, reinterpret_cast<void **>(&e->vdev))) || !e->vdev ||
+        FAILED(dctx->QueryInterface(k_IID_ID3D11VideoContext_L, reinterpret_cast<void **>(&e->vctx))) || !e->vctx) {
+        mf_release_vproc(e);
+        e->vp_failed = true;
+        return false;
+    }
+
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc = {};
+    cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    cdesc.InputFrameRate.Numerator   = static_cast<UINT>(e->fps > 0 ? e->fps : 60);
+    cdesc.InputFrameRate.Denominator = 1u;
+    cdesc.InputWidth   = static_cast<UINT>(in_w);
+    cdesc.InputHeight  = static_cast<UINT>(in_h);
+    cdesc.OutputFrameRate.Numerator   = cdesc.InputFrameRate.Numerator;
+    cdesc.OutputFrameRate.Denominator = 1u;
+    cdesc.OutputWidth  = static_cast<UINT>(e->width);
+    cdesc.OutputHeight = static_cast<UINT>(e->height);
+    cdesc.Usage        = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+    if (FAILED(e->vdev->CreateVideoProcessorEnumerator(&cdesc, &e->vpenum)) || !e->vpenum ||
+        FAILED(e->vdev->CreateVideoProcessor(e->vpenum, 0u, &e->vproc)) || !e->vproc) {
+        mf_release_vproc(e);
+        e->vp_failed = true;
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC nd = {};
+    nd.Width              = static_cast<UINT>(e->width);
+    nd.Height             = static_cast<UINT>(e->height);
+    nd.MipLevels          = 1u;
+    nd.ArraySize          = 1u;
+    nd.Format             = DXGI_FORMAT_NV12;
+    nd.SampleDesc.Count   = 1u;
+    nd.Usage              = D3D11_USAGE_DEFAULT;
+    nd.BindFlags          = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(dev->CreateTexture2D(&nd, nullptr, &e->nv12_tex)) || !e->nv12_tex) {
+        mf_release_vproc(e);
+        e->vp_failed = true;
+        return false;
+    }
+
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd = {};
+    ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    ovd.Texture2D.MipSlice = 0u;
+    if (FAILED(e->vdev->CreateVideoProcessorOutputView(e->nv12_tex, e->vpenum, &ovd, &e->nv12_oview)) ||
+        !e->nv12_oview) {
+        mf_release_vproc(e);
+        e->vp_failed = true;
+        return false;
+    }
+
+    /* Tag BT.709 output color space so text & UI gradients never shift hue on Android! */
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs = {};
+    out_cs.YCbCr_Matrix = 1; /* 1 = BT.709 */
+    e->vctx->VideoProcessorSetOutputColorSpace(e->vproc, &out_cs);
+
+    e->vp_in_w = in_w;
+    e->vp_in_h = in_h;
+    return true;
+}
+
 static bool mf_encode_gpu(RosieVideoEnc       *e,
                           const RosieGpuFrame *gpu,
                           bool                 force_idr,
@@ -515,6 +679,50 @@ static bool mf_encode_gpu(RosieVideoEnc       *e,
 
     D3D11_TEXTURE2D_DESC td;
     tex->GetDesc(&td);
+
+    /* Fast path (Slice 8C): 100% VRAM zero-copy BGRA -> NV12 via ID3D11VideoProcessor -> MFT! */
+    if (e->dxgi_direct_ok && g_mf.pCreateDxgiBuf &&
+        mf_ensure_vproc(e, dev, dctx, static_cast<int32_t>(td.Width), static_cast<int32_t>(td.Height))) {
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd = {};
+        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ivd.Texture2D.MipSlice = 0u;
+        ID3D11VideoProcessorInputView *iview = nullptr;
+        if (SUCCEEDED(e->vdev->CreateVideoProcessorInputView(tex, e->vpenum, &ivd, &iview)) && iview) {
+            D3D11_VIDEO_PROCESSOR_STREAM st = {};
+            st.Enable = TRUE;
+            st.pInputSurface = iview;
+            HRESULT bhr = e->vctx->VideoProcessorBlt(e->vproc, e->nv12_oview, 0u, 1u, &st);
+            iview->Release();
+            if (SUCCEEDED(bhr)) {
+                IMFMediaBuffer *dxbuf = nullptr;
+                IMFSample *in_samp = nullptr;
+                if (SUCCEEDED(g_mf.pCreateDxgiBuf(k_IID_ID3D11Texture2D_L, e->nv12_tex, 0u, FALSE, &dxbuf)) &&
+                    SUCCEEDED(g_mf.pCreateSample(&in_samp))) {
+                    DWORD nv12_len = static_cast<DWORD>((static_cast<size_t>(e->width) * static_cast<size_t>(e->height) * 3u) / 2u);
+                    dxbuf->SetCurrentLength(nv12_len);
+                    in_samp->AddBuffer(dxbuf);
+                    dxbuf->Release();
+                    LONGLONG dur = 10000000LL / (e->fps > 0 ? e->fps : 60);
+                    in_samp->SetSampleTime(e->frame_idx * dur);
+                    in_samp->SetSampleDuration(dur);
+                    e->frame_idx++;
+                    HRESULT ihr = e->mft->ProcessInput(0, in_samp, 0);
+                    in_samp->Release();
+                    if (SUCCEEDED(ihr)) {
+                        dctx->Release();
+                        return mf_drain_output(e, out_buf, out_len, is_idr_out);
+                    }
+                } else {
+                    if (dxbuf) dxbuf->Release();
+                    if (in_samp) in_samp->Release();
+                }
+            }
+        }
+        /* If this GPU/MFT rejected direct D3D11 surface input, disable once and fall through cleanly. */
+        e->dxgi_direct_ok = false;
+    }
+
+    /* Fallback path: staging texture readback + BGRA->NV12 when MFT rejects D3D11 surfaces. */
     if (!e->dxgi_staging || e->dxgi_stg_w != static_cast<int32_t>(td.Width) ||
         e->dxgi_stg_h != static_cast<int32_t>(td.Height)) {
         if (e->dxgi_staging) {
@@ -583,52 +791,7 @@ static bool mf_encode_gpu(RosieVideoEnc       *e,
     in_samp->Release();
     if (FAILED(hr)) return false;
 
-    MFT_OUTPUT_DATA_BUFFER odb = {};
-    odb.dwStreamID = 0;
-    IMFSample *alloc_out = nullptr;
-    if (!e->mft_owns_output) {
-        IMFMediaBuffer *ob = nullptr;
-        if (FAILED(g_mf.pCreateSample(&alloc_out)) ||
-            FAILED(g_mf.pCreateMemoryBuffer(e->out_buf_size, &ob))) {
-            if (ob) ob->Release();
-            if (alloc_out) alloc_out->Release();
-            return false;
-        }
-        alloc_out->AddBuffer(ob);
-        ob->Release();
-        odb.pSample = alloc_out;
-    }
-
-    DWORD status = 0u;
-    hr = e->mft->ProcessOutput(0, 1, &odb, &status);
-    if (odb.pEvents) odb.pEvents->Release();
-    if (FAILED(hr) || !odb.pSample) {
-        if (alloc_out) alloc_out->Release();
-        return false;
-    }
-
-    UINT32 clean_pt = 0u;
-    bool is_key = SUCCEEDED(odb.pSample->GetUINT32(k_MFSampleExtension_CleanPoint_L, &clean_pt)) && clean_pt != 0u;
-    IMFMediaBuffer *contig = nullptr;
-    bool ok = false;
-    if (SUCCEEDED(odb.pSample->ConvertToContiguousBuffer(&contig)) && contig) {
-        BYTE *odata = nullptr;
-        DWORD olen = 0u;
-        if (SUCCEEDED(contig->Lock(&odata, nullptr, &olen)) && odata && olen > 0u) {
-            uint8_t *copy = static_cast<uint8_t *>(malloc(olen));
-            if (copy) {
-                memcpy(copy, odata, olen);
-                *out_buf = copy;
-                *out_len = olen;
-                if (is_idr_out) *is_idr_out = is_key;
-                ok = true;
-            }
-            contig->Unlock();
-        }
-        contig->Release();
-    }
-    odb.pSample->Release();
-    return ok;
+    return mf_drain_output(e, out_buf, out_len, is_idr_out);
 }
 
 static const RosieVideoEncBackend k_win_mf_video_enc = {
@@ -638,6 +801,7 @@ static const RosieVideoEncBackend k_win_mf_video_enc = {
     mf_encode_rgba,
     mf_encode_gpu,
     mf_set_bitrate,
+    nullptr, /* set_10bit: 8-bit BT.709 NV12 on Media Foundation */
     mf_destroy,
 };
 

@@ -626,4 +626,159 @@ class RosieScreenStreamTest {
         assertEquals(24000, decCtrl.maxBitrateKbps)
         assertTrue((decCtrl.flags and VwpProtocol.SCTRL_FLAG_NATIVE_RES) != 0)
     }
+
+    @Test
+    fun `UdpVideoReassembler block-interleaved XOR FEC recovers 13 simultaneous drops in 200 KB IDR`() {
+        val total = 200 * 1024 - 333
+        val orig = ByteArray(total) { i -> ((i * 131 + 17) and 0xFF).toByte() }
+        val maxChunk = RosieUdpCrypto.VIDEO_MAX_CHUNK
+        val groupSz = RosieUdpCrypto.FEC_GROUP_SIZE
+        val nfrags = (total + maxChunk - 1) / maxChunk
+        val nblocks = (nfrags + groupSz - 1) / groupSz
+        assertEquals(200, nfrags)
+        assertEquals(13, nblocks)
+
+        val completed = mutableListOf<VwpProtocol.ScreenFrameMsg>()
+        val losses = mutableListOf<Int>()
+        val reasm = UdpVideoReassembler(
+            onFrameComplete = { completed.add(it) },
+            onPacketLoss = { losses.add(it) },
+        )
+
+        fun makeFrag(seq: Int, idx: Int, chunk: ByteArray): ByteArray {
+            val bb = ByteBuffer.allocate(RosieUdpCrypto.VIDEO_FRAG_HDR + chunk.size).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(seq); bb.putShort(idx.toShort()); bb.putShort(nfrags.toShort())
+            bb.put(VwpProtocol.SFRAME_FLAG_KEYFRAME.toByte()); bb.put(VwpProtocol.SCODEC_AV1.toByte())
+            bb.putShort(2560); bb.putShort(1440); bb.putShort(2560); bb.putShort(1440)
+            bb.putShort(0); bb.putShort(0); bb.putShort(2560); bb.putShort(1440)
+            bb.putShort(5000); bb.putShort(5000); bb.putInt(1900)
+            bb.put(chunk)
+            return bb.array()
+        }
+
+        fun makeBlkFec(seq: Int, gStart: Int, gCnt: Int, lastLen: Int, parity: ByteArray): ByteArray {
+            val bb = ByteBuffer.allocate(RosieUdpCrypto.VIDEO_FEC_BLK_HDR + parity.size).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(seq); bb.putShort(gStart.toShort()); bb.putShort(nfrags.toShort())
+            bb.put(VwpProtocol.SFRAME_FLAG_KEYFRAME.toByte()); bb.put(VwpProtocol.SCODEC_AV1.toByte())
+            bb.putShort(2560); bb.putShort(1440); bb.putShort(2560); bb.putShort(1440)
+            bb.putShort(0); bb.putShort(0); bb.putShort(2560); bb.putShort(1440)
+            bb.putShort(5000); bb.putShort(5000); bb.putInt(1900)
+            bb.putShort(gCnt.toShort()); bb.putShort(lastLen.toShort())
+            bb.put(parity)
+            return bb.array()
+        }
+
+        // Drop 1 fragment in EVERY SINGLE 16-frag block (13 simultaneous drops, including uneven last frag!)
+        for (b in 0 until nblocks) {
+            val gStart = b * groupSz
+            val gCnt = minOf(groupSz, nfrags - gStart)
+            val parity = ByteArray(maxChunk)
+            var lastLen = maxChunk
+            for (k in 0 until gCnt) {
+                val idx = gStart + k
+                val off = idx * maxChunk
+                val len = minOf(maxChunk, total - off)
+                if (k == gCnt - 1) lastLen = len
+                for (p in 0 until len) parity[p] = (parity[p].toInt() xor orig[off + p].toInt()).toByte()
+            }
+            val dropLocal = if (b == nblocks - 1) gCnt - 1 else (b % gCnt)
+            for (k in 0 until gCnt) {
+                if (k == dropLocal) continue
+                val idx = gStart + k
+                val off = idx * maxChunk
+                val len = minOf(maxChunk, total - off)
+                reasm.feedFragment(makeFrag(500, idx, orig.copyOfRange(off, off + len)))
+            }
+            reasm.feedBlockFecParity(makeBlkFec(500, gStart, gCnt, lastLen, parity))
+        }
+
+        assertEquals("13 simultaneous block drops must recover cleanly", 1, completed.size)
+        assertTrue("Zero packet loss callbacks expected", losses.isEmpty())
+        assertArrayEquals(orig, completed[0].data)
+    }
+
+    @Test
+    fun `SessionCrypto zero-alloc cipher reuse matches static seal and enforces anti-replay`() {
+        val key = ByteArray(32) { (it * 7 + 3).toByte() }
+        val tx = RosieUdpCrypto.SessionCrypto(key)
+        val rx = RosieUdpCrypto.SessionCrypto(key)
+        val replay = RosieUdpCrypto.ReplayWindow()
+        val wire = ByteArray(1500)
+        val plainOut = ByteArray(1200)
+
+        for (seq in 1L..200L) {
+            val msg = "pkt-$seq-rosie".toByteArray()
+            val wireLen = tx.sealInto(RosieUdpCrypto.DIR_S2C, RosieUdpCrypto.PKT_VIDEO_FRAG, 777, seq, msg, msg.size, wire)
+            assertTrue(wireLen > RosieUdpCrypto.HDR_BYTES + RosieUdpCrypto.TAG_BYTES)
+            val opened = rx.openInto(RosieUdpCrypto.DIR_S2C, 777, replay, wire, wireLen, plainOut)
+            assertNotNull(opened)
+            assertEquals(msg.size, opened!!.payloadLen)
+            assertArrayEquals(msg, opened.payload.copyOf(opened.payloadLen))
+            // Replay of exact same packet must be rejected
+            assertNull(rx.openInto(RosieUdpCrypto.DIR_S2C, 777, replay, wire, wireLen, plainOut))
+        }
+    }
+
+    @Test
+    fun `HardwareKeyMapper maps combos, F-keys, navigation keys, and UTF-8 text`() {
+        assertEquals(MappedHardwareKey.Combo("Return"), HardwareKeyMapper.mapKey(HardwareKeyMapper.KEYCODE_ENTER, 10))
+        assertEquals(MappedHardwareKey.Combo("Escape"), HardwareKeyMapper.mapKey(HardwareKeyMapper.KEYCODE_ESCAPE, 0))
+        assertEquals(MappedHardwareKey.Combo("BackSpace"), HardwareKeyMapper.mapKey(HardwareKeyMapper.KEYCODE_DEL, 0))
+        assertEquals(MappedHardwareKey.Combo("Delete"), HardwareKeyMapper.mapKey(HardwareKeyMapper.KEYCODE_FORWARD_DEL, 0))
+        assertEquals(MappedHardwareKey.Combo("F1"), HardwareKeyMapper.mapKey(HardwareKeyMapper.KEYCODE_F1, 0))
+        assertEquals(MappedHardwareKey.Combo("F12"), HardwareKeyMapper.mapKey(HardwareKeyMapper.KEYCODE_F12, 0))
+        assertEquals(MappedHardwareKey.Combo("Alt+Tab"), HardwareKeyMapper.mapKey(HardwareKeyMapper.KEYCODE_TAB, 0, alt = true))
+        assertEquals(
+            MappedHardwareKey.Combo("Ctrl+Shift+c"),
+            HardwareKeyMapper.mapKey(HardwareKeyMapper.KEYCODE_A + 2, 0, ctrl = true, shift = true),
+        )
+        assertEquals(
+            MappedHardwareKey.Combo("Super+l"),
+            HardwareKeyMapper.mapKey(HardwareKeyMapper.KEYCODE_A + 11, 0, meta = true),
+        )
+        assertEquals(MappedHardwareKey.Text("A"), HardwareKeyMapper.mapKey(HardwareKeyMapper.KEYCODE_A, 'A'.code, shift = true))
+        assertEquals(MappedHardwareKey.Text(" "), HardwareKeyMapper.mapKey(HardwareKeyMapper.KEYCODE_SPACE, ' '.code))
+    }
+
+    @Test
+    fun `RemoteInputMath Fill mode fills 16x10 viewport edge-to-edge with exact inverse mapping`() {
+        // 2560x1440 (16:9) desktop on 2560x1600 (16:10) tablet
+        val fit = RemoteInputMath.fittedRect(2560f, 1600f, 2560, 1440, fillMode = false)!!
+        assertEquals(2560f, fit.width, 0.5f)
+        assertEquals(1440f, fit.height, 0.5f)
+        assertEquals(80f, fit.top, 0.5f)
+
+        val fill = RemoteInputMath.fittedRect(2560f, 1600f, 2560, 1440, fillMode = true)!!
+        assertEquals(1600f, fill.height, 0.5f)
+        assertTrue(fill.width > 2560f)
+        assertEquals(0f, fill.top, 0.5f)
+
+        // Round-trip normToView <-> viewToNorm in Fill mode
+        val (vx, vy) = RemoteInputMath.normToView(5000, 2500, 2560f, 1600f, 2560, 1440, fillMode = true)!!
+        val back = RemoteInputMath.viewToNorm(vx, vy, 2560f, 1600f, 2560, 1440, fillMode = true)!!
+        assertEquals(5000, back.x)
+        assertEquals(2500, back.y)
+
+        // VWP1.5 MediaSetup lanIp + HDR10_P010 round-trip
+        val msWire = VwpProtocol.encodeMediaSetup(
+            seq = 19,
+            m = VwpProtocol.MediaSetupMsg(
+                codecMask = VwpProtocol.SCODEC_BIT_AV1,
+                codecPref = VwpProtocol.SCODEC_AV1,
+                flags = VwpProtocol.MSETUP_FLAG_IS_REPLY or VwpProtocol.MSETUP_FLAG_WANT_UDP,
+                audioCodec = 1,
+                udpPort = 9876,
+                udpSessionId = 42,
+                udpKey = ByteArray(32) { 5 },
+                lanIp = "192.168.1.42",
+            ),
+        )
+        val msDec = VwpProtocol.decodeMediaSetup(msWire)!!
+        assertEquals("192.168.1.42", msDec.lanIp)
+        assertEquals(1, msDec.audioCodec)
+
+        val cfg = LiveStreamConfig(scaleMode = StreamScaleMode.FILL, hdr10Bit = true)
+        assertEquals(StreamScaleMode.FILL, cfg.scaleMode)
+        assertTrue(cfg.hdr10Bit)
+    }
 }

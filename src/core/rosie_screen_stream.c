@@ -192,6 +192,20 @@ void rosie_screen_stream_set_udp(RosieScreenStream *st, bool udp_mode) {
     if (st) st->udp_mode = udp_mode;
 }
 
+void rosie_screen_stream_set_10bit(RosieScreenStream *st, bool enable_10bit) {
+    if (!st) return;
+    if (st->hdr10_p010 != enable_10bit) {
+        st->hdr10_p010 = enable_10bit;
+        if (st->video_enc) {
+            const RosieVideoEncBackend *vbe = rosie_video_enc_backend();
+            if (vbe && vbe->set_10bit) {
+                (void)vbe->set_10bit(st->video_enc, enable_10bit);
+            }
+        }
+        st->force_keyframe = true;
+    }
+}
+
 void rosie_screen_stream_request_keyframe(RosieScreenStream *st) {
     if (st) st->force_keyframe = true;
 }
@@ -337,6 +351,7 @@ RosieScreenFrameResult rosie_screen_stream_process_gpu(RosieScreenStream   *st,
                                     (int32_t)(st->target_fps ? st->target_fps : 60u),
                                     br, st->video_impl, sizeof(st->video_impl));
         if (!st->video_enc) return ROSIE_SFRAME_ERROR;
+        if (st->hdr10_p010 && vbe->set_10bit) (void)vbe->set_10bit(st->video_enc, true);
         st->video_enc_w     = dw;
         st->video_enc_h     = dh;
         st->video_enc_codec = st->active_codec;
@@ -441,6 +456,7 @@ RosieScreenFrameResult rosie_screen_stream_process(RosieScreenStream *st,
                                             (int32_t)(st->target_fps ? st->target_fps : 60u),
                                             br, st->video_impl, sizeof(st->video_impl));
                 if (st->video_enc) {
+                    if (st->hdr10_p010 && vbe->set_10bit) (void)vbe->set_10bit(st->video_enc, true);
                     st->video_enc_w     = dw;
                     st->video_enc_h     = dh;
                     st->video_enc_codec = st->active_codec;

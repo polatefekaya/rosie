@@ -37,6 +37,7 @@
 struct RosieVideoEnc {
     VwpScreenCodec     codec_id;
     bool               use_vaapi;
+    bool               use_10bit;
     char               enc_name[32];
     int32_t            width;
     int32_t            height;
@@ -143,12 +144,16 @@ static bool try_open_encoder(RosieVideoEnc *e,
     AVCodecContext *ctx = avcodec_alloc_context3(codec);
     if (!ctx) return false;
 
-    ctx->width        = width;
-    ctx->height       = height;
-    ctx->time_base    = (AVRational){ 1, fps > 0 ? fps : 30 };
-    ctx->framerate    = (AVRational){ fps > 0 ? fps : 30, 1 };
-    ctx->gop_size     = 90;
-    ctx->max_b_frames = 0;
+    ctx->width           = width;
+    ctx->height          = height;
+    ctx->time_base       = (AVRational){ 1, fps > 0 ? fps : 60 };
+    ctx->framerate       = (AVRational){ fps > 0 ? fps : 60, 1 };
+    ctx->gop_size        = 600; /* 10s GOP avoids periodic IDR Wi-Fi spikes; on-demand IDR takes 2.2 ms! */
+    ctx->max_b_frames    = 0;
+    ctx->color_primaries = AVCOL_PRI_BT709;
+    ctx->color_trc       = AVCOL_TRC_BT709;
+    ctx->colorspace      = AVCOL_SPC_BT709;
+    ctx->color_range     = AVCOL_RANGE_MPEG;
     ctx->bit_rate     = is_vaapi ? 0 : (int64_t)bitrate_kbps * 1000LL;
     ctx->rc_max_rate  = is_vaapi ? 0 : (int64_t)bitrate_kbps * 1250LL;
     ctx->rc_buffer_size = is_vaapi ? 0 : (int)(bitrate_kbps * 500);
@@ -171,17 +176,44 @@ static bool try_open_encoder(RosieVideoEnc *e,
             avcodec_free_context(&ctx);
             return false;
         }
+        bool want_10 = e->use_10bit &&
+                       (strcmp(enc_name, "hevc_vaapi") == 0 || strcmp(enc_name, "av1_vaapi") == 0);
         AVHWFramesContext *fc = (AVHWFramesContext *)hw_frames->data;
         fc->format            = AV_PIX_FMT_VAAPI;
-        fc->sw_format         = AV_PIX_FMT_NV12;
+        fc->sw_format         = want_10 ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
         fc->width             = width;
         fc->height            = height;
         fc->initial_pool_size = 6;
         if (av_hwframe_ctx_init(hw_frames) < 0) {
-            av_buffer_unref(&hw_frames);
-            av_buffer_unref(&hw_dev);
-            avcodec_free_context(&ctx);
-            return false;
+            if (want_10) {
+                /* Driver rejected P010 -> fall back cleanly to 8-bit NV12 */
+                want_10       = false;
+                e->use_10bit  = false;
+                av_buffer_unref(&hw_frames);
+                hw_frames = av_hwframe_ctx_alloc(hw_dev);
+                if (!hw_frames) {
+                    av_buffer_unref(&hw_dev);
+                    avcodec_free_context(&ctx);
+                    return false;
+                }
+                fc = (AVHWFramesContext *)hw_frames->data;
+                fc->format            = AV_PIX_FMT_VAAPI;
+                fc->sw_format         = AV_PIX_FMT_NV12;
+                fc->width             = width;
+                fc->height            = height;
+                fc->initial_pool_size = 6;
+                if (av_hwframe_ctx_init(hw_frames) < 0) {
+                    av_buffer_unref(&hw_frames);
+                    av_buffer_unref(&hw_dev);
+                    avcodec_free_context(&ctx);
+                    return false;
+                }
+            } else {
+                av_buffer_unref(&hw_frames);
+                av_buffer_unref(&hw_dev);
+                avcodec_free_context(&ctx);
+                return false;
+            }
         }
         ctx->pix_fmt        = AV_PIX_FMT_VAAPI;
         ctx->hw_frames_ctx  = av_buffer_ref(hw_frames);
@@ -195,7 +227,7 @@ static bool try_open_encoder(RosieVideoEnc *e,
             (void)av_opt_set(ctx->priv_data, "profile", "constrained_baseline", 0);
             (void)av_opt_set_int(ctx->priv_data, "aud", 0, 0);
         } else if (strcmp(enc_name, "hevc_vaapi") == 0) {
-            (void)av_opt_set(ctx->priv_data, "profile", "main", 0);
+            (void)av_opt_set(ctx->priv_data, "profile", want_10 ? "main10" : "main", 0);
         } else if (strcmp(enc_name, "av1_vaapi") == 0) {
             (void)av_opt_set(ctx->priv_data, "profile", "main", 0);
         }
@@ -233,7 +265,9 @@ static bool try_open_encoder(RosieVideoEnc *e,
         return false;
     }
 
-    sw->format = is_vaapi || (ctx->pix_fmt == AV_PIX_FMT_NV12) ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+    sw->format = is_vaapi
+               ? (e->use_10bit ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12)
+               : ((ctx->pix_fmt == AV_PIX_FMT_NV12) ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P);
     sw->width  = width;
     sw->height = height;
     if (av_frame_get_buffer(sw, 32) < 0) {
@@ -605,8 +639,9 @@ static bool ensure_dmabuf_vpp(RosieVideoEnc *e, int32_t src_w, int32_t src_h, ui
         return false;
     }
 
-    char scl_args[128];
-    snprintf(scl_args, sizeof(scl_args), "w=%d:h=%d:format=nv12", e->width, e->height);
+    char scl_args[160];
+    snprintf(scl_args, sizeof(scl_args), "w=%d:h=%d:format=%s:out_color_matrix=bt709",
+             e->width, e->height, e->use_10bit ? "p010" : "nv12");
     AVFilterContext *scl_ctx = NULL;
     if (avfilter_graph_create_filter(&scl_ctx, f_scl, "vpp", scl_args, NULL, e->vpp_graph) < 0) {
         ff_release_dmabuf_vpp(e);
@@ -784,6 +819,30 @@ static bool ff_encode_gpu(RosieVideoEnc       *e,
 }
 #endif /* ROSIE_HAS_DMABUF_VAAPI */
 
+static bool ff_set_10bit(RosieVideoEnc *e, bool enable_10bit) {
+    if (!e || !e->ctx || !e->use_vaapi) return false;
+    bool target = enable_10bit && (e->codec_id == VWP_SCODEC_AV1 || e->codec_id == VWP_SCODEC_HEVC);
+    if (e->use_10bit == target) return e->use_10bit;
+    if (!e->enc_name[0]) return false;
+
+    char saved_name[32];
+    rosie_strlcpy(saved_name, e->enc_name, sizeof(saved_name));
+    int32_t sw = e->width, sh = e->height, sfps = e->fps, sbr = e->bitrate_kbps;
+    bool prev_10 = e->use_10bit;
+    e->use_10bit = target;
+    if (e->sws) {
+        sws_freeContext(e->sws);
+        e->sws = NULL;
+    }
+    ff_release_codec_only(e);
+    if (!try_open_encoder(e, saved_name, true, sw, sh, sfps, sbr)) {
+        e->use_10bit = prev_10;
+        (void)try_open_encoder(e, saved_name, true, sw, sh, sfps, sbr);
+        return false;
+    }
+    return e->use_10bit;
+}
+
 static const RosieVideoEncBackend k_ffmpeg_video_enc = {
     .name         = "ffmpeg-hw-video",
     .probe_codecs = ff_probe_codecs,
@@ -795,6 +854,7 @@ static const RosieVideoEncBackend k_ffmpeg_video_enc = {
     .encode_gpu   = NULL,
 #endif
     .set_bitrate  = ff_set_bitrate,
+    .set_10bit    = ff_set_10bit,
     .destroy      = ff_destroy,
 };
 

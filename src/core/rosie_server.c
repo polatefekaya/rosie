@@ -16,6 +16,9 @@
 #if defined(ROSIE_HAS_MTMD) || defined(ROSIE_HAS_LLAMA)
   #include "rosie_gemma_ctx.h"
 #endif
+#ifdef ROSIE_HAS_OPUS
+  #include <opus/opus.h>
+#endif
 
 #include <ctype.h>
 #include <math.h>
@@ -416,12 +419,18 @@ struct RosieServer {
     ServerJob         *job_tail;
     size_t             job_count;
 
-    /* Slice 4/5: Dedicated zero-idle live screen streaming, AEAD-UDP fast lane & fast-path input */
+    /* Slice 4/5/8B: Dedicated zero-idle live screen streaming, AEAD-UDP fast lane & 48kHz stereo Opus */
     RosieMutex         screen_mu;
     SrvEvent           screen_ev;
     atomic_int         screen_subs;
     atomic_int         audio_subs;
     uint32_t           audio_seq;
+    RosieMutex         audio_enc_mu;
+#ifdef ROSIE_HAS_OPUS
+    OpusEncoder       *desk_opus_enc;
+    float              desk_opus_ring[480 * 2]; /* 10 ms stereo @ 48 kHz accumulator */
+    size_t             desk_opus_fill;          /* frames currently buffered (0..479) */
+#endif
     uint8_t            video_codec_mask;
     RosieSocket        udp_fd;
     uint16_t           udp_port;
@@ -2667,10 +2676,12 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                 }
                 if (sc.op == (uint8_t)VWP_SCTRL_START || sc.op == (uint8_t)VWP_SCTRL_CONFIG) {
                     bool native_res = (sc.flags & VWP_SCTRL_FLAG_NATIVE_RES) != 0u;
+                    bool hdr10_p010 = (sc.flags & VWP_SCTRL_FLAG_HDR10_P010) != 0u;
                     bool auto_q     = (sc.flags & VWP_SCTRL_FLAG_AUTO_QUALITY) != 0u || sc.quality == 0u;
                     rosie_screen_stream_configure_ext(&cli->screen_stream, sc.max_dim, native_res,
                                                       sc.target_fps, sc.quality, auto_q,
                                                       sc.min_bitrate_kbps, sc.max_bitrate_kbps);
+                    rosie_screen_stream_set_10bit(&cli->screen_stream, hdr10_p010);
                     if (sc.op == (uint8_t)VWP_SCTRL_START) {
                         cli->screen_win_id = sc.win_id;
                         rosie_screen_stream_request_keyframe(&cli->screen_stream);
@@ -2763,7 +2774,11 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
             memset(&rep, 0, sizeof(rep));
             rep.codec_mask  = srv->video_codec_mask | VWP_SCODEC_BIT_JPEG;
             rep.codec_pref  = (uint8_t)chosen;
-            rep.audio_codec = 2u; /* 16 kHz mono PCM16 (640B/20ms) */
+#ifdef ROSIE_HAS_OPUS
+            rep.audio_codec = 1u; /* 48 kHz stereo 10 ms Opus (96 kbps, LBRR FEC) */
+#else
+            rep.audio_codec = 2u; /* 16 kHz mono PCM16 fallback */
+#endif
             rep.flags       = (uint8_t)(VWP_MSETUP_FLAG_IS_REPLY |
                                         (want_udp ? VWP_MSETUP_FLAG_WANT_UDP : 0u) |
                                         (want_audio ? VWP_MSETUP_FLAG_WANT_AUDIO : 0u));
@@ -2792,6 +2807,9 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                     rep.udp_port       = srv->udp_port;
                     rep.udp_session_id = cli->udp_session_id;
                     memcpy(rep.udp_key, cli->udp_key, sizeof(rep.udp_key));
+                    if (srv->local_ip[0] != '\0' && strcmp(srv->local_ip, "127.0.0.1") != 0) {
+                        rosie_strlcpy(rep.lan_ip, srv->local_ip, sizeof(rep.lan_ip));
+                    }
                 }
             } else {
                 cli->udp_peer_ready = false;
@@ -3236,10 +3254,21 @@ static void server_io_main(void *arg) {
 
 /* ---------- Slice 4: Zero-Idle On-Demand Live Screen Stream Thread ---------- */
 
+static void server_on_capture_frame_ready(void *ud) {
+    RosieServer *srv = (RosieServer *)ud;
+    if (srv && !atomic_load(&srv->stop_flag) && atomic_load(&srv->screen_subs) > 0) {
+        srv_event_signal(&srv->screen_ev);
+    }
+}
+
 static void server_screen_main(void *ud) {
     RosieServer *srv = (RosieServer *)ud;
     const RosieScreenCaptureBackend *cap = srv->hooks.screen_capture;
     if (!cap || !cap->capture_rgba) return;
+
+    if (cap->set_frame_notify) {
+        cap->set_frame_notify(cap->ctx, server_on_capture_frame_ready, srv);
+    }
 
     VwpBuf wire;
     vwp_buf_init(&wire, 65536u);
@@ -3397,7 +3426,8 @@ static void server_screen_main(void *ud) {
                 /* Step 2: Microsecond lock on srv->mu strictly to snapshot UDP peer & reserve FEC-aware seqs */
                 if ((res == ROSIE_SFRAME_KEYFRAME || res == ROSIE_SFRAME_DELTA) &&
                     srv->udp_fd != ROSIE_INVALID_SOCKET &&
-                    frame.data_len > 0u && frame.data_len <= 240000u) {
+                    frame.data_len > 0u &&
+                    frame.data_len <= ROSIE_UDP_VIDEO_MAX_FRAGS * ROSIE_UDP_VIDEO_MAX_CHUNK) {
                     uint32_t npkts = rosie_udp_video_packet_count(frame.data_len);
                     if (npkts > 0u) {
                         rosie_mutex_lock(&srv->mu);
@@ -3453,6 +3483,9 @@ static void server_screen_main(void *ud) {
         }
     }
 
+    if (cap->set_frame_notify) {
+        cap->set_frame_notify(cap->ctx, NULL, NULL);
+    }
     vwp_buf_clear(&wire);
 }
 
@@ -3550,6 +3583,7 @@ RosieServer *rosie_server_start(
     rosie_mutex_init(&srv->mu);
     rosie_mutex_init(&srv->job_mu);
     rosie_mutex_init(&srv->screen_mu);
+    rosie_mutex_init(&srv->audio_enc_mu);
     rosie_mutex_init(&srv->input_mu);
     srv_event_init(&srv->screen_ev);
     srv_event_init(&srv->input_ev);
@@ -3676,17 +3710,130 @@ void rosie_server_broadcast_agent_snap(RosieServer *srv, const VwpAgentSnapMsg *
     vwp_buf_clear(&frame);
 }
 
-void rosie_server_push_desktop_audio(RosieServer *srv, const float *pcm, size_t n_samples, int sample_rate) {
-    if (!srv || !pcm || n_samples == 0u || atomic_load(&srv->audio_subs) <= 0) return;
+static void server_broadcast_desktop_audio_pkt(RosieServer *srv, const VwpScreenAudioMsg *am_in) {
+    if (!srv || !am_in || !am_in->data || am_in->data_len == 0u) return;
+    VwpScreenAudioMsg am = *am_in;
 
-    /* Slice into 20 ms (320-sample) PCM16 packets (640 B -> fits cleanly in 1 UDP datagram!) */
+    typedef struct {
+        uint64_t     conn_id;
+        bool         use_udp;
+        RosieUdpAddr peer;
+        uint8_t      key[ROSIE_AES256_KEY_BYTES];
+        uint32_t     sid;
+        uint64_t     tx_seq;
+    } AudioSub;
+    AudioSub targets[ROSIE_SERVER_MAX_CLIENTS];
+    int n_targets = 0;
+
+    rosie_mutex_lock(&srv->mu);
+    rosie_mutex_lock(&srv->screen_mu);
+    am.audio_seq = ++srv->audio_seq;
+    for (int i = 0; i < ROSIE_SERVER_MAX_CLIENTS; i++) {
+        ServerClient *c = &srv->clients[i];
+        if (!c->in_use || c->state != CLI_STATE_READY || !c->screen_audio_active) continue;
+        AudioSub *t = &targets[n_targets++];
+        memset(t, 0, sizeof(*t));
+        t->conn_id = c->conn_id;
+        if (c->udp_peer_ready && srv->udp_fd != ROSIE_INVALID_SOCKET) {
+            t->use_udp = true;
+            t->peer    = c->udp_peer;
+            t->sid     = c->udp_session_id;
+            t->tx_seq  = c->udp_tx_seq++;
+            memcpy(t->key, c->udp_key, sizeof(t->key));
+        }
+    }
+    rosie_mutex_unlock(&srv->screen_mu);
+    rosie_mutex_unlock(&srv->mu);
+
+    VwpBuf wire;
+    bool wire_init = false;
+    for (int i = 0; i < n_targets; i++) {
+        bool sent = false;
+        if (targets[i].use_udp) {
+            sent = rosie_udp_send_audio(srv->udp_fd, &targets[i].peer, targets[i].key,
+                                        targets[i].sid, &targets[i].tx_seq, &am);
+            rosie_secure_zero(targets[i].key, sizeof(targets[i].key));
+        }
+        if (!sent) {
+            if (!wire_init) {
+                vwp_buf_init(&wire, (size_t)am.data_len + 48u);
+                wire_init = vwp_encode_screen_audio(&wire, am.audio_seq, &am);
+            }
+            if (wire_init) (void)client_send_vwp(srv, targets[i].conn_id, &wire);
+        }
+    }
+    if (wire_init) vwp_buf_clear(&wire);
+}
+
+void rosie_server_push_desktop_audio_ex(RosieServer *srv, const float *interleaved_pcm,
+                                        size_t n_frames, int sample_rate, int channels) {
+    if (!srv || !interleaved_pcm || n_frames == 0u || atomic_load(&srv->audio_subs) <= 0) return;
+    if (channels < 1) channels = 1;
+    if (channels > 2) channels = 2;
+
+#ifdef ROSIE_HAS_OPUS
+    /* Fast Hi-Fi path: 48 kHz stereo -> exact 10 ms (480-frame) RESTRICTED_LOWDELAY Opus @ 96 kbps! */
+    if (sample_rate == 48000 && channels == 2) {
+        size_t pos = 0u;
+        while (pos < n_frames) {
+            uint8_t opus_pkt[512];
+            int opus_len = 0;
+            rosie_mutex_lock(&srv->audio_enc_mu);
+            if (!srv->desk_opus_enc) {
+                int err = OPUS_OK;
+                OpusEncoder *enc = opus_encoder_create(48000, 2, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &err);
+                if (enc && err == OPUS_OK) {
+                    (void)opus_encoder_ctl(enc, OPUS_SET_BITRATE(96000));
+                    (void)opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(5));
+                    (void)opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
+                    (void)opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
+                    (void)opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(5));
+                    srv->desk_opus_enc = enc;
+                } else if (enc) {
+                    opus_encoder_destroy(enc);
+                }
+            }
+            size_t need = 480u - srv->desk_opus_fill;
+            size_t take = n_frames - pos;
+            if (take > need) take = need;
+            memcpy(srv->desk_opus_ring + srv->desk_opus_fill * 2u,
+                   interleaved_pcm + pos * 2u, take * 2u * sizeof(float));
+            srv->desk_opus_fill += take;
+            pos += take;
+            if (srv->desk_opus_fill == 480u) {
+                srv->desk_opus_fill = 0u;
+                if (srv->desk_opus_enc) {
+                    opus_len = opus_encode_float(srv->desk_opus_enc, srv->desk_opus_ring, 480,
+                                                 opus_pkt, (opus_int32)sizeof(opus_pkt));
+                }
+            }
+            rosie_mutex_unlock(&srv->audio_enc_mu);
+
+            if (opus_len > 0) {
+                VwpScreenAudioMsg am;
+                memset(&am, 0, sizeof(am));
+                am.sample_rate = 48000u;
+                am.channels    = 2u;
+                am.codec       = 1u; /* Opus */
+                am.data        = opus_pkt;
+                am.data_len    = (uint32_t)opus_len;
+                server_broadcast_desktop_audio_pkt(srv, &am);
+            }
+        }
+        return;
+    }
+#endif
+
+    /* Universal PCM16 fallback: slice into <= 640-byte packets so each fits in 1 UDP datagram. */
+    size_t max_chunk_frames = (channels == 2) ? 160u : 320u;
     size_t off = 0u;
-    while (off < n_samples) {
-        size_t chunk = n_samples - off;
-        if (chunk > 320u) chunk = 320u;
+    while (off < n_frames) {
+        size_t chunk = n_frames - off;
+        if (chunk > max_chunk_frames) chunk = max_chunk_frames;
+        size_t n_floats = chunk * (size_t)channels;
         uint8_t pcm16[640];
-        for (size_t i = 0u; i < chunk; i++) {
-            float s = pcm[off + i];
+        for (size_t i = 0u; i < n_floats; i++) {
+            float s = interleaved_pcm[off * (size_t)channels + i];
             if (s > 1.0f) s = 1.0f;
             if (s < -1.0f) s = -1.0f;
             int16_t v = (int16_t)(s * 32767.0f);
@@ -3698,61 +3845,16 @@ void rosie_server_push_desktop_audio(RosieServer *srv, const float *pcm, size_t 
         VwpScreenAudioMsg am;
         memset(&am, 0, sizeof(am));
         am.sample_rate = (uint16_t)(sample_rate > 0 ? sample_rate : 16000);
-        am.channels    = 1u;
+        am.channels    = (uint8_t)channels;
         am.codec       = 2u; /* PCM16 LE */
         am.data        = pcm16;
-        am.data_len    = (uint32_t)(chunk * 2u);
-
-        typedef struct {
-            uint64_t     conn_id;
-            bool         use_udp;
-            RosieUdpAddr peer;
-            uint8_t      key[ROSIE_AES256_KEY_BYTES];
-            uint32_t     sid;
-            uint64_t     tx_seq;
-        } AudioSub;
-        AudioSub targets[ROSIE_SERVER_MAX_CLIENTS];
-        int n_targets = 0;
-
-        rosie_mutex_lock(&srv->mu);
-        rosie_mutex_lock(&srv->screen_mu);
-        am.audio_seq = ++srv->audio_seq;
-        for (int i = 0; i < ROSIE_SERVER_MAX_CLIENTS; i++) {
-            ServerClient *c = &srv->clients[i];
-            if (!c->in_use || c->state != CLI_STATE_READY || !c->screen_audio_active) continue;
-            AudioSub *t = &targets[n_targets++];
-            memset(t, 0, sizeof(*t));
-            t->conn_id = c->conn_id;
-            if (c->udp_peer_ready && srv->udp_fd != ROSIE_INVALID_SOCKET) {
-                t->use_udp = true;
-                t->peer    = c->udp_peer;
-                t->sid     = c->udp_session_id;
-                t->tx_seq  = c->udp_tx_seq++;
-                memcpy(t->key, c->udp_key, sizeof(t->key));
-            }
-        }
-        rosie_mutex_unlock(&srv->screen_mu);
-        rosie_mutex_unlock(&srv->mu);
-
-        VwpBuf wire;
-        bool wire_init = false;
-        for (int i = 0; i < n_targets; i++) {
-            bool sent = false;
-            if (targets[i].use_udp) {
-                sent = rosie_udp_send_audio(srv->udp_fd, &targets[i].peer, targets[i].key,
-                                            targets[i].sid, &targets[i].tx_seq, &am);
-                rosie_secure_zero(targets[i].key, sizeof(targets[i].key));
-            }
-            if (!sent) {
-                if (!wire_init) {
-                    vwp_buf_init(&wire, 700u);
-                    wire_init = vwp_encode_screen_audio(&wire, am.audio_seq, &am);
-                }
-                if (wire_init) (void)client_send_vwp(srv, targets[i].conn_id, &wire);
-            }
-        }
-        if (wire_init) vwp_buf_clear(&wire);
+        am.data_len    = (uint32_t)(n_floats * 2u);
+        server_broadcast_desktop_audio_pkt(srv, &am);
     }
+}
+
+void rosie_server_push_desktop_audio(RosieServer *srv, const float *pcm, size_t n_samples, int sample_rate) {
+    rosie_server_push_desktop_audio_ex(srv, pcm, n_samples, sample_rate, 1);
 }
 
 void rosie_server_broadcast_chat_snap(RosieServer *srv, const VwpChatSnapMsg *snap) {
@@ -3823,6 +3925,13 @@ void rosie_server_stop(RosieServer *srv) {
     srv_event_destroy(&srv->input_ev);
     rosie_sock_close(srv->listen_fd);
     rosie_tls_server_ctx_destroy(srv->tls_ctx);
+#ifdef ROSIE_HAS_OPUS
+    if (srv->desk_opus_enc) {
+        opus_encoder_destroy(srv->desk_opus_enc);
+        srv->desk_opus_enc = NULL;
+    }
+#endif
+    rosie_mutex_destroy(&srv->audio_enc_mu);
     rosie_mutex_destroy(&srv->screen_mu);
     rosie_mutex_destroy(&srv->input_mu);
     rosie_mutex_destroy(&srv->job_mu);

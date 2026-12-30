@@ -1,18 +1,24 @@
 package dev.rosie.android.core
 
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Pure-Kotlin portable remote-desktop math, stream presets, and agent activity log
- * (ZERO Android imports — translates 1:1 to iOS SwiftUI!).
+ * Pure-Kotlin portable remote-desktop math, stream presets, hardware keyboard mapper,
+ * and agent activity log (ZERO Android imports — translates 1:1 to iOS SwiftUI!).
  */
 enum class StreamResCap(val label: String, val maxDim: Int) {
     NATIVE("Native", 0),
     QHD("1440p", 2560),
     FHD("1080p", 1920),
     HD("720p", 1280),
+}
+
+enum class StreamScaleMode(val label: String) {
+    FIT("Fit"),
+    FILL("Fill"),
 }
 
 /**
@@ -25,6 +31,8 @@ data class LiveStreamConfig(
     val autoBitrate: Boolean = true,
     val minBitrateMbps: Float = 3.0f,
     val maxBitrateMbps: Float = 14.0f,
+    val scaleMode: StreamScaleMode = StreamScaleMode.FIT,
+    val hdr10Bit: Boolean = false,
 ) {
     fun normalized(): LiveStreamConfig {
         val fps = targetFps.coerceIn(15, 120)
@@ -56,13 +64,6 @@ enum class ScreenPreset(
     SHARP("Sharp", 2560, 45, 86, false),
 }
 
-/**
- * Portable two-step immersive overlay state machine for full-screen Live Desktop (Option A):
- *  - `HIDDEN`       : 100% pure edge-to-edge desktop; zero chrome, zero accidental taps.
- *  - `TRIGGER_PILL` : Revealed by a deliberate 3-finger tap OR System Back gesture; shows top nav
- *                     bar + floating "Controls" button so a single tap expands the full shadowed deck.
- *  - `FULL_PANEL`   : Full shadowed scrim overlay displaying all tool rows & shortcut keys cleanly.
- */
 enum class LiveOverlayStage {
     HIDDEN,
     TRIGGER_PILL,
@@ -82,12 +83,6 @@ object LiveOverlayMachine {
 
     fun onDismissScrim(): LiveOverlayStage = LiveOverlayStage.HIDDEN
 
-    /**
-     * System Back gesture safety net on full-screen Live Desktop:
-     *  - `HIDDEN` -> reveals `TRIGGER_PILL` (returns `Pair(TRIGGER_PILL, false)` = consume Back)
-     *  - `FULL_PANEL` -> collapses to `HIDDEN` (consume Back)
-     *  - `TRIGGER_PILL` -> allows navigating back out of Desktop Control (`true`)
-     */
     fun onSystemBack(current: LiveOverlayStage): Pair<LiveOverlayStage, Boolean> = when (current) {
         LiveOverlayStage.HIDDEN -> LiveOverlayStage.TRIGGER_PILL to false
         LiveOverlayStage.FULL_PANEL -> LiveOverlayStage.HIDDEN to false
@@ -130,11 +125,111 @@ data class AgentStepEntry(
     val timestampMs: Long,
 )
 
+/**
+ * Pure-Kotlin Bluetooth/USB Hardware Keyboard mapper (Android `KeyEvent.KEYCODE_*` -> VWP X11 key
+ * combos & UTF-8 typing). Zero Android SDK imports so it runs in JVM unit tests and ports 1:1!
+ */
+sealed class MappedHardwareKey {
+    data class Combo(val combo: String) : MappedHardwareKey()
+    data class Text(val utf8: String) : MappedHardwareKey()
+}
+
+object HardwareKeyMapper {
+    // Canonical Android KeyEvent constants (kept numeric to remain 100% pure-Kotlin/JVM)
+    const val KEYCODE_ENTER = 66
+    const val KEYCODE_NUMPAD_ENTER = 160
+    const val KEYCODE_DEL = 67
+    const val KEYCODE_FORWARD_DEL = 112
+    const val KEYCODE_TAB = 61
+    const val KEYCODE_ESCAPE = 111
+    const val KEYCODE_SPACE = 62
+    const val KEYCODE_DPAD_UP = 19
+    const val KEYCODE_DPAD_DOWN = 20
+    const val KEYCODE_DPAD_LEFT = 21
+    const val KEYCODE_DPAD_RIGHT = 22
+    const val KEYCODE_MOVE_HOME = 122
+    const val KEYCODE_MOVE_END = 123
+    const val KEYCODE_PAGE_UP = 92
+    const val KEYCODE_PAGE_DOWN = 93
+    const val KEYCODE_INSERT = 124
+    const val KEYCODE_F1 = 131
+    const val KEYCODE_F12 = 142
+    const val KEYCODE_A = 29
+    const val KEYCODE_Z = 54
+    const val KEYCODE_0 = 7
+    const val KEYCODE_9 = 16
+
+    fun mapKey(
+        keyCode: Int,
+        unicodeChar: Int,
+        ctrl: Boolean = false,
+        alt: Boolean = false,
+        shift: Boolean = false,
+        meta: Boolean = false,
+    ): MappedHardwareKey? {
+        val special = when (keyCode) {
+            KEYCODE_ENTER, KEYCODE_NUMPAD_ENTER -> "Return"
+            KEYCODE_DEL -> "BackSpace"
+            KEYCODE_FORWARD_DEL -> "Delete"
+            KEYCODE_TAB -> "Tab"
+            KEYCODE_ESCAPE -> "Escape"
+            KEYCODE_DPAD_UP -> "Up"
+            KEYCODE_DPAD_DOWN -> "Down"
+            KEYCODE_DPAD_LEFT -> "Left"
+            KEYCODE_DPAD_RIGHT -> "Right"
+            KEYCODE_MOVE_HOME -> "Home"
+            KEYCODE_MOVE_END -> "End"
+            KEYCODE_PAGE_UP -> "Page_Up"
+            KEYCODE_PAGE_DOWN -> "Page_Down"
+            KEYCODE_INSERT -> "Insert"
+            in KEYCODE_F1..KEYCODE_F12 -> "F${keyCode - KEYCODE_F1 + 1}"
+            else -> null
+        }
+
+        if (special != null) {
+            return MappedHardwareKey.Combo(prefixModifiers(special, ctrl, alt, shift, meta))
+        }
+
+        if (ctrl || alt || meta) {
+            val baseKey = when (keyCode) {
+                KEYCODE_SPACE -> "space"
+                in KEYCODE_A..KEYCODE_Z -> ('a' + (keyCode - KEYCODE_A)).toString()
+                in KEYCODE_0..KEYCODE_9 -> ('0' + (keyCode - KEYCODE_0)).toString()
+                else -> if (unicodeChar in 33..126) unicodeChar.toChar().lowercaseChar().toString() else null
+            } ?: return null
+            return MappedHardwareKey.Combo(prefixModifiers(baseKey, ctrl, alt, shift, meta))
+        }
+
+        if (keyCode == KEYCODE_SPACE) return MappedHardwareKey.Text(" ")
+        if (unicodeChar >= 32 && unicodeChar != 127) {
+            return MappedHardwareKey.Text(String(Character.toChars(unicodeChar)))
+        }
+        return null
+    }
+
+    private fun prefixModifiers(
+        key: String,
+        ctrl: Boolean,
+        alt: Boolean,
+        shift: Boolean,
+        meta: Boolean,
+    ): String {
+        val sb = StringBuilder()
+        if (ctrl) sb.append("Ctrl+")
+        if (alt) sb.append("Alt+")
+        if (meta) sb.append("Super+")
+        if (shift) sb.append("Shift+")
+        sb.append(key)
+        return sb.toString()
+    }
+}
+
 object RemoteInputMath {
 
     /**
-     * Compute the exact aspect-fit rectangle of a `streamW x streamH` video inside
-     * a `viewW x viewH` viewport, accounting for local pinch `zoom >= 1f` and `panX/panY`.
+     * Compute the exact aspect-fit (`fillMode = false`) or edge-to-edge fill (`fillMode = true`)
+     * rectangle of a `streamW x streamH` video inside a `viewW x viewH` viewport, accounting for
+     * local pinch `zoom >= 1f` and `panX/panY`.
      */
     fun fittedRect(
         viewW: Float,
@@ -144,10 +239,13 @@ object RemoteInputMath {
         zoom: Float = 1f,
         panX: Float = 0f,
         panY: Float = 0f,
+        fillMode: Boolean = false,
     ): FittedRect? {
         if (viewW <= 1f || viewH <= 1f || streamW <= 0 || streamH <= 0) return null
         val z = zoom.coerceIn(1f, 4f)
-        val scale = min(viewW / streamW.toFloat(), viewH / streamH.toFloat()) * z
+        val sx = viewW / streamW.toFloat()
+        val sy = viewH / streamH.toFloat()
+        val scale = (if (fillMode) max(sx, sy) else min(sx, sy)) * z
         val rw = streamW * scale
         val rh = streamH * scale
         val cx = viewW * 0.5f + panX
@@ -160,9 +258,6 @@ object RemoteInputMath {
         )
     }
 
-    /**
-     * Clamp pan offset so zoomed content never drifts completely off-screen.
-     */
     fun clampPan(
         panX: Float,
         panY: Float,
@@ -171,19 +266,15 @@ object RemoteInputMath {
         streamW: Int,
         streamH: Int,
         zoom: Float,
+        fillMode: Boolean = false,
     ): Pair<Float, Float> {
-        val base = fittedRect(viewW, viewH, streamW, streamH, zoom = zoom, panX = 0f, panY = 0f)
+        val base = fittedRect(viewW, viewH, streamW, streamH, zoom = zoom, panX = 0f, panY = 0f, fillMode = fillMode)
             ?: return Pair(0f, 0f)
         val maxX = ((base.width - viewW) * 0.5f).coerceAtLeast(0f)
         val maxY = ((base.height - viewH) * 0.5f).coerceAtLeast(0f)
         return Pair(panX.coerceIn(-maxX, maxX), panY.coerceIn(-maxY, maxY))
     }
 
-    /**
-     * Inverse-map a viewport touch `(touchX, touchY)` to `0..10000` normalized desktop coordinates.
-     * Returns `null` if the touch falls outside the active video rect (letterbox margins) unless
-     * `clampToEdges = true`.
-     */
     fun viewToNorm(
         touchX: Float,
         touchY: Float,
@@ -195,8 +286,9 @@ object RemoteInputMath {
         panX: Float = 0f,
         panY: Float = 0f,
         clampToEdges: Boolean = false,
+        fillMode: Boolean = false,
     ): NormPoint? {
-        val rect = fittedRect(viewW, viewH, streamW, streamH, zoom, panX, panY) ?: return null
+        val rect = fittedRect(viewW, viewH, streamW, streamH, zoom, panX, panY, fillMode) ?: return null
         if (rect.width <= 1f || rect.height <= 1f) return null
         val u = (touchX - rect.left) / rect.width
         val v = (touchY - rect.top) / rect.height
@@ -206,9 +298,6 @@ object RemoteInputMath {
         return NormPoint(xn, yn)
     }
 
-    /**
-     * Map `0..10000` normalized desktop coordinates back into viewport pixels (for cursor / ripple overlay).
-     */
     fun normToView(
         xNorm: Int,
         yNorm: Int,
@@ -219,17 +308,14 @@ object RemoteInputMath {
         zoom: Float = 1f,
         panX: Float = 0f,
         panY: Float = 0f,
+        fillMode: Boolean = false,
     ): Pair<Float, Float>? {
-        val rect = fittedRect(viewW, viewH, streamW, streamH, zoom, panX, panY) ?: return null
+        val rect = fittedRect(viewW, viewH, streamW, streamH, zoom, panX, panY, fillMode) ?: return null
         val u = xNorm.coerceIn(0, 10000) / 10000f
         val v = yNorm.coerceIn(0, 10000) / 10000f
         return Pair(rect.left + u * rect.width, rect.top + v * rect.height)
     }
 
-    /**
-     * Laptop-style relative trackpad cursor glide with subtle velocity acceleration so tiny
-     * 1-pixel targets are easy to hit while fast swipes cross the whole monitor effortlessly.
-     */
     fun trackpadStep(
         curXNorm: Int,
         curYNorm: Int,
@@ -247,9 +333,6 @@ object RemoteInputMath {
         return NormPoint(nx, ny)
     }
 
-    /**
-     * Append a deduplicated agent telemetry entry into a bounded ring (most recent last).
-     */
     fun appendStepLog(
         existing: List<AgentStepEntry>,
         state: Int,

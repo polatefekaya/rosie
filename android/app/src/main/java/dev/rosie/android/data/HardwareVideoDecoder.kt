@@ -4,23 +4,24 @@ import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
 import android.os.SystemClock
 import android.view.Surface
 import dev.rosie.android.net.VwpProtocol
+import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Zero-copy hardware video decoder (`AV1`, `HEVC/H.265`, `AVC/H.264`) backed by Android's
- * built-in `MediaCodec` rendering directly to a GPU `TextureView`/`Surface` with ZERO CPU
- * pixel readback and ZERO external libraries.
- *
- * Automatically probes and prefers dedicated `.lowlatency` hardware decoders (e.g.
- * `c2.mtk.av1.decoder.lowlatency`, `c2.mtk.hevc.decoder.lowlatency`, `c2.mtk.avc.decoder.lowlatency`).
+ * Zero-copy async hardware video decoder (`AV1`, `HEVC/H.265`, `AVC/H.264`, 8-bit & 10-bit P010)
+ * backed by Android's built-in `MediaCodec.Callback` rendering directly to a GPU `SurfaceView`
+ * with `Surface.setFrameRate(..., FIXED_SOURCE)` for true 120/144 Hz display sync and ZERO
+ * blocking polls on the input queue!
  */
 data class HwVideoTelemetry(
     val generation: Long,
@@ -80,24 +81,33 @@ class HardwareVideoDecoder(
     private val onAck: (frameSeq: Int, decodeUs: Int, requestIdr: Boolean) -> Unit,
     private val onFatalCodecFallback: (failedCodec: Int) -> Unit = {},
 ) {
-    private val executor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "rosie-hw-vdec").apply { isDaemon = true }
+    private val handlerThread = HandlerThread("rosie-hw-vdec", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply {
+        isDaemon = true
+        start()
     }
+    private val handler = Handler(handlerThread.looper)
+
     private val listeners = CopyOnWriteArrayList<(HwVideoTelemetry?) -> Unit>()
     private val latest = AtomicReference<HwVideoTelemetry?>(null)
     private val active = AtomicBoolean(false)
     private val genCounter = AtomicLong(0L)
-    private val pendingFrames = AtomicInteger(0)
+    private val queuedInputFrames = AtomicInteger(0)
 
-    // Owned exclusively by `executor` thread
+    // Owned exclusively by `handlerThread`
     private var codec: MediaCodec? = null
+    private var codecEpoch: Long = 0L
     private var surface: Surface? = null
+    private var targetFps: Float = 60f
     private var activeWireCodec: Int = 0
     private var configuredW: Int = 0
     private var configuredH: Int = 0
     private val continuity = VideoContinuityGate()
     private var lastIdrRequestMs: Long = 0L
     private var consecutiveErrors: Int = 0
+
+    // Async MediaCodec queues (confined to `handlerThread`)
+    private val availInputs = ArrayDeque<Int>(8)
+    private val pendingFrames = ArrayDeque<VwpProtocol.ScreenFrameMsg>(4)
 
     // Rolling 1-second FPS & bitrate telemetry
     private var windowStartMs: Long = 0L
@@ -117,10 +127,18 @@ class HardwareVideoDecoder(
         listeners.remove(l)
     }
 
+    fun setTargetFps(fps: Int) {
+        val clamped = fps.coerceIn(15, 144).toFloat()
+        handler.post {
+            targetFps = clamped
+            applySurfaceFrameRateOnWorker(surface, clamped)
+        }
+    }
+
     fun setActive(enabled: Boolean) {
         active.set(enabled)
         if (!enabled) {
-            executor.execute {
+            handler.post {
                 releaseCodecOnWorker()
                 resetStatsOnWorker()
                 latest.set(null)
@@ -130,14 +148,15 @@ class HardwareVideoDecoder(
     }
 
     fun attachSurface(newSurface: Surface?) {
-        executor.execute {
-            if (surface === newSurface) return@execute
+        handler.post {
+            if (surface === newSurface) return@post
             surface = newSurface
             val cur = codec
             if (newSurface == null || !newSurface.isValid) {
                 releaseCodecOnWorker()
-                return@execute
+                return@post
             }
+            applySurfaceFrameRateOnWorker(newSurface, targetFps)
             if (cur != null) {
                 try {
                     cur.setOutputSurface(newSurface)
@@ -155,7 +174,7 @@ class HardwareVideoDecoder(
 
     fun notifyPacketLoss(droppedSeq: Int) {
         if (!active.get()) return
-        executor.execute {
+        handler.post {
             continuity.markPacketLoss()
             requestIdrThrottled(droppedSeq)
         }
@@ -170,29 +189,24 @@ class HardwareVideoDecoder(
         ) {
             return
         }
-        // Keep decoder queue strictly shallow (<= 3 frames) so VPU stalls never build latency lag!
-        if (!msg.isKeyframe && pendingFrames.get() >= 3) {
-            continuity.markPacketLoss()
-            requestIdrThrottled(msg.frameSeq)
+        if (!msg.isKeyframe && queuedInputFrames.get() >= 3) {
+            notifyPacketLoss(msg.frameSeq)
             return
         }
-        pendingFrames.incrementAndGet()
-        executor.execute {
+        queuedInputFrames.incrementAndGet()
+        handler.post {
             try {
-                if (!active.get()) return@execute
-                decodeFrameOnWorker(msg)
+                if (!active.get()) return@post
+                enqueueFrameOnWorker(msg)
             } finally {
-                pendingFrames.decrementAndGet()
+                queuedInputFrames.decrementAndGet()
             }
         }
     }
 
-    private fun decodeFrameOnWorker(msg: VwpProtocol.ScreenFrameMsg) {
+    private fun enqueueFrameOnWorker(msg: VwpProtocol.ScreenFrameMsg) {
         val outSurface = surface
-        if (outSurface == null || !outSurface.isValid) {
-            // Surface not mounted yet — wait for TextureView attachment
-            return
-        }
+        if (outSurface == null || !outSurface.isValid) return
 
         val needReconfig = codec == null ||
             activeWireCodec != msg.codec ||
@@ -217,17 +231,31 @@ class HardwareVideoDecoder(
             continuity.reset()
         }
 
-        // Strict reference-chain continuity gate: NEVER feed a P-frame after a dropped predecessor!
         if (!continuity.shouldDecode(msg.frameSeq, msg.isKeyframe)) {
             requestIdrThrottled(msg.frameSeq)
             return
         }
 
+        if (msg.isKeyframe) {
+            // Keyframe supersedes any stale pending delta frames immediately
+            pendingFrames.clear()
+        } else if (pendingFrames.size >= 3) {
+            pendingFrames.clear()
+            continuity.markPacketLoss()
+            requestIdrThrottled(msg.frameSeq)
+            return
+        }
+        pendingFrames.addLast(msg)
+        pumpInputsOnWorker()
+    }
+
+    private fun pumpInputsOnWorker() {
         val mc = codec ?: return
-        val t0 = SystemClock.elapsedRealtimeNanos()
-        try {
-            val inIdx = mc.dequeueInputBuffer(8_000L)
-            if (inIdx >= 0) {
+        while (availInputs.isNotEmpty() && pendingFrames.isNotEmpty()) {
+            val inIdx = availInputs.removeFirst()
+            val msg = pendingFrames.removeFirst()
+            val t0 = SystemClock.elapsedRealtimeNanos()
+            try {
                 val buf = mc.getInputBuffer(inIdx)
                 if (buf != null && buf.capacity() >= msg.data.size) {
                     buf.clear()
@@ -238,78 +266,81 @@ class HardwareVideoDecoder(
                 } else {
                     mc.queueInputBuffer(inIdx, 0, 0, 0L, 0)
                 }
-            }
-
-            // Immediately drain any ready output frames directly to the Hardware Composer Surface
-            val info = MediaCodec.BufferInfo()
-            var rendered = 0
-            var waitUs = 4_000L
-            for (attempt in 0 until 6) {
-                val outIdx = mc.dequeueOutputBuffer(info, waitUs)
-                waitUs = 0L
-                if (outIdx >= 0) {
-                    mc.releaseOutputBuffer(outIdx, true)
-                    rendered++
-                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    continue
+                consecutiveErrors = 0
+                val decUs = ((SystemClock.elapsedRealtimeNanos() - t0) / 1000L).toInt().coerceAtLeast(1)
+                onAck(msg.frameSeq, decUs, false)
+                recordTelemetryOnWorker(msg, decUs)
+            } catch (_: Throwable) {
+                releaseCodecOnWorker()
+                continuity.reset()
+                consecutiveErrors++
+                if (consecutiveErrors >= 3) {
+                    onFatalCodecFallback(msg.codec)
                 } else {
-                    break
+                    requestIdrThrottled(msg.frameSeq)
                 }
+                return
             }
+        }
+    }
 
-            consecutiveErrors = 0
-            val decUs = ((SystemClock.elapsedRealtimeNanos() - t0) / 1000L).toInt().coerceAtLeast(1)
-            onAck(msg.frameSeq, decUs, false)
+    private fun recordTelemetryOnWorker(msg: VwpProtocol.ScreenFrameMsg, decUs: Int) {
+        val nowMs = SystemClock.uptimeMillis()
+        if (windowStartMs == 0L) windowStartMs = nowMs
+        windowFrames++
+        windowBytes += msg.data.size.toLong()
+        val elapsed = nowMs - windowStartMs
+        if (elapsed >= 700L) {
+            val sec = elapsed / 1000f
+            val instFps = windowFrames / sec
+            val instKbps = (windowBytes / 1024f) / sec
+            smoothFps = if (smoothFps <= 0.1f) instFps else smoothFps * 0.45f + instFps * 0.55f
+            smoothKbPerSec = if (smoothKbPerSec <= 0.1f) instKbps else smoothKbPerSec * 0.45f + instKbps * 0.55f
+            windowStartMs = nowMs
+            windowFrames = 0
+            windowBytes = 0L
+        }
 
-            val nowMs = SystemClock.uptimeMillis()
-            if (windowStartMs == 0L) windowStartMs = nowMs
-            windowFrames++
-            windowBytes += msg.data.size.toLong()
-            val elapsed = nowMs - windowStartMs
-            if (elapsed >= 700L) {
-                val sec = elapsed / 1000f
-                val instFps = windowFrames / sec
-                val instKbps = (windowBytes / 1024f) / sec
-                smoothFps = if (smoothFps <= 0.1f) instFps else smoothFps * 0.45f + instFps * 0.55f
-                smoothKbPerSec = if (smoothKbPerSec <= 0.1f) instKbps else smoothKbPerSec * 0.45f + instKbps * 0.55f
-                windowStartMs = nowMs
-                windowFrames = 0
-                windowBytes = 0L
+        val snap = HwVideoTelemetry(
+            generation = genCounter.incrementAndGet(),
+            codec = msg.codec,
+            streamW = msg.streamW,
+            streamH = msg.streamH,
+            srcW = msg.srcW,
+            srcH = msg.srcH,
+            hasCursor = msg.hasCursor,
+            cursorXNorm = msg.cursorX,
+            cursorYNorm = msg.cursorY,
+            fps = smoothFps,
+            encodeMs = msg.encodeUs / 1000f,
+            decodeMs = decUs / 1000f,
+            kbPerSec = smoothKbPerSec,
+            isKeyframe = msg.isKeyframe,
+        )
+        latest.set(snap)
+        for (l in listeners) l(snap)
+    }
+
+    private fun applySurfaceFrameRateOnWorker(s: Surface?, fps: Float) {
+        if (s == null || !s.isValid) return
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                s.setFrameRate(
+                    fps,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                )
+            } else if (Build.VERSION.SDK_INT >= 30) {
+                s.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
             }
-
-            val snap = HwVideoTelemetry(
-                generation = genCounter.incrementAndGet(),
-                codec = msg.codec,
-                streamW = msg.streamW,
-                streamH = msg.streamH,
-                srcW = msg.srcW,
-                srcH = msg.srcH,
-                hasCursor = msg.hasCursor,
-                cursorXNorm = msg.cursorX,
-                cursorYNorm = msg.cursorY,
-                fps = smoothFps,
-                encodeMs = msg.encodeUs / 1000f,
-                decodeMs = decUs / 1000f,
-                kbPerSec = smoothKbPerSec,
-                isKeyframe = msg.isKeyframe,
-            )
-            latest.set(snap)
-            for (l in listeners) l(snap)
         } catch (_: Throwable) {
-            releaseCodecOnWorker()
-            continuity.reset()
-            consecutiveErrors++
-            if (consecutiveErrors >= 3) {
-                onFatalCodecFallback(msg.codec)
-            } else {
-                requestIdrThrottled(msg.frameSeq)
-            }
         }
     }
 
     private fun configureCodecOnWorker(wireCodec: Int, w: Int, h: Int, outSurface: Surface): Boolean {
         val mime = mimeForWireCodec(wireCodec) ?: return false
         val decoderName = findPreferredHardwareDecoder(mime)
+        val epoch = ++codecEpoch
         return try {
             val mc = if (decoderName != null) {
                 MediaCodec.createByCodecName(decoderName)
@@ -320,19 +351,58 @@ class HardwareVideoDecoder(
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
                 if (Build.VERSION.SDK_INT >= 23) {
-                    // Clock mobile VPU up to minimum decode latency (prevents 30Hz power-save lag!)
                     setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
                 }
                 if (Build.VERSION.SDK_INT >= 30) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
             }
+            mc.setCallback(
+                object : MediaCodec.Callback() {
+                    override fun onInputBufferAvailable(c: MediaCodec, index: Int) {
+                        if (epoch != codecEpoch || codec !== c) return
+                        availInputs.addLast(index)
+                        pumpInputsOnWorker()
+                    }
+
+                    override fun onOutputBufferAvailable(
+                        c: MediaCodec,
+                        index: Int,
+                        info: MediaCodec.BufferInfo,
+                    ) {
+                        if (epoch != codecEpoch || codec !== c) return
+                        try {
+                            // Zero-wait immediate Hardware Composer render!
+                            c.releaseOutputBuffer(index, true)
+                        } catch (_: Throwable) {
+                        }
+                    }
+
+                    override fun onError(c: MediaCodec, e: MediaCodec.CodecException) {
+                        if (epoch != codecEpoch || codec !== c) return
+                        releaseCodecOnWorker()
+                        continuity.reset()
+                        consecutiveErrors++
+                        if (consecutiveErrors >= 3) {
+                            onFatalCodecFallback(wireCodec)
+                        } else {
+                            requestIdrThrottled(0)
+                        }
+                    }
+
+                    override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) = Unit
+                },
+                handler,
+            )
+            applySurfaceFrameRateOnWorker(outSurface, targetFps)
             mc.configure(fmt, outSurface, null, 0)
             mc.start()
             codec = mc
             activeWireCodec = wireCodec
             configuredW = w
             configuredH = h
+            availInputs.clear()
+            pendingFrames.clear()
             true
         } catch (_: Throwable) {
             false
@@ -341,28 +411,25 @@ class HardwareVideoDecoder(
 
     private fun requestIdrThrottled(seq: Int) {
         val now = SystemClock.uptimeMillis()
-        if (now - lastIdrRequestMs >= 250L) {
+        if (now - lastIdrRequestMs >= 220L) {
             lastIdrRequestMs = now
             onAck(seq, 0, true)
         }
     }
 
     private fun releaseCodecOnWorker() {
+        codecEpoch++
         val mc = codec
         codec = null
         activeWireCodec = 0
         configuredW = 0
         configuredH = 0
+        availInputs.clear()
+        pendingFrames.clear()
         continuity.reset()
         if (mc != null) {
-            try {
-                mc.stop()
-            } catch (_: Throwable) {
-            }
-            try {
-                mc.release()
-            } catch (_: Throwable) {
-            }
+            try { mc.stop() } catch (_: Throwable) {}
+            try { mc.release() } catch (_: Throwable) {}
         }
     }
 
@@ -377,12 +444,12 @@ class HardwareVideoDecoder(
 
     fun close() {
         active.set(false)
-        executor.execute {
+        handler.post {
             releaseCodecOnWorker()
             surface = null
             resetStatsOnWorker()
+            handlerThread.quitSafely()
         }
-        executor.shutdown()
     }
 
     companion object {
@@ -393,10 +460,6 @@ class HardwareVideoDecoder(
             else -> null
         }
 
-        /**
-         * Probes device `MediaCodecList` for true hardware-accelerated decoders, strongly
-         * preferring `.lowlatency` decoders (`c2.mtk.av1.decoder.lowlatency`, etc.).
-         */
         fun findPreferredHardwareDecoder(mime: String): String? {
             return try {
                 val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
@@ -422,9 +485,6 @@ class HardwareVideoDecoder(
             }
         }
 
-        /**
-         * Returns the client's supported `VWP_SCODEC_BIT_*` bitmask for `VWP_MSG_MEDIA_SETUP`.
-         */
         fun probeHardwareCodecMask(): Int {
             var mask = VwpProtocol.SCODEC_BIT_JPEG
             if (findPreferredHardwareDecoder(MediaFormat.MIMETYPE_VIDEO_AVC) != null) {

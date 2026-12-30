@@ -21,6 +21,7 @@ static const RosieLoopbackBackend kNoneLoopback = {
     .start              = none_start,
     .stop               = none_stop,
     .detect_active_call = none_detect_call,
+    .start_hifi         = NULL,
 };
 
 const RosieLoopbackBackend *rosie_loopback_backend(void) {

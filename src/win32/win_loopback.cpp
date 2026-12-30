@@ -30,6 +30,9 @@ static const IID k_IID_IAudioCaptureClient_L =
 
 struct RosieLoopbackStream {
     RosieLoopbackSampleCb cb;
+    RosieLoopbackHiFiCb   hifi_cb;
+    int                   out_rate;
+    int                   out_ch;
     void                 *userdata;
     std::atomic<bool>     stop_flag;
     HANDLE                thread;
@@ -59,9 +62,11 @@ static DWORD WINAPI wasapi_loopback_thread(LPVOID param) {
 
             const int src_rate = wfx->nSamplesPerSec > 0 ? static_cast<int>(wfx->nSamplesPerSec) : 48000;
             const int src_ch   = wfx->nChannels > 0 ? static_cast<int>(wfx->nChannels) : 2;
+            const int dst_rate = s->out_rate > 0 ? s->out_rate : ROSIE_LOOPBACK_SAMPLE_RATE;
+            const int dst_ch   = (s->out_ch == 2) ? 2 : 1;
             const bool is_f32  = (wfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) ||
                                  (wfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wfx->wBitsPerSample == 32);
-            const double step  = static_cast<double>(src_rate) / static_cast<double>(ROSIE_LOOPBACK_SAMPLE_RATE);
+            const double step  = static_cast<double>(src_rate) / static_cast<double>(dst_rate);
             double phase       = 0.0;
             float  out_buf[1024];
 
@@ -69,7 +74,7 @@ static DWORD WINAPI wasapi_loopback_thread(LPVOID param) {
                 UINT32 pkt_len = 0u;
                 if (FAILED(cap->GetNextPacketSize(&pkt_len))) break;
                 if (pkt_len == 0u) {
-                    Sleep(5);
+                    Sleep(4);
                     continue;
                 }
                 while (pkt_len > 0u && !s->stop_flag.load()) {
@@ -80,30 +85,53 @@ static DWORD WINAPI wasapi_loopback_thread(LPVOID param) {
 
                     bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
                     size_t out_n = 0u;
+                    const size_t max_frames = (sizeof(out_buf) / sizeof(out_buf[0])) / static_cast<size_t>(dst_ch);
                     while (phase < static_cast<double>(n_frames)) {
                         UINT32 idx = static_cast<UINT32>(phase);
-                        float mono = 0.0f;
-                        if (!silent) {
-                            if (is_f32) {
-                                const float *fp = reinterpret_cast<const float *>(data) + idx * static_cast<UINT32>(src_ch);
-                                for (int c = 0; c < src_ch; c++) mono += fp[c];
-                                mono /= static_cast<float>(src_ch);
-                            } else if (wfx->wBitsPerSample == 16) {
-                                const int16_t *sp = reinterpret_cast<const int16_t *>(data) + idx * static_cast<UINT32>(src_ch);
-                                for (int c = 0; c < src_ch; c++) mono += static_cast<float>(sp[c]) / 32768.0f;
-                                mono /= static_cast<float>(src_ch);
+                        if (dst_ch == 2) {
+                            float l = 0.0f, r = 0.0f;
+                            if (!silent) {
+                                if (is_f32) {
+                                    const float *fp = reinterpret_cast<const float *>(data) + idx * static_cast<UINT32>(src_ch);
+                                    l = fp[0];
+                                    r = (src_ch >= 2) ? fp[1] : fp[0];
+                                } else if (wfx->wBitsPerSample == 16) {
+                                    const int16_t *sp = reinterpret_cast<const int16_t *>(data) + idx * static_cast<UINT32>(src_ch);
+                                    l = static_cast<float>(sp[0]) / 32768.0f;
+                                    r = (src_ch >= 2) ? (static_cast<float>(sp[1]) / 32768.0f) : l;
+                                }
                             }
+                            out_buf[out_n * 2u + 0u] = l;
+                            out_buf[out_n * 2u + 1u] = r;
+                            out_n++;
+                        } else {
+                            float mono = 0.0f;
+                            if (!silent) {
+                                if (is_f32) {
+                                    const float *fp = reinterpret_cast<const float *>(data) + idx * static_cast<UINT32>(src_ch);
+                                    for (int c = 0; c < src_ch; c++) mono += fp[c];
+                                    mono /= static_cast<float>(src_ch);
+                                } else if (wfx->wBitsPerSample == 16) {
+                                    const int16_t *sp = reinterpret_cast<const int16_t *>(data) + idx * static_cast<UINT32>(src_ch);
+                                    for (int c = 0; c < src_ch; c++) mono += static_cast<float>(sp[c]) / 32768.0f;
+                                    mono /= static_cast<float>(src_ch);
+                                }
+                            }
+                            out_buf[out_n++] = mono;
                         }
-                        out_buf[out_n++] = mono;
-                        if (out_n == sizeof(out_buf) / sizeof(out_buf[0])) {
-                            if (s->cb) s->cb(out_buf, out_n, s->userdata);
+                        if (out_n == max_frames) {
+                            if (s->hifi_cb) s->hifi_cb(out_buf, out_n, dst_rate, dst_ch, s->userdata);
+                            else if (s->cb) s->cb(out_buf, out_n, s->userdata);
                             out_n = 0u;
                         }
                         phase += step;
                     }
                     phase -= static_cast<double>(n_frames);
                     if (phase < 0.0) phase = 0.0;
-                    if (out_n > 0u && s->cb) s->cb(out_buf, out_n, s->userdata);
+                    if (out_n > 0u) {
+                        if (s->hifi_cb) s->hifi_cb(out_buf, out_n, dst_rate, dst_ch, s->userdata);
+                        else if (s->cb) s->cb(out_buf, out_n, s->userdata);
+                    }
 
                     (void)cap->ReleaseBuffer(n_frames);
                     if (FAILED(cap->GetNextPacketSize(&pkt_len))) break;
@@ -122,11 +150,18 @@ static DWORD WINAPI wasapi_loopback_thread(LPVOID param) {
     return 0;
 }
 
-static RosieLoopbackStream *win_loopback_start(RosieLoopbackSampleCb cb, void *userdata) {
-    if (!cb) return nullptr;
+static RosieLoopbackStream *win_loopback_start_ex(RosieLoopbackSampleCb cb,
+                                                  RosieLoopbackHiFiCb   hifi_cb,
+                                                  int                   out_rate,
+                                                  int                   out_ch,
+                                                  void                 *userdata) {
+    if (!cb && !hifi_cb) return nullptr;
     RosieLoopbackStream *s = static_cast<RosieLoopbackStream *>(calloc(1u, sizeof(*s)));
     if (!s) return nullptr;
     s->cb       = cb;
+    s->hifi_cb  = hifi_cb;
+    s->out_rate = out_rate;
+    s->out_ch   = out_ch;
     s->userdata = userdata;
     s->stop_flag.store(false);
     s->thread = CreateThread(nullptr, 0, wasapi_loopback_thread, s, 0, nullptr);
@@ -135,6 +170,14 @@ static RosieLoopbackStream *win_loopback_start(RosieLoopbackSampleCb cb, void *u
         return nullptr;
     }
     return s;
+}
+
+static RosieLoopbackStream *win_loopback_start(RosieLoopbackSampleCb cb, void *userdata) {
+    return win_loopback_start_ex(cb, nullptr, ROSIE_LOOPBACK_SAMPLE_RATE, 1, userdata);
+}
+
+static RosieLoopbackStream *win_loopback_start_hifi(RosieLoopbackHiFiCb cb, void *userdata) {
+    return win_loopback_start_ex(nullptr, cb, ROSIE_LOOPBACK_HIFI_RATE, ROSIE_LOOPBACK_HIFI_CH, userdata);
 }
 
 static void win_loopback_stop(RosieLoopbackStream *s) {
@@ -152,6 +195,7 @@ static const RosieLoopbackBackend k_win_wasapi_loopback = {
     win_loopback_start,
     win_loopback_stop,
     nullptr,
+    win_loopback_start_hifi,
 };
 
 extern "C" const RosieLoopbackBackend *rosie_loopback_backend(void) {

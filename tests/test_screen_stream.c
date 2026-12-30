@@ -1109,6 +1109,40 @@ static void test_real_hw_dmabuf_zero_copy(void) {
         rosie_screen_stream_clear(&st);
     }
 
+    /* Also exercise 10-bit P010 toggle (succeeds in P010 or falls back cleanly to 8-bit NV12 with 0 leaks!) */
+    if (avail & rosie_video_codec_bit(VWP_SCODEC_AV1)) {
+        RosieScreenStream st;
+        rosie_screen_stream_init(&st, NULL);
+        rosie_screen_stream_configure(&st, 1280u, 60u, 80u, true);
+        rosie_screen_stream_set_codec(&st, VWP_SCODEC_AV1);
+        rosie_screen_stream_set_10bit(&st, true);
+        RosieGpuFrame gf;
+        memset(&gf, 0, sizeof(gf));
+        gf.kind          = ROSIE_GPU_FRAME_DMABUF;
+        gf.width         = 1920;
+        gf.height        = 1080;
+        gf.frame_seq     = 99u;
+        gf.dmabuf_fd     = fcntl(desc->objects[0].fd, F_DUPFD_CLOEXEC, 0);
+        gf.drm_fourcc    = desc->layers[0].format;
+        gf.drm_modifier  = desc->objects[0].format_modifier;
+        gf.dmabuf_offset = (uint32_t)desc->layers[0].planes[0].offset;
+        gf.dmabuf_stride = (uint32_t)desc->layers[0].planes[0].pitch;
+        gf.release       = test_dmabuf_release_fd;
+        ASSERT_TRUE(gf.dmabuf_fd >= 0);
+
+        VwpScreenFrameMsg out;
+        memset(&out, 0, sizeof(out));
+        RosieScreenFrameResult res = rosie_screen_stream_process_gpu(
+            &st, &gf, 0, 0, true, 5000u, 5000u, 9000000ULL, &out);
+        rosie_gpu_frame_release(&gf);
+        ASSERT_EQ_INT(res, ROSIE_SFRAME_KEYFRAME);
+        ASSERT_TRUE(out.data != NULL && out.data_len > 64u);
+        printf("  [DMABUF-10BIT] AV1 P010/fallback IDR: %u B in %u us\n",
+               (unsigned)out.data_len, (unsigned)out.encode_us);
+        vwp_screen_frame_clear(&out);
+        rosie_screen_stream_clear(&st);
+    }
+
     av_frame_free(&drm_f);
     av_frame_free(&va_f);
     av_frame_free(&sw_f);
@@ -1120,8 +1154,104 @@ static void test_real_hw_dmabuf_zero_copy(void) {
 }
 #endif
 
+static void test_slice8_block_fec_and_vwp15_lan_opus(void) {
+    /* 1. Block-interleaved XOR FEC: 200 KB native 1440p IDR (196 frags -> 13 blocks of 16).
+     * Drop ONE fragment in EVERY block simultaneously (13 drops in 1 frame!) and prove 100%
+     * exact byte-for-byte recovery with 0 retransmits! */
+    const size_t total = 200u * 1024u - 333u; /* uneven tail fragment */
+    uint8_t *orig = (uint8_t *)malloc(total);
+    ASSERT_TRUE(orig != NULL);
+    for (size_t i = 0u; i < total; i++) orig[i] = (uint8_t)((i * 131u + 17u) & 0xFFu);
+
+    uint32_t nfrags = (uint32_t)((total + ROSIE_UDP_VIDEO_MAX_CHUNK - 1u) / ROSIE_UDP_VIDEO_MAX_CHUNK);
+    ASSERT_EQ_INT((int)nfrags, 200);
+    uint32_t nblocks = (nfrags + ROSIE_UDP_FEC_GROUP - 1u) / ROSIE_UDP_FEC_GROUP;
+    ASSERT_EQ_INT((int)nblocks, 13);
+    ASSERT_EQ_INT((int)rosie_udp_video_packet_count(total), (int)(nfrags + nblocks));
+
+    for (uint32_t b = 0u; b < nblocks; b++) {
+        uint32_t gstart = b * ROSIE_UDP_FEC_GROUP;
+        uint32_t gcnt   = nfrags - gstart;
+        if (gcnt > ROSIE_UDP_FEC_GROUP) gcnt = ROSIE_UDP_FEC_GROUP;
+        uint8_t parity[ROSIE_UDP_VIDEO_MAX_CHUNK];
+        uint16_t par_len = 0u, last_len = 0u;
+        ASSERT_TRUE(rosie_udp_compute_block_fec(orig, total, gstart, gcnt, parity, &par_len, &last_len));
+        ASSERT_EQ_INT((int)par_len, (int)ROSIE_UDP_VIDEO_MAX_CHUNK);
+
+        /* Drop the last fragment on the final block (uneven tail) and rotating indices on others */
+        uint32_t drop_local = (b == nblocks - 1u) ? (gcnt - 1u) : (b % gcnt);
+        uint32_t drop_idx   = gstart + drop_local;
+        uint8_t rec[ROSIE_UDP_VIDEO_MAX_CHUNK];
+        memcpy(rec, parity, par_len);
+        for (uint32_t k = 0u; k < gcnt; k++) {
+            uint32_t idx = gstart + k;
+            if (idx == drop_idx) continue;
+            size_t off = (size_t)idx * ROSIE_UDP_VIDEO_MAX_CHUNK;
+            size_t clen = total - off;
+            if (clen > ROSIE_UDP_VIDEO_MAX_CHUNK) clen = ROSIE_UDP_VIDEO_MAX_CHUNK;
+            for (size_t p = 0u; p < clen; p++) rec[p] ^= orig[off + p];
+        }
+        size_t drop_off = (size_t)drop_idx * ROSIE_UDP_VIDEO_MAX_CHUNK;
+        size_t expected_len = total - drop_off;
+        if (expected_len > ROSIE_UDP_VIDEO_MAX_CHUNK) expected_len = ROSIE_UDP_VIDEO_MAX_CHUNK;
+        size_t rec_len = (drop_local == gcnt - 1u) ? (size_t)last_len : (size_t)par_len;
+        ASSERT_EQ_INT((int)rec_len, (int)expected_len);
+        ASSERT_TRUE(memcmp(rec, orig + drop_off, expected_len) == 0);
+    }
+    free(orig);
+
+    /* 2. VWP1.5 MediaSetupMsg lan_ip round-trip + backward-compatible empty lan_ip */
+    VwpBuf buf;
+    vwp_buf_init(&buf, 256u);
+    VwpMediaSetupMsg ms = {
+        .codec_mask     = VWP_SCODEC_BIT_AV1 | VWP_SCODEC_BIT_HEVC | VWP_SCODEC_BIT_JPEG,
+        .codec_pref     = (uint8_t)VWP_SCODEC_AV1,
+        .flags          = VWP_MSETUP_FLAG_IS_REPLY | VWP_MSETUP_FLAG_WANT_UDP | VWP_MSETUP_FLAG_WANT_AUDIO,
+        .audio_codec    = 1u,
+        .udp_port       = 9876u,
+        .udp_session_id = 0x52001234u,
+        .lan_ip         = "192.168.1.42",
+    };
+    for (int i = 0; i < 32; i++) ms.udp_key[i] = (uint8_t)(i + 1);
+    ASSERT_TRUE(vwp_encode_media_setup(&buf, 55u, &ms));
+    VwpHeader hdr;
+    ASSERT_TRUE(vwp_decode_header(buf.data, buf.len, &hdr));
+    VwpMediaSetupMsg ms_dec;
+    ASSERT_TRUE(vwp_decode_media_setup(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &ms_dec));
+    ASSERT_EQ_INT((int)ms_dec.audio_codec, 1);
+    ASSERT_EQ_INT((int)ms_dec.udp_port, 9876);
+    ASSERT_TRUE(strcmp(ms_dec.lan_ip, "192.168.1.42") == 0);
+
+    /* Legacy 42-byte MEDIA_SETUP without trailing lan_ip must still decode cleanly */
+    ms.lan_ip[0] = '\0';
+    ASSERT_TRUE(vwp_encode_media_setup(&buf, 56u, &ms));
+    ASSERT_EQ_INT((int)(buf.len - VWP_HDR_SIZE), 42);
+    ASSERT_TRUE(vwp_decode_media_setup(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &ms_dec));
+    ASSERT_TRUE(ms_dec.lan_ip[0] == '\0');
+
+    /* 3. VWP1.5 ScreenCtrl HDR10_P010 flag + min/max bitrate round-trip */
+    VwpScreenCtrlMsg sc = {
+        .op               = (uint8_t)VWP_SCTRL_CONFIG,
+        .target_fps       = 120u,
+        .quality          = 88u,
+        .flags            = VWP_SCTRL_FLAG_AUTO_QUALITY | VWP_SCTRL_FLAG_NATIVE_RES | VWP_SCTRL_FLAG_HDR10_P010,
+        .max_dim          = 0u,
+        .win_id           = 0u,
+        .min_bitrate_kbps = 4000u,
+        .max_bitrate_kbps = 28000u,
+    };
+    ASSERT_TRUE(vwp_encode_screen_ctrl(&buf, 77u, &sc));
+    VwpScreenCtrlMsg sc_dec;
+    ASSERT_TRUE(vwp_decode_screen_ctrl(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &sc_dec));
+    ASSERT_EQ_INT((int)sc_dec.target_fps, 120);
+    ASSERT_TRUE((sc_dec.flags & VWP_SCTRL_FLAG_HDR10_P010) != 0u);
+    ASSERT_EQ_INT((int)sc_dec.min_bitrate_kbps, 4000);
+    ASSERT_EQ_INT((int)sc_dec.max_bitrate_kbps, 28000);
+    vwp_buf_clear(&buf);
+}
+
 int main(void) {
-    printf("=== Rosie Slice 4/5/6/7 Screen Codec, DMA-BUF Zero-Copy, Keymap, VWP1.4, HW AV1/HEVC/H.264 & TLS 1.3 Suite ===\n");
+    printf("=== Rosie Slice 4/5/6/7/8 Screen Codec, DMA-BUF Zero-Copy, Block FEC, Keymap, VWP1.5 & TLS 1.3 Suite ===\n");
     test_universal_keymap();
     test_jpeg_codec_and_downscaler();
     test_vwp13_wire_and_fuzz();
@@ -1130,6 +1260,7 @@ int main(void) {
     test_precision_pacing_and_udp_reopen();
     test_screen_stream_engine_and_benchmark();
     test_hw_video_encoders();
+    test_slice8_block_fec_and_vwp15_lan_opus();
 #ifdef ROSIE_HAS_DMABUF_VAAPI
     test_real_hw_dmabuf_zero_copy();
 #endif

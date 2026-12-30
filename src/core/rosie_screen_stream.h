@@ -65,6 +65,9 @@ typedef struct {
                         bool          *has_cursor_out,
                         uint16_t      *cursor_x_norm_out,
                         uint16_t      *cursor_y_norm_out);
+    /* Optional event-driven push notification (e.g. PipeWire on_pw_process -> wake encoder
+     * the exact microsecond a new compositor frame lands, 0.00% CPU when static!). */
+    void (*set_frame_notify)(void *ctx, void (*cb)(void *ud), void *ud);
     bool (*list_windows)(void *ctx, VwpScreenWindowsMsg *out);
     void *ctx;
 } RosieScreenCaptureBackend;
@@ -100,6 +103,7 @@ typedef struct {
     uint8_t  target_quality; /* requested ceiling JPEG quality (35..92) */
     uint8_t  active_quality; /* live EWMA-adapted quality */
     bool     native_res;     /* true -> preserve full source resolution without downscaling */
+    bool     hdr10_p010;     /* true -> request 10-bit P010 hardware encode (AV1/HEVC Main10) */
     bool     auto_quality;
     bool     force_keyframe;
     bool     udp_mode; /* true when streaming over AEAD-UDP: never stall 500ms on a dropped ACK! */
@@ -161,6 +165,8 @@ void rosie_screen_stream_request_keyframe(RosieScreenStream *st);
  * Destroys any prior hardware encoder immediately and forces a fresh IDR keyframe. */
 void rosie_screen_stream_set_codec(RosieScreenStream *st, VwpScreenCodec codec);
 void rosie_screen_stream_set_udp(RosieScreenStream *st, bool udp_mode);
+
+void rosie_screen_stream_set_10bit(RosieScreenStream *st, bool enable_10bit);
 
 /* Credit & FPS pacing check: returns true iff sliding window has open credit AND min frame interval passed. */
 bool rosie_screen_stream_can_send(RosieScreenStream *st, uint64_t now_us);

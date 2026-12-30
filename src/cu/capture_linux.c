@@ -35,6 +35,9 @@ struct RosieLinuxCapture {
     RosieX11Capture          *x11;
     bool                      x11_tried;
 
+    void                    (*notify_cb)(void *ud);
+    void                     *notify_ud;
+
     RosieScreenCaptureBackend vtable;
 };
 
@@ -130,6 +133,9 @@ static bool lcap_capture_rgba(void     *ctx,
         if (!c->portal_tried) {
             c->portal_tried = true;
             c->portal = rosie_portal_pw_capture_create();
+            if (c->portal && c->notify_cb) {
+                rosie_portal_pw_capture_set_notify(c->portal, c->notify_cb, c->notify_ud);
+            }
         }
         if (c->portal) {
             if (rosie_portal_pw_capture_grab(c->portal, 500u, rgba_out, w_out, h_out, stride_out)) {
@@ -230,6 +236,9 @@ static bool lcap_capture_gpu(void          *ctx,
     if (!c->portal_tried) {
         c->portal_tried = true;
         c->portal = rosie_portal_pw_capture_create();
+        if (c->portal && c->notify_cb) {
+            rosie_portal_pw_capture_set_notify(c->portal, c->notify_cb, c->notify_ud);
+        }
     }
     bool ok = false;
     if (c->portal) {
@@ -240,6 +249,16 @@ static bool lcap_capture_gpu(void          *ctx,
     }
     pthread_mutex_unlock(&c->mu);
     return ok;
+}
+
+static void lcap_set_frame_notify(void *ctx, void (*cb)(void *ud), void *ud) {
+    RosieLinuxCapture *c = (RosieLinuxCapture *)ctx;
+    if (!c) return;
+    pthread_mutex_lock(&c->mu);
+    c->notify_cb = cb;
+    c->notify_ud = ud;
+    if (c->portal) rosie_portal_pw_capture_set_notify(c->portal, cb, ud);
+    pthread_mutex_unlock(&c->mu);
 }
 
 static bool lcap_list_windows(void *ctx, VwpScreenWindowsMsg *out) {
@@ -282,10 +301,11 @@ RosieLinuxCapture *rosie_linux_capture_create(void) {
     c->mode = parse_capture_mode();
     c->wl_bound_win = UINT64_MAX;
     rosie_strlcpy(c->active_name, "idle", sizeof(c->active_name));
-    c->vtable.name         = "linux-universal-capture";
-    c->vtable.capture_rgba = lcap_capture_rgba;
-    c->vtable.capture_gpu  = lcap_capture_gpu;
-    c->vtable.list_windows = lcap_list_windows;
+    c->vtable.name             = "linux-universal-capture";
+    c->vtable.capture_rgba     = lcap_capture_rgba;
+    c->vtable.capture_gpu      = lcap_capture_gpu;
+    c->vtable.set_frame_notify = lcap_set_frame_notify;
+    c->vtable.list_windows     = lcap_list_windows;
     c->vtable.ctx          = c;
     return c;
 }

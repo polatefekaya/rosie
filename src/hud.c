@@ -887,15 +887,32 @@ static void on_srv_loopback_pcm(const float *samples, size_t n_samples, void *us
     if (srv) rosie_server_push_desktop_audio(srv, samples, n_samples, ROSIE_LOOPBACK_SAMPLE_RATE);
 }
 
+#ifdef ROSIE_HAS_OPUS
+static void on_srv_loopback_hifi(const float *interleaved_pcm, size_t n_frames,
+                                 int sample_rate, int channels, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || atomic_load_explicit(&h->shutting_down, memory_order_acquire)) return;
+    RosieServer *srv = h->net_server;
+    if (srv) rosie_server_push_desktop_audio_ex(srv, interleaved_pcm, n_frames, sample_rate, channels);
+}
+#endif
+
 static void hud_srv_desktop_audio_toggle(bool enable, void *userdata) {
     HudApp *h = (HudApp *)userdata;
     if (!h) return;
     const RosieLoopbackBackend *lb = rosie_loopback_backend();
     if (!lb) return;
     g_mutex_lock(&h->srv_audio_mu);
-    if (enable && !h->srv_audio_loopback && lb->start &&
+    if (enable && !h->srv_audio_loopback &&
         !atomic_load_explicit(&h->shutting_down, memory_order_acquire)) {
-        h->srv_audio_loopback = lb->start(on_srv_loopback_pcm, h);
+#ifdef ROSIE_HAS_OPUS
+        if (lb->start_hifi) {
+            h->srv_audio_loopback = lb->start_hifi(on_srv_loopback_hifi, h);
+        }
+#endif
+        if (!h->srv_audio_loopback && lb->start) {
+            h->srv_audio_loopback = lb->start(on_srv_loopback_pcm, h);
+        }
     } else if (!enable && h->srv_audio_loopback && lb->stop) {
         RosieLoopbackStream *old = h->srv_audio_loopback;
         h->srv_audio_loopback = NULL;

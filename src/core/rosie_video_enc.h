@@ -106,6 +106,9 @@ typedef struct {
     /* Live bitrate update (kbps) driven by EWMA network RTT feedback. */
     void (*set_bitrate)(RosieVideoEnc *enc, int32_t bitrate_kbps);
 
+    /* Optional 10-bit P010 toggle (HEVC Main10 / AV1 10-bit). Returns true if active. */
+    bool (*set_10bit)(RosieVideoEnc *enc, bool enable_10bit);
+
     void (*destroy)(RosieVideoEnc *enc);
 } RosieVideoEncBackend;
 

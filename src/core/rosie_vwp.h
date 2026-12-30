@@ -147,6 +147,7 @@ typedef enum {
 #define VWP_SCTRL_FLAG_WANT_AUDIO   (1u << 1)
 #define VWP_SCTRL_FLAG_WANT_UDP     (1u << 2)
 #define VWP_SCTRL_FLAG_NATIVE_RES   (1u << 3)
+#define VWP_SCTRL_FLAG_HDR10_P010   (1u << 4)
 
 #define VWP_SFRAME_FLAG_KEYFRAME     (1u << 0)
 #define VWP_SFRAME_FLAG_DELTA        (1u << 1)
@@ -588,10 +589,11 @@ typedef struct {
     uint8_t  codec_mask;     /* Client: hw decoders | Server reply: available encoders */
     uint8_t  codec_pref;     /* Client: VWP_SCODEC_AUTO/JPEG/H264/HEVC/AV1 | Server: selected codec */
     uint8_t  flags;          /* VWP_MSETUP_FLAG_* */
-    uint8_t  audio_codec;    /* 1 = Opus 48 kHz stereo */
+    uint8_t  audio_codec;    /* 1 = Opus 48 kHz stereo (10 ms), 2 = PCM16 fallback */
     uint16_t udp_port;       /* Server reply: listening UDP port (0 if UDP disabled) */
     uint32_t udp_session_id; /* Server reply: non-zero session identifier in UDP header */
     uint8_t  udp_key[32];    /* Server reply: 256-bit AEAD key (ChaCha20-Poly1305 / AES-256-GCM) */
+    char     lan_ip[48];     /* Optional VWP1.5 server reply: direct LAN IPv4 for Tailscale bypass */
 } VwpMediaSetupMsg;
 
 /* VWP_MSG_SCREEN_AUDIO (0x2B): live desktop Opus audio packet (TCP fallback or mirrored) */

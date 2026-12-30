@@ -220,13 +220,29 @@ static void on_win_desktop_audio_samples(const float *samples, size_t n_samples,
     rosie_server_push_desktop_audio(g_app.net_server, samples, n_samples, ROSIE_LOOPBACK_SAMPLE_RATE);
 }
 
+#ifdef ROSIE_HAS_OPUS
+static void on_win_desktop_audio_hifi(const float *interleaved_pcm, size_t n_frames,
+                                      int sample_rate, int channels, void *ud) {
+    (void)ud;
+    if (!g_app.net_server || !interleaved_pcm || n_frames == 0u) return;
+    rosie_server_push_desktop_audio_ex(g_app.net_server, interleaved_pcm, n_frames, sample_rate, channels);
+}
+#endif
+
 static void win_srv_desktop_audio_toggle(bool enable, void *ud) {
     (void)ud;
     const RosieLoopbackBackend *lb = rosie_loopback_backend();
     if (!lb) return;
     if (enable) {
-        if (!g_win_desk_audio && lb->start) {
-            g_win_desk_audio = lb->start(on_win_desktop_audio_samples, &g_app);
+        if (!g_win_desk_audio) {
+#ifdef ROSIE_HAS_OPUS
+            if (lb->start_hifi) {
+                g_win_desk_audio = lb->start_hifi(on_win_desktop_audio_hifi, &g_app);
+            }
+#endif
+            if (!g_win_desk_audio && lb->start) {
+                g_win_desk_audio = lb->start(on_win_desktop_audio_samples, &g_app);
+            }
         }
     } else if (g_win_desk_audio) {
         if (lb->stop) lb->stop(g_win_desk_audio);

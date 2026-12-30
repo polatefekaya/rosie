@@ -247,8 +247,46 @@ int rosie_udp_recvfrom(RosieSocket fd, uint8_t *buf, size_t cap, RosieUdpAddr *f
 uint32_t rosie_udp_video_packet_count(uint32_t data_len) {
     if (data_len == 0u) return 0u;
     uint32_t nfrags = (data_len + ROSIE_UDP_VIDEO_MAX_CHUNK - 1u) / ROSIE_UDP_VIDEO_MAX_CHUNK;
-    if (nfrags == 0u || nfrags > 255u) return 0u;
-    return (nfrags >= 2u) ? (nfrags + 1u) : nfrags;
+    if (nfrags == 0u || nfrags > ROSIE_UDP_VIDEO_MAX_FRAGS) return 0u;
+    if (nfrags < 2u) return nfrags;
+    if (nfrags <= ROSIE_UDP_FEC_GROUP) return nfrags + 1u;
+    uint32_t nblocks = (nfrags + ROSIE_UDP_FEC_GROUP - 1u) / ROSIE_UDP_FEC_GROUP;
+    /* Trailing singleton block of 1 fragment doesn't need its own XOR parity */
+    if ((nfrags % ROSIE_UDP_FEC_GROUP) == 1u) nblocks--;
+    return nfrags + nblocks;
+}
+
+bool rosie_udp_compute_block_fec(const uint8_t *data,
+                                 uint32_t       data_len,
+                                 uint32_t       blk_start,
+                                 uint32_t       blk_len,
+                                 uint8_t       *parity_out,
+                                 uint16_t      *parity_len_out,
+                                 uint16_t      *blk_last_len_out) {
+    if (!data || data_len == 0u || blk_len < 2u || blk_len > ROSIE_UDP_FEC_GROUP ||
+        !parity_out || !parity_len_out || !blk_last_len_out) {
+        return false;
+    }
+    uint32_t nfrags = (data_len + ROSIE_UDP_VIDEO_MAX_CHUNK - 1u) / ROSIE_UDP_VIDEO_MAX_CHUNK;
+    if (blk_start >= nfrags || blk_start + blk_len > nfrags) return false;
+
+    memset(parity_out, 0, ROSIE_UDP_VIDEO_MAX_CHUNK);
+    uint16_t max_c = 0u;
+    uint16_t last_c = 0u;
+    for (uint32_t i = 0u; i < blk_len; i++) {
+        uint32_t idx = blk_start + i;
+        size_t off   = (size_t)idx * ROSIE_UDP_VIDEO_MAX_CHUNK;
+        size_t rem   = (size_t)data_len - off;
+        size_t chunk = rem > ROSIE_UDP_VIDEO_MAX_CHUNK ? ROSIE_UDP_VIDEO_MAX_CHUNK : rem;
+        for (size_t b = 0u; b < chunk; b++) {
+            parity_out[b] ^= data[off + b];
+        }
+        if ((uint16_t)chunk > max_c) max_c = (uint16_t)chunk;
+        if (i + 1u == blk_len) last_c = (uint16_t)chunk;
+    }
+    *parity_len_out   = max_c;
+    *blk_last_len_out = last_c;
+    return max_c > 0u;
 }
 
 uint32_t rosie_udp_compute_xor_fec(const uint8_t *data,
@@ -258,7 +296,7 @@ uint32_t rosie_udp_compute_xor_fec(const uint8_t *data,
                                    uint16_t      *last_chunk_len_out) {
     if (!data || data_len == 0u || !parity_out || !parity_len_out || !last_chunk_len_out) return 0u;
     uint32_t nfrags = (data_len + ROSIE_UDP_VIDEO_MAX_CHUNK - 1u) / ROSIE_UDP_VIDEO_MAX_CHUNK;
-    if (nfrags < 2u || nfrags > 255u) return 0u;
+    if (nfrags < 2u || nfrags > ROSIE_UDP_VIDEO_MAX_FRAGS) return 0u;
     memset(parity_out, 0, ROSIE_UDP_VIDEO_MAX_CHUNK);
     uint16_t last_len = 0u;
     for (uint32_t idx = 0u; idx < nfrags; idx++) {
@@ -295,11 +333,12 @@ uint32_t rosie_udp_send_video_frame(RosieSocket              fd,
         return 0u;
     }
     uint32_t frag_cnt = (f->data_len + ROSIE_UDP_VIDEO_MAX_CHUNK - 1u) / ROSIE_UDP_VIDEO_MAX_CHUNK;
-    if (frag_cnt == 0u || frag_cnt > 255u) return 0u;
+    if (frag_cnt == 0u || frag_cnt > ROSIE_UDP_VIDEO_MAX_FRAGS) return 0u;
 
     uint8_t pt[ROSIE_UDP_MAX_PAYLOAD];
     uint8_t pkt[ROSIE_UDP_MAX_PACKET];
     uint32_t sent = 0u;
+    bool use_block_fec = (frag_cnt > ROSIE_UDP_FEC_GROUP);
 
     for (uint32_t idx = 0u; idx < frag_cnt; idx++) {
         size_t off = (size_t)idx * ROSIE_UDP_VIDEO_MAX_CHUNK;
@@ -328,14 +367,53 @@ uint32_t rosie_udp_send_video_frame(RosieSocket              fd,
         size_t plen = rosie_udp_seal(key, ROSIE_UDP_DIR_S2C, ROSIE_UDP_PKT_VIDEO_FRAG,
                                      session_id, nseq, pt, ROSIE_UDP_VIDEO_FRAG_HDR + chunk,
                                      pkt, sizeof(pkt));
-        if (plen == 0u || !rosie_udp_sendto(fd, peer, pkt, plen)) break;
+        if (plen == 0u || !rosie_udp_sendto(fd, peer, pkt, plen)) return sent;
         sent++;
         if ((sent & 7u) == 0u) udp_micro_pace();
+
+        /* Interleaved Block XOR FEC: emit 1 parity packet right after each 16-fragment block! */
+        if (use_block_fec) {
+            bool block_end = (((idx + 1u) % ROSIE_UDP_FEC_GROUP) == 0u) || (idx + 1u == frag_cnt);
+            if (block_end) {
+                uint32_t blk_start = (idx / ROSIE_UDP_FEC_GROUP) * ROSIE_UDP_FEC_GROUP;
+                uint32_t blk_len   = idx - blk_start + 1u;
+                if (blk_len >= 2u) {
+                    uint16_t par_len = 0u, blk_last_len = 0u;
+                    if (rosie_udp_compute_block_fec(f->data, f->data_len, blk_start, blk_len,
+                                                    pt + ROSIE_UDP_VIDEO_FEC_BLK_HDR,
+                                                    &par_len, &blk_last_len)) {
+                        wr_u32(pt + 0,  f->frame_seq);
+                        wr_u16(pt + 4,  (uint16_t)blk_len);
+                        wr_u16(pt + 6,  (uint16_t)frag_cnt);
+                        pt[8] = f->flags;
+                        pt[9] = f->codec;
+                        wr_u16(pt + 10, f->src_w);
+                        wr_u16(pt + 12, f->src_h);
+                        wr_u16(pt + 14, f->stream_w);
+                        wr_u16(pt + 16, f->stream_h);
+                        wr_u16(pt + 18, f->rect_x);
+                        wr_u16(pt + 20, f->rect_y);
+                        wr_u16(pt + 22, f->rect_w);
+                        wr_u16(pt + 24, f->rect_h);
+                        wr_u16(pt + 26, f->cursor_x);
+                        wr_u16(pt + 28, f->cursor_y);
+                        wr_u32(pt + 30, f->encode_us);
+                        wr_u16(pt + 34, (uint16_t)blk_start);
+                        wr_u16(pt + 36, blk_last_len);
+                        uint64_t fseq = ++(*tx_seq_io);
+                        size_t flen = rosie_udp_seal(key, ROSIE_UDP_DIR_S2C, ROSIE_UDP_PKT_VIDEO_FEC_BLK,
+                                                     session_id, fseq, pt,
+                                                     ROSIE_UDP_VIDEO_FEC_BLK_HDR + (size_t)par_len,
+                                                     pkt, sizeof(pkt));
+                        if (flen > 0u && rosie_udp_sendto(fd, peer, pkt, flen)) sent++;
+                    }
+                }
+            }
+        }
     }
 
-    /* Emit 1-packet XOR FEC parity for multi-fragment frames so any single dropped UDP packet
-     * is reconstructed in 0 ms on the receiver without waiting for an IDR_NACK RTT! */
-    if (sent == frag_cnt && frag_cnt >= 2u) {
+    /* Small multi-fragment frames (2..16 frags): 1 global XOR parity packet (legacy PKT_VIDEO_FEC) */
+    if (!use_block_fec && sent == frag_cnt && frag_cnt >= 2u) {
         uint16_t parity_len = 0u, last_chunk_len = 0u;
         if (rosie_udp_compute_xor_fec(f->data, f->data_len,
                                       pt + ROSIE_UDP_VIDEO_FEC_HDR,

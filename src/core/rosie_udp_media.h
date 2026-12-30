@@ -40,19 +40,23 @@ extern "C" {
 #define ROSIE_UDP_TAG_BYTES        16u
 #define ROSIE_UDP_MAX_PAYLOAD      1200u
 #define ROSIE_UDP_MAX_PACKET       (ROSIE_UDP_HDR_BYTES + ROSIE_UDP_MAX_PAYLOAD + ROSIE_UDP_TAG_BYTES)
-#define ROSIE_UDP_VIDEO_FRAG_HDR   34u
-#define ROSIE_UDP_VIDEO_FEC_HDR    36u /* 34B frag hdr + u16 last_chunk_len */
-#define ROSIE_UDP_VIDEO_MAX_CHUNK  1024u /* 16 + 36 + 1024 + 16 = 1092 B (safely < 1280 WireGuard/IPv6 MTU!) */
-#define ROSIE_UDP_DIR_S2C          0u
-#define ROSIE_UDP_DIR_C2S          1u
+#define ROSIE_UDP_VIDEO_FRAG_HDR    34u
+#define ROSIE_UDP_VIDEO_FEC_HDR     36u  /* 34B frag hdr + u16 last_chunk_len (small frames <= 16 frags) */
+#define ROSIE_UDP_VIDEO_FEC_BLK_HDR 38u  /* 34B base hdr + u16 blk_start + u16 blk_last_len (block FEC) */
+#define ROSIE_UDP_VIDEO_MAX_CHUNK   1024u /* 16 + 38 + 1024 + 16 = 1094 B (< 1280 WireGuard/IPv6 MTU!) */
+#define ROSIE_UDP_VIDEO_MAX_FRAGS   1024u /* Up to 1 MB native 4K 10-bit keyframes over AEAD-UDP! */
+#define ROSIE_UDP_FEC_GROUP         16u   /* 1 XOR parity packet per 16 data fragments (burst recovery!) */
+#define ROSIE_UDP_DIR_S2C           0u
+#define ROSIE_UDP_DIR_C2S           1u
 
 typedef enum {
-    ROSIE_UDP_PKT_PROBE      = 1, /* Bidirectional keepalive & NAT/Tailscale peer discovery */
-    ROSIE_UDP_PKT_VIDEO_FRAG = 2, /* Server -> Client fragmented video/JPEG frame */
-    ROSIE_UDP_PKT_AUDIO_PCM  = 3, /* Server -> Client 20 ms desktop audio packet */
-    ROSIE_UDP_PKT_INPUT_MOVE = 4, /* Client -> Server high-rate pointer move / live drag */
-    ROSIE_UDP_PKT_IDR_NACK   = 5, /* Client -> Server ACK + optional instant IDR request */
-    ROSIE_UDP_PKT_VIDEO_FEC  = 6, /* Server -> Client 1-packet XOR parity for 0-RTT single-drop recovery */
+    ROSIE_UDP_PKT_PROBE         = 1, /* Bidirectional keepalive & NAT/Tailscale/LAN peer discovery */
+    ROSIE_UDP_PKT_VIDEO_FRAG    = 2, /* Server -> Client fragmented video/JPEG frame */
+    ROSIE_UDP_PKT_AUDIO_PCM     = 3, /* Server -> Client desktop audio packet (Opus 48kHz / PCM16) */
+    ROSIE_UDP_PKT_INPUT_MOVE    = 4, /* Client -> Server high-rate pointer move / live drag */
+    ROSIE_UDP_PKT_IDR_NACK      = 5, /* Client -> Server ACK + optional instant IDR request */
+    ROSIE_UDP_PKT_VIDEO_FEC     = 6, /* Server -> Client 1-packet XOR parity (frames <= 16 frags) */
+    ROSIE_UDP_PKT_VIDEO_FEC_BLK = 7, /* Server -> Client block-interleaved XOR parity (1 per 16 frags) */
 } RosieUdpPktType;
 
 /* 64-packet sliding anti-replay window (one per authenticated client session). */
@@ -131,6 +135,16 @@ uint32_t rosie_udp_compute_xor_fec(const uint8_t *data,
                                    uint8_t       *parity_out,
                                    uint16_t      *parity_len_out,
                                    uint16_t      *last_chunk_len_out);
+
+/* Compute block-interleaved XOR parity over fragments `[blk_start .. blk_start + blk_len)`.
+ * Allows recovering up to 1 dropped packet per 16-fragment block simultaneously in 0 ms! */
+bool rosie_udp_compute_block_fec(const uint8_t *data,
+                                 uint32_t       data_len,
+                                 uint32_t       blk_start,
+                                 uint32_t       blk_len,
+                                 uint8_t       *parity_out,
+                                 uint16_t      *parity_len_out,
+                                 uint16_t      *blk_last_len_out);
 
 /* Send one desktop audio packet over AEAD-UDP. */
 bool rosie_udp_send_audio(RosieSocket              fd,

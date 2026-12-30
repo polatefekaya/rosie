@@ -59,17 +59,29 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.foundation.focusable
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isPrimaryPressed
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.isTertiaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -80,15 +92,18 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import dev.rosie.android.core.HardwareKeyMapper
 import dev.rosie.android.core.LiveOverlayMachine
 import dev.rosie.android.core.LiveOverlayStage
 import dev.rosie.android.core.LiveStreamConfig
+import dev.rosie.android.core.MappedHardwareKey
 import dev.rosie.android.core.NormPoint
 import dev.rosie.android.core.RemoteInputMath
 import dev.rosie.android.core.RemotePointerMode
 import dev.rosie.android.core.RosieIconId
 import dev.rosie.android.core.ScreenCodecChoice
 import dev.rosie.android.core.StreamResCap
+import dev.rosie.android.core.StreamScaleMode
 import dev.rosie.android.data.HardwareVideoDecoder
 import dev.rosie.android.data.HwVideoTelemetry
 import dev.rosie.android.data.ScreenFrameSnap
@@ -164,6 +179,17 @@ fun LiveScreenWorkspace(
     var tapRipple by remember { mutableStateOf<TapRippleEvent?>(null) }
     var rippleSeq by remember { mutableLongStateOf(0L) }
     var hasLiveVideo by remember { mutableStateOf(false) }
+    val hwKeyFocusRequester = remember { FocusRequester() }
+    val fillMode = state.liveStreamConfig.scaleMode == StreamScaleMode.FILL
+
+    LaunchedEffect(isScreenActive, hasLiveVideo, showKeyboardBar, showWindowPicker, showStreamSettings) {
+        if (isScreenActive && hasLiveVideo && !showKeyboardBar && !showWindowPicker && !showStreamSettings) {
+            try {
+                hwKeyFocusRequester.requestFocus()
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
     // System Back safety net: reveals Controls pill cleanly even if tablet OS intercepts 3-finger touch!
     BackHandler(enabled = !showWindowPicker && !showStreamSettings) {
@@ -208,7 +234,29 @@ fun LiveScreenWorkspace(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
-            .imePadding(),
+            .imePadding()
+            .focusRequester(hwKeyFocusRequester)
+            .focusable()
+            .onPreviewKeyEvent { keyEv ->
+                val native = keyEv.nativeKeyEvent
+                if (native.action != android.view.KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
+                if (!state.connected || !hasLiveVideo || showKeyboardBar || showWindowPicker || showStreamSettings) {
+                    return@onPreviewKeyEvent false
+                }
+                val mapped = HardwareKeyMapper.mapKey(
+                    keyCode = native.keyCode,
+                    unicodeChar = native.unicodeChar,
+                    ctrl = native.isCtrlPressed,
+                    alt = native.isAltPressed,
+                    shift = native.isShiftPressed,
+                    meta = native.isMetaPressed,
+                ) ?: return@onPreviewKeyEvent false
+                when (mapped) {
+                    is MappedHardwareKey.Combo -> controller.hub.sendRemoteKeyCombo(mapped.combo)
+                    is MappedHardwareKey.Text -> controller.hub.sendRemoteTypeText(mapped.utf8)
+                }
+                true
+            },
     ) {
         // Layer 0: True 100% edge-to-edge full-screen desktop stream
         if (!state.connected) {
@@ -225,6 +273,8 @@ fun LiveScreenWorkspace(
                 hwDecoder = controller.hub.hwVideoDecoder,
                 negotiatedCodec = state.negotiatedScreenCodec,
                 isUdpActive = state.isUdpMediaActive,
+                isDirectLanUdp = state.isDirectLanUdp,
+                fillMode = fillMode,
                 attachHwSurface = true,
                 useDirectSurfaceView = true,
                 rttMs = state.rttMs,
@@ -706,6 +756,8 @@ fun LiveScreenMiniPip(
             hwDecoder = hwDecoder,
             negotiatedCodec = negotiatedCodec,
             isUdpActive = isUdpActive,
+            isDirectLanUdp = false,
+            fillMode = false,
             attachHwSurface = true,
             useDirectSurfaceView = false,
             rttMs = rttMs,
@@ -763,6 +815,8 @@ private fun LiveScreenCanvas(
     hwDecoder: HardwareVideoDecoder,
     negotiatedCodec: Int,
     isUdpActive: Boolean,
+    isDirectLanUdp: Boolean,
+    fillMode: Boolean,
     attachHwSurface: Boolean,
     useDirectSurfaceView: Boolean,
     rttMs: Double,
@@ -841,10 +895,12 @@ private fun LiveScreenCanvas(
             var zoom: Float = 1f
             var panX: Float = 0f
             var panY: Float = 0f
+            var fillMode: Boolean = false
             var cursor: NormPoint = NormPoint(5000, 5000)
             var lastTapMs: Long = 0L
             var lastTapPt: NormPoint? = null
             var lastMoveSentMs: Long = 0L
+            var mouseBtnMask: Int = 0
         }
     }
     latestState.streamW = streamW
@@ -854,7 +910,68 @@ private fun LiveScreenCanvas(
     latestState.zoom = zoom
     latestState.panX = panX
     latestState.panY = panY
+    latestState.fillMode = fillMode
     latestState.cursor = virtualCursor
+
+    // Dedicated external Bluetooth/USB Mouse passthrough (hover, wheel scroll, left/right/middle buttons)
+    val mouseModifier = if (!interactive) {
+        Modifier
+    } else {
+        Modifier.pointerInput(Unit) {
+            awaitPointerEventScope {
+                while (true) {
+                    val ev = awaitPointerEvent(PointerEventPass.Initial)
+                    val first = ev.changes.firstOrNull() ?: continue
+                    if (first.type != PointerType.Mouse) continue
+                    if (!latestState.hasVideo || latestState.streamW <= 0 || latestState.streamH <= 0) continue
+                    val vw = size.width.toFloat()
+                    val vh = size.height.toFloat()
+                    if (vw <= 1f || vh <= 1f) continue
+
+                    val pt = RemoteInputMath.viewToNorm(
+                        first.position.x, first.position.y, vw, vh,
+                        latestState.streamW, latestState.streamH,
+                        latestState.zoom, latestState.panX, latestState.panY,
+                        clampToEdges = true, fillMode = latestState.fillMode,
+                    ) ?: continue
+
+                    when (ev.type) {
+                        PointerEventType.Move -> {
+                            val now = SystemClock.uptimeMillis()
+                            if (now - latestState.lastMoveSentMs >= 6L) {
+                                latestState.lastMoveSentMs = now
+                                onMove(pt)
+                            }
+                        }
+                        PointerEventType.Scroll -> {
+                            val sd = first.scrollDelta
+                            val sx = (sd.x * 2f).roundToInt()
+                            val sy = (sd.y * 3f).roundToInt()
+                            if (sx != 0 || sy != 0) onScroll(pt, sx, sy)
+                            first.consume()
+                        }
+                        PointerEventType.Press, PointerEventType.Release -> {
+                            val curMask = (if (ev.buttons.isPrimaryPressed) 1 else 0) or
+                                (if (ev.buttons.isTertiaryPressed) 2 else 0) or
+                                (if (ev.buttons.isSecondaryPressed) 4 else 0)
+                            val prevMask = latestState.mouseBtnMask
+                            latestState.mouseBtnMask = curMask
+                            val pressedBits = curMask and prevMask.inv()
+                            val releasedBits = prevMask and curMask.inv()
+                            if ((pressedBits and 1) != 0) onPointerDown(pt, 1)
+                            if ((pressedBits and 2) != 0) onPointerDown(pt, 2)
+                            if ((pressedBits and 4) != 0) onPointerDown(pt, 3)
+                            if ((releasedBits and 1) != 0) onPointerUp(pt, 1)
+                            if ((releasedBits and 2) != 0) onPointerUp(pt, 2)
+                            if ((releasedBits and 4) != 0) onPointerUp(pt, 3)
+                            first.consume()
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+        }
+    }
 
     val gestureModifier = if (!interactive) {
         Modifier
@@ -862,6 +979,7 @@ private fun LiveScreenCanvas(
         Modifier.pointerInput(Unit) {
             awaitEachGesture {
                 val firstDown = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                if (firstDown.type == PointerType.Mouse) return@awaitEachGesture
                 if (!latestState.hasVideo || latestState.streamW <= 0 || latestState.streamH <= 0) {
                     return@awaitEachGesture
                 }
@@ -889,6 +1007,7 @@ private fun LiveScreenCanvas(
                 val dragStartNorm: NormPoint? = RemoteInputMath.viewToNorm(
                     downPos.x, downPos.y, vw, vh, latestState.streamW, latestState.streamH,
                     latestState.zoom, latestState.panX, latestState.panY,
+                    fillMode = latestState.fillMode,
                 )
                 var prevPos = downPos
                 var scrollAccumX = 0f
@@ -981,6 +1100,7 @@ private fun LiveScreenCanvas(
                                 latestState.panX + pan.x,
                                 latestState.panY + pan.y,
                                 vw, vh, latestState.streamW, latestState.streamH, nextZoom,
+                                fillMode = latestState.fillMode,
                             )
                             onZoomPanChanged(nextZoom, cpx, cpy)
                         } else if (multiMovedDist > 14f) {
@@ -1046,6 +1166,7 @@ private fun LiveScreenCanvas(
                                     latestState.panX + dx,
                                     latestState.panY + dy,
                                     vw, vh, latestState.streamW, latestState.streamH, latestState.zoom,
+                                    fillMode = latestState.fillMode,
                                 )
                                 onZoomPanChanged(latestState.zoom, cpx, cpy)
                             } else {
@@ -1054,7 +1175,7 @@ private fun LiveScreenCanvas(
                                 val curNorm = RemoteInputMath.viewToNorm(
                                     cur.x, cur.y, vw, vh, latestState.streamW, latestState.streamH,
                                     latestState.zoom, latestState.panX, latestState.panY,
-                                    clampToEdges = true,
+                                    clampToEdges = true, fillMode = latestState.fillMode,
                                 )
                                 if (curNorm != null) {
                                     if (isDoubleTapDragStart && !liveDragging && dragStartNorm != null) {
@@ -1079,16 +1200,18 @@ private fun LiveScreenCanvas(
 
     Box(
         modifier = modifier
+            .clipToBounds()
             .onSizeChanged { sz ->
                 viewW = sz.width
                 viewH = sz.height
             }
+            .then(mouseModifier)
             .then(gestureModifier),
     ) {
         // Layer 1: Direct Hardware Composer SurfaceView (full-screen 0-extra-VSync!) or TextureView (Mini PiP)
         if (isHwCodec && attachHwSurface) {
             val baseRect = if (viewW > 0 && viewH > 0 && streamW > 0 && streamH > 0) {
-                RemoteInputMath.fittedRect(viewW.toFloat(), viewH.toFloat(), streamW, streamH, 1f, 0f, 0f)
+                RemoteInputMath.fittedRect(viewW.toFloat(), viewH.toFloat(), streamW, streamH, 1f, 0f, 0f, fillMode)
             } else {
                 null
             }
@@ -1209,7 +1332,7 @@ private fun LiveScreenCanvas(
                     val jp = jpegSnap
                     if (jp != null) {
                         val rect = RemoteInputMath.fittedRect(
-                            size.width, size.height, jp.streamW, jp.streamH, zoom, panX, panY,
+                            size.width, size.height, jp.streamW, jp.streamH, zoom, panX, panY, fillMode,
                         )
                         if (rect != null) {
                             drawImage(
@@ -1225,20 +1348,35 @@ private fun LiveScreenCanvas(
                     }
                 }
 
-                if (pointerMode == RemotePointerMode.TRACKPAD && trackpadGliding && streamW > 0 && streamH > 0) {
+                // 144 Hz Client-Side Native Vector Cursor in Mouse Move mode (0 ms local glide latency!)
+                if (pointerMode == RemotePointerMode.TRACKPAD && streamW > 0 && streamH > 0) {
                     val pos = RemoteInputMath.normToView(
                         virtualCursor.x, virtualCursor.y, size.width, size.height,
-                        streamW, streamH, zoom, panX, panY,
+                        streamW, streamH, zoom, panX, panY, fillMode,
                     )
                     if (pos != null) {
-                        val pt = Offset(pos.first, pos.second)
-                        val r = 9.dp.toPx()
-                        drawCircle(
-                            color = c.accent.copy(alpha = 0.72f),
-                            radius = r,
-                            center = pt,
-                            style = Stroke(width = 1.8.dp.toPx()),
-                        )
+                        val tipX = pos.first
+                        val tipY = pos.second
+                        val s = 1.dp.toPx()
+                        val arrow = Path().apply {
+                            moveTo(tipX, tipY)
+                            lineTo(tipX, tipY + 17.5f * s)
+                            lineTo(tipX + 4.4f * s, tipY + 13.6f * s)
+                            lineTo(tipX + 7.6f * s, tipY + 20.0f * s)
+                            lineTo(tipX + 10.2f * s, tipY + 18.8f * s)
+                            lineTo(tipX + 7.1f * s, tipY + 12.5f * s)
+                            lineTo(tipX + 12.5f * s, tipY + 12.3f * s)
+                            close()
+                        }
+                        if (trackpadGliding) {
+                            drawCircle(
+                                color = c.accent.copy(alpha = 0.28f),
+                                radius = 11f * s,
+                                center = Offset(tipX, tipY),
+                            )
+                        }
+                        drawPath(arrow, color = Color(0xFF0A0B0F), style = Stroke(width = 2.6f * s))
+                        drawPath(arrow, color = Color.White, style = Fill)
                     }
                 }
 
@@ -1247,7 +1385,7 @@ private fun LiveScreenCanvas(
                 if (rp != null && prog < 0.99f && streamW > 0 && streamH > 0) {
                     val pos = RemoteInputMath.normToView(
                         rp.xNorm, rp.yNorm, size.width, size.height,
-                        streamW, streamH, zoom, panX, panY,
+                        streamW, streamH, zoom, panX, panY, fillMode,
                     )
                     if (pos != null) {
                         val col = if (rp.isRightClick) c.amber else c.accent
@@ -1288,7 +1426,11 @@ private fun LiveScreenCanvas(
                             .clip(CircleShape)
                             .background(if (hasLiveVideo) c.sage else c.amber),
                     )
-                    val lane = if (isUdpActive) "UDP" else "TCP"
+                    val lane = when {
+                        isUdpActive && isDirectLanUdp -> "LAN-UDP"
+                        isUdpActive -> "UDP"
+                        else -> "TCP"
+                    }
                     val hudText = if (useHwPath && hwSnap != null) {
                         val s = hwSnap!!
                         val cname = VwpProtocol.screenCodecName(s.codec)
@@ -1331,11 +1473,14 @@ private fun LiveStreamSettingsDialog(
     var autoBitrate by remember(currentConfig) { mutableStateOf(currentConfig.autoBitrate) }
     var minMbps by remember(currentConfig) { mutableFloatStateOf(currentConfig.minBitrateMbps) }
     var maxMbps by remember(currentConfig) { mutableFloatStateOf(currentConfig.maxBitrateMbps) }
+    var scaleMode by remember(currentConfig) { mutableStateOf(currentConfig.scaleMode) }
+    var hdr10Bit by remember(currentConfig) { mutableStateOf(currentConfig.hdr10Bit) }
     var codecChoice by remember(currentCodec) { mutableStateOf(currentCodec) }
 
     val fpsChoices = listOf(30, 60, 90, 120)
     val fpsIdx = fpsChoices.indexOfFirst { it == targetFps }.coerceAtLeast(1)
     val resChoices = StreamResCap.entries
+    val scaleChoices = StreamScaleMode.entries
     val codecChoices = ScreenCodecChoice.entries.filter { ch ->
         when (ch) {
             ScreenCodecChoice.AUTO, ScreenCodecChoice.JPEG -> true
@@ -1361,6 +1506,8 @@ private fun LiveStreamSettingsDialog(
                         autoBitrate = autoBitrate,
                         minBitrateMbps = minMbps,
                         maxBitrateMbps = maxMbps,
+                        scaleMode = scaleMode,
+                        hdr10Bit = hdr10Bit,
                     ).normalized()
                     onApply(cfg, codecChoice)
                 },
@@ -1447,6 +1594,37 @@ private fun LiveStreamSettingsDialog(
                 },
                 hapticTicks = 39,
             )
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(text = "Display Scaling", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                RosieSegmentedPill(
+                    labels = scaleChoices.map { it.label },
+                    selectedIndex = scaleChoices.indexOf(scaleMode).coerceAtLeast(0),
+                    onSelect = { idx -> scaleMode = scaleChoices[idx] },
+                    fillWidth = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "10-bit Color (P010)", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                    Text(
+                        text = "Smoother dark-UI gradients on AV1 / HEVC Main10 (auto-falls back to 8-bit)",
+                        style = RosieType.Caption,
+                        color = c.inkSecondary,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                RosieSwitch(
+                    checked = hdr10Bit,
+                    onCheckedChange = { hdr10Bit = it },
+                )
+            }
         }
     }
 }

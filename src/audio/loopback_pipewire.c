@@ -20,7 +20,10 @@ struct RosieLoopbackStream {
     struct pw_thread_loop *loop;
     struct pw_stream      *stream;
     RosieLoopbackSampleCb  cb;
+    RosieLoopbackHiFiCb    hifi_cb;
     void                  *userdata;
+    int                    sample_rate;
+    int                    channels;
 };
 
 static bool g_lb_pw_init = false;
@@ -34,9 +37,14 @@ static void on_lb_process(void *userdata) {
     if (buf && buf->n_datas > 0 && buf->datas[0].data != NULL && buf->datas[0].chunk != NULL) {
         const float *samples = (const float *)buf->datas[0].data;
         uint32_t byte_size   = buf->datas[0].chunk->size;
-        size_t n_samples     = byte_size / sizeof(float);
-        if (n_samples > 0 && s->cb) {
-            s->cb(samples, n_samples, s->userdata);
+        size_t n_floats      = byte_size / sizeof(float);
+        if (n_floats > 0u) {
+            if (s->hifi_cb && s->channels > 0) {
+                size_t n_frames = n_floats / (size_t)s->channels;
+                if (n_frames > 0u) s->hifi_cb(samples, n_frames, s->sample_rate, s->channels, s->userdata);
+            } else if (s->cb) {
+                s->cb(samples, n_floats, s->userdata);
+            }
         }
     }
     pw_stream_queue_buffer(s->stream, b);
@@ -47,8 +55,14 @@ static const struct pw_stream_events kLbStreamEvents = {
     .process = on_lb_process,
 };
 
-static RosieLoopbackStream *pw_loopback_start(RosieLoopbackSampleCb cb, void *userdata) {
-    if (!cb) return NULL;
+static RosieLoopbackStream *pw_loopback_start_ex(RosieLoopbackSampleCb cb,
+                                                 RosieLoopbackHiFiCb   hifi_cb,
+                                                 int                   rate,
+                                                 int                   channels,
+                                                 const char           *node_name,
+                                                 const char           *latency_hint,
+                                                 void                 *userdata) {
+    if (!cb && !hifi_cb) return NULL;
     if (!g_lb_pw_init) {
         pw_init(NULL, NULL);
         g_lb_pw_init = true;
@@ -56,9 +70,12 @@ static RosieLoopbackStream *pw_loopback_start(RosieLoopbackSampleCb cb, void *us
 
     RosieLoopbackStream *s = (RosieLoopbackStream *)calloc(1, sizeof(RosieLoopbackStream));
     if (!s) return NULL;
-    s->cb       = cb;
-    s->userdata = userdata;
-    s->loop     = pw_thread_loop_new("rosie-loopback", NULL);
+    s->cb          = cb;
+    s->hifi_cb     = hifi_cb;
+    s->userdata    = userdata;
+    s->sample_rate = rate;
+    s->channels    = channels;
+    s->loop        = pw_thread_loop_new(node_name ? node_name : "rosie-loopback", NULL);
     if (!s->loop) {
         free(s);
         return NULL;
@@ -69,14 +86,17 @@ static RosieLoopbackStream *pw_loopback_start(RosieLoopbackSampleCb cb, void *us
         PW_KEY_MEDIA_CATEGORY,      "Capture",
         PW_KEY_MEDIA_ROLE,          "Music",
         PW_KEY_APP_NAME,            "rosie",
-        PW_KEY_NODE_NAME,           "rosie-meeting-loopback",
+        PW_KEY_NODE_NAME,           node_name ? node_name : "rosie-meeting-loopback",
         PW_KEY_STREAM_CAPTURE_SINK, "true",
         NULL
     );
+    if (latency_hint && *latency_hint) {
+        pw_properties_set(props, PW_KEY_NODE_LATENCY, latency_hint);
+    }
 
     s->stream = pw_stream_new_simple(
         pw_thread_loop_get_loop(s->loop),
-        "rosie-meeting-system",
+        node_name ? node_name : "rosie-meeting-system",
         props,
         &kLbStreamEvents,
         s
@@ -91,8 +111,8 @@ static RosieLoopbackStream *pw_loopback_start(RosieLoopbackSampleCb cb, void *us
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
     struct spa_audio_info_raw info = {
         .format   = SPA_AUDIO_FORMAT_F32,
-        .channels = 1,
-        .rate     = ROSIE_LOOPBACK_SAMPLE_RATE,
+        .channels = (uint32_t)channels,
+        .rate     = (uint32_t)rate,
     };
 
 #pragma GCC diagnostic push
@@ -115,6 +135,16 @@ static RosieLoopbackStream *pw_loopback_start(RosieLoopbackSampleCb cb, void *us
         return NULL;
     }
     return s;
+}
+
+static RosieLoopbackStream *pw_loopback_start(RosieLoopbackSampleCb cb, void *userdata) {
+    return pw_loopback_start_ex(cb, NULL, ROSIE_LOOPBACK_SAMPLE_RATE, 1,
+                                "rosie-meeting-loopback", NULL, userdata);
+}
+
+static RosieLoopbackStream *pw_loopback_start_hifi(RosieLoopbackHiFiCb cb, void *userdata) {
+    return pw_loopback_start_ex(NULL, cb, ROSIE_LOOPBACK_HIFI_RATE, ROSIE_LOOPBACK_HIFI_CH,
+                                "rosie-desktop-audio", "480/48000", userdata);
 }
 
 static void pw_loopback_stop(RosieLoopbackStream *s) {
@@ -216,6 +246,7 @@ static const RosieLoopbackBackend kPipeWireLoopback = {
     .start              = pw_loopback_start,
     .stop               = pw_loopback_stop,
     .detect_active_call = pw_detect_active_call,
+    .start_hifi         = pw_loopback_start_hifi,
 };
 
 const RosieLoopbackBackend *rosie_loopback_backend(void) {

@@ -197,6 +197,8 @@ class RosieSessionHub(context: Context) {
         private set
     var isUdpMediaActive: Boolean = false
         private set
+    var isDirectLanUdp: Boolean = false
+        private set
     var desktopAudioEnabled: Boolean = false
         private set
     private val clientHwCodecMask: Int by lazy { HardwareVideoDecoder.probeHardwareCodecMask() }
@@ -303,7 +305,7 @@ class RosieSessionHub(context: Context) {
 
     private fun routeIncomingScreenAudio(msg: VwpProtocol.ScreenAudioMsg) {
         if (desktopAudioEnabled && msg.data.isNotEmpty()) {
-            desktopAudio.feedPcm16(msg.sampleRate, msg.channels, msg.data)
+            desktopAudio.feedPacket(msg.sampleRate, msg.channels, msg.codec, msg.data)
         }
     }
 
@@ -659,7 +661,7 @@ class RosieSessionHub(context: Context) {
                 val chosen = if (msg.codecPref != VwpProtocol.SCODEC_AUTO) msg.codecPref else VwpProtocol.SCODEC_JPEG
                 negotiatedScreenCodec = chosen
                 if (msg.wantUdp && msg.udpPort > 0 && msg.udpSessionId != 0 && isScreenStreaming) {
-                    startUdpClient(cfg.host, msg.udpPort, msg.udpSessionId, msg.udpKey)
+                    startUdpClient(cfg.host, msg.udpPort, msg.udpSessionId, msg.udpKey, msg.lanIp)
                 } else {
                     closeUdpClient()
                 }
@@ -1291,7 +1293,13 @@ class RosieSessionHub(context: Context) {
     val supportsClipboard: Boolean
         get() = lastHello?.hasExtCap(VwpProtocol.EXT_CAP_CLIPBOARD) == true
 
-    private fun startUdpClient(host: String, udpPort: Int, sessionId: Int, key: ByteArray) {
+    private fun startUdpClient(
+        host: String,
+        udpPort: Int,
+        sessionId: Int,
+        key: ByteArray,
+        lanIp: String = "",
+    ) {
         closeUdpClient()
         if (host.isBlank() || udpPort <= 0 || sessionId == 0) return
         val next = RosieUdpMediaClient(
@@ -1299,11 +1307,19 @@ class RosieSessionHub(context: Context) {
             udpPort = udpPort,
             sessionId = sessionId,
             key = key,
+            lanHost = lanIp,
             onVideoFrame = { msg -> routeIncomingScreenFrame(msg) },
             onAudioPacket = { msg -> routeIncomingScreenAudio(msg) },
             onUdpStateChanged = { ready ->
                 mainHandler.post {
                     isUdpMediaActive = ready
+                    if (!ready) isDirectLanUdp = false
+                    for (o in observers) o.onScreenStreamChanged()
+                }
+            },
+            onDirectLanChanged = { directLan ->
+                mainHandler.post {
+                    isDirectLanUdp = directLan
                     for (o in observers) o.onScreenStreamChanged()
                 }
             },
@@ -1321,6 +1337,7 @@ class RosieSessionHub(context: Context) {
         udpClient = null
         prev?.close()
         isUdpMediaActive = false
+        isDirectLanUdp = false
     }
 
     private fun sendMediaSetupLocked() {
@@ -1343,7 +1360,11 @@ class RosieSessionHub(context: Context) {
         val autoBr = p.getBoolean("auto_bitrate", true)
         val minMb = p.getFloat("min_mbps", 3.0f)
         val maxMb = p.getFloat("max_mbps", 14.0f)
-        return LiveStreamConfig(resCap, fps, autoBr, minMb, maxMb).normalized()
+        val scaleName = p.getString("scale_mode", dev.rosie.android.core.StreamScaleMode.FIT.name)
+        val scaleMode = dev.rosie.android.core.StreamScaleMode.entries.firstOrNull { it.name == scaleName }
+            ?: dev.rosie.android.core.StreamScaleMode.FIT
+        val hdr10 = p.getBoolean("hdr10_bit", false)
+        return LiveStreamConfig(resCap, fps, autoBr, minMb, maxMb, scaleMode, hdr10).normalized()
     }
 
     private fun loadSavedCodecChoice(): ScreenCodecChoice {
@@ -1364,6 +1385,8 @@ class RosieSessionHub(context: Context) {
             .putBoolean("auto_bitrate", norm.autoBitrate)
             .putFloat("min_mbps", norm.minBitrateMbps)
             .putFloat("max_mbps", norm.maxBitrateMbps)
+            .putString("scale_mode", norm.scaleMode.name)
+            .putBoolean("hdr10_bit", norm.hdr10Bit)
             .putString("codec_choice", codec.name)
             .apply()
     }
@@ -1378,6 +1401,7 @@ class RosieSessionHub(context: Context) {
         var f = 0
         if (sc.autoBitrate) f = f or VwpProtocol.SCTRL_FLAG_AUTO_QUALITY
         if (sc.resCap == StreamResCap.NATIVE) f = f or VwpProtocol.SCTRL_FLAG_NATIVE_RES
+        if (sc.hdr10Bit) f = f or VwpProtocol.SCTRL_FLAG_HDR10_P010
         return f
     }
 
@@ -1392,10 +1416,11 @@ class RosieSessionHub(context: Context) {
             for (o in observers) o.onScreenStreamChanged()
             return false
         }
+        val sc = liveStreamConfig.normalized()
         screenCompositor.setActive(true)
+        hwVideoDecoder.setTargetFps(sc.targetFps)
         hwVideoDecoder.setActive(true)
         isScreenStreaming = true
-        val sc = liveStreamConfig.normalized()
         // Negotiate hardware codec (AV1/HEVC/H.264/JPEG) + AEAD-UDP + Audio BEFORE starting stream!
         sendMediaSetupLocked()
         val ok = client.sendScreenCtrl(
@@ -1445,6 +1470,7 @@ class RosieSessionHub(context: Context) {
         liveStreamConfig = norm
         screenCodecChoice = nextCodec
         saveStreamSettings(norm, nextCodec)
+        hwVideoDecoder.setTargetFps(norm.targetFps)
         if (connected && isScreenStreaming) {
             if (codecChanged) {
                 sendMediaSetupLocked()

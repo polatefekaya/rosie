@@ -66,6 +66,9 @@ bool rosie_portal_pw_capture_grab(RosiePortalPwCapture *c, uint32_t timeout_ms,
     (void)c; (void)timeout_ms; (void)rgba_out; (void)w_out; (void)h_out; (void)stride_out;
     return false;
 }
+void rosie_portal_pw_capture_set_notify(RosiePortalPwCapture *c, void (*cb)(void *ud), void *ud) {
+    (void)c; (void)cb; (void)ud;
+}
 void rosie_portal_pw_capture_destroy(RosiePortalPwCapture *c) { (void)c; }
 
 #else /* ROSIE_HAS_PIPEWIRE */
@@ -227,6 +230,8 @@ struct RosiePortalPwCapture {
     uint32_t               dmabuf_stride;
     bool                   has_dmabuf_modifier;
     bool                   dmabuf_logged;
+    void                 (*notify_cb)(void *ud);
+    void                  *notify_ud;
 };
 
 #ifndef DRM_FORMAT_XRGB8888
@@ -385,7 +390,10 @@ static void on_pw_process(void *ud) {
                                 w, h, fourcc, (unsigned long long)c->dmabuf_modifier);
                     }
                     pthread_cond_broadcast(&c->cv);
+                    void (*ncb)(void *) = c->notify_cb;
+                    void  *nud          = c->notify_ud;
                     pthread_mutex_unlock(&c->mu);
+                    if (ncb) ncb(nud);
                 }
             }
         } else if (buf->datas[0].data != NULL && buf->datas[0].chunk->size > 0u) {
@@ -406,14 +414,19 @@ static void on_pw_process(void *ud) {
                         c->rgba_cap = need;
                     }
                 }
+                bool pushed_shm = false;
                 if (c->rgba && c->rgba_cap >= need) {
                     convert_pixels_to_rgba(src, stride, c->rgba, w, h, c->vid_info.info.raw.format);
                     c->width  = w;
                     c->height = h;
                     c->frame_seq++;
                     pthread_cond_broadcast(&c->cv);
+                    pushed_shm = true;
                 }
+                void (*ncb)(void *) = pushed_shm ? c->notify_cb : NULL;
+                void  *nud          = c->notify_ud;
                 pthread_mutex_unlock(&c->mu);
+                if (ncb) ncb(nud);
             }
         }
     }
@@ -750,8 +763,19 @@ bool rosie_portal_pw_capture_grab(RosiePortalPwCapture *c,
     return ok;
 }
 
+void rosie_portal_pw_capture_set_notify(RosiePortalPwCapture *c,
+                                        void (*cb)(void *ud),
+                                        void *ud) {
+    if (!c) return;
+    pthread_mutex_lock(&c->mu);
+    c->notify_cb = cb;
+    c->notify_ud = ud;
+    pthread_mutex_unlock(&c->mu);
+}
+
 void rosie_portal_pw_capture_destroy(RosiePortalPwCapture *c) {
     if (!c) return;
+    rosie_portal_pw_capture_set_notify(c, NULL, NULL);
     if (c->loop) {
         pw_thread_loop_stop(c->loop);
         pw_thread_loop_lock(c->loop);

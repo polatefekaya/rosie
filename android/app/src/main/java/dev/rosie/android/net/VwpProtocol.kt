@@ -111,6 +111,7 @@ object VwpProtocol {
     const val SCTRL_FLAG_WANT_AUDIO: Int = 1 shl 1
     const val SCTRL_FLAG_WANT_UDP: Int = 1 shl 2
     const val SCTRL_FLAG_NATIVE_RES: Int = 1 shl 3
+    const val SCTRL_FLAG_HDR10_P010: Int = 1 shl 4
 
     // Screen frame flags & codecs (mirrors VwpScreenCodec)
     const val SFRAME_FLAG_KEYFRAME: Int = 1 shl 0
@@ -540,6 +541,7 @@ object VwpProtocol {
         val udpPort: Int = 0,
         val udpSessionId: Int = 0,
         val udpKey: ByteArray = ByteArray(32),
+        val lanIp: String = "",
     ) {
         val wantUdp: Boolean get() = (flags and MSETUP_FLAG_WANT_UDP) != 0
         val wantAudio: Boolean get() = (flags and MSETUP_FLAG_WANT_AUDIO) != 0
@@ -995,7 +997,9 @@ object VwpProtocol {
         if (m.udpKey.isNotEmpty()) {
             System.arraycopy(m.udpKey, 0, key, 0, minOf(m.udpKey.size, 32))
         }
-        val bb = alloc(MSG_MEDIA_SETUP, 0, seq, 42)
+        val lanBytes = if (m.lanIp.isNotBlank()) utf8Max(m.lanIp, 47) else ByteArray(0)
+        val extra = if (lanBytes.isNotEmpty()) 1 + lanBytes.size else 0
+        val bb = alloc(MSG_MEDIA_SETUP, 0, seq, 42 + extra)
         bb.put(m.codecMask.toByte())
         bb.put(m.codecPref.toByte())
         bb.put(m.flags.toByte())
@@ -1003,6 +1007,9 @@ object VwpProtocol {
         bb.putShort(m.udpPort.toShort())
         bb.putInt(m.udpSessionId)
         bb.put(key)
+        if (lanBytes.isNotEmpty()) {
+            bb.put(lanBytes.size.toByte()).put(lanBytes)
+        }
         return bb.array()
     }
 
@@ -1498,6 +1505,7 @@ object VwpProtocol {
         val udpSid = bb.int
         val key = ByteArray(32)
         bb.get(key)
+        val lanIp = if (bb.hasRemaining()) readStrU8(bb).orEmpty() else ""
         return MediaSetupMsg(
             codecMask = codecMask,
             codecPref = codecPref,
@@ -1506,6 +1514,7 @@ object VwpProtocol {
             udpPort = udpPort,
             udpSessionId = udpSid,
             udpKey = key,
+            lanIp = lanIp,
         )
     }
 

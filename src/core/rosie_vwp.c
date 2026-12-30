@@ -817,14 +817,18 @@ bool vwp_encode_screen_windows(VwpBuf *out, uint32_t seq, const VwpScreenWindows
 
 bool vwp_encode_media_setup(VwpBuf *out, uint32_t seq, const VwpMediaSetupMsg *m) {
     if (!m) return false;
-    return put_header(out, VWP_MSG_MEDIA_SETUP, 0, seq) &&
-           put_u8(out, m->codec_mask) &&
-           put_u8(out, m->codec_pref) &&
-           put_u8(out, m->flags) &&
-           put_u8(out, m->audio_codec) &&
-           put_u16(out, m->udp_port) &&
-           put_u32(out, m->udp_session_id) &&
-           put_bytes(out, m->udp_key, 32u);
+    bool ok = put_header(out, VWP_MSG_MEDIA_SETUP, 0, seq) &&
+              put_u8(out, m->codec_mask) &&
+              put_u8(out, m->codec_pref) &&
+              put_u8(out, m->flags) &&
+              put_u8(out, m->audio_codec) &&
+              put_u16(out, m->udp_port) &&
+              put_u32(out, m->udp_session_id) &&
+              put_bytes(out, m->udp_key, 32u);
+    if (ok && m->lan_ip[0] != '\0') {
+        ok = put_str_u8(out, m->lan_ip);
+    }
+    return ok;
 }
 
 bool vwp_encode_screen_audio(VwpBuf *out, uint32_t seq, const VwpScreenAudioMsg *m) {
@@ -1480,6 +1484,10 @@ bool vwp_decode_media_setup(const uint8_t *payload, size_t len, VwpMediaSetupMsg
         return false;
     }
     memcpy(out->udp_key, r.p + r.pos, 32u);
+    r.pos += 32u;
+    if (r.pos < r.len) {
+        (void)get_str_u8_fixed(&r, out->lan_ip, sizeof(out->lan_ip));
+    }
     return true;
 }
 

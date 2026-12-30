@@ -226,6 +226,10 @@ void rosie_server_broadcast_agent_snap(RosieServer *srv, const VwpAgentSnapMsg *
  * Fast-path no-op (single atomic load) when nobody is listening! */
 void rosie_server_push_desktop_audio(RosieServer *srv, const float *pcm, size_t n_samples, int sample_rate);
 
+/* Push captured Hi-Fi desktop audio (interleaved F32, e.g. 48 kHz stereo -> 10 ms Opus). */
+void rosie_server_push_desktop_audio_ex(RosieServer *srv, const float *interleaved_pcm,
+                                        size_t n_frames, int sample_rate, int channels);
+
 /* Broadcast live host chat snapshot to all authenticated remote clients (Milestone 16.5). */
 void rosie_server_broadcast_chat_snap(RosieServer *srv, const VwpChatSnapMsg *snap);
 

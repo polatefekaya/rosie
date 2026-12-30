@@ -42,6 +42,11 @@ bool rosie_portal_pw_capture_grab(RosiePortalPwCapture *c,
                                   int32_t              *h_out,
                                   int32_t              *stride_out);
 
+/* Optional event-driven push callback invoked on PipeWire RT thread whenever a new frame lands. */
+void rosie_portal_pw_capture_set_notify(RosiePortalPwCapture *c,
+                                        void (*cb)(void *ud),
+                                        void *ud);
+
 void rosie_portal_pw_capture_destroy(RosiePortalPwCapture *c);
 
 #ifdef __cplusplus

@@ -8161,13 +8161,25 @@ static bool linux_stream_capture_gpu(void          *ctx,
     return got;
 }
 
+static void linux_stream_set_frame_notify(void *ctx, void (*cb)(void *ud), void *ud) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (!la) return;
+    pthread_mutex_lock(&la->stream_cap_mu);
+    if (!la->universal_cap) la->universal_cap = rosie_linux_capture_create();
+    RosieLinuxCapture *ucap = la->universal_cap;
+    pthread_mutex_unlock(&la->stream_cap_mu);
+    const RosieScreenCaptureBackend *be = rosie_linux_capture_backend(ucap);
+    if (be && be->set_frame_notify) be->set_frame_notify(be->ctx, cb, ud);
+}
+
 const RosieScreenCaptureBackend *rosie_linux_agent_screen_capture_backend(RosieLinuxAgent *la) {
     if (!la) return NULL;
-    la->stream_cap_be.name         = "linux-universal-stream";
-    la->stream_cap_be.capture_rgba = linux_stream_capture_rgba;
-    la->stream_cap_be.capture_gpu  = linux_stream_capture_gpu;
-    la->stream_cap_be.list_windows = linux_stream_list_windows;
-    la->stream_cap_be.ctx          = la;
+    la->stream_cap_be.name             = "linux-universal-stream";
+    la->stream_cap_be.capture_rgba     = linux_stream_capture_rgba;
+    la->stream_cap_be.capture_gpu      = linux_stream_capture_gpu;
+    la->stream_cap_be.set_frame_notify = linux_stream_set_frame_notify;
+    la->stream_cap_be.list_windows     = linux_stream_list_windows;
+    la->stream_cap_be.ctx              = la;
     return &la->stream_cap_be;
 }
 

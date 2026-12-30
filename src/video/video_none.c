@@ -39,6 +39,7 @@ static const RosieVideoEncBackend k_none_video_enc = {
     .encode_rgba  = none_encode_rgba,
     .encode_gpu   = NULL,
     .set_bitrate  = none_set_bitrate,
+    .set_10bit    = NULL,
     .destroy      = none_destroy,
 };
 
