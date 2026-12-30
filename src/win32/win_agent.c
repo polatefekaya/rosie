@@ -1,6 +1,7 @@
 /* Native Windows 10/11 Agent & Hybrid Workflow Host Adapter Implementation (strict C17). */
 #define WIN32_LEAN_AND_MEAN
 #include "win_agent.h"
+#include "win_capture_dxgi.h"
 
 #include "core/rosie_agent.h"
 #include "core/rosie_base.h"
@@ -48,6 +49,8 @@ struct RosieWinAgent {
     RosieEmbedder      embedder;
     RosieUserMemory    user_mem;
     RosieScreenCaptureBackend screen_cap_be;
+    RosieWinDxgiCapture      *dxgi_cap;
+    bool                      dxgi_tried;
     CRITICAL_SECTION   mu;
     volatile LONG      shutting_down;
     WinWfSlot          active_wfs[WIN_WF_MAX_SLOTS];
@@ -845,6 +848,10 @@ void rosie_win_agent_free(RosieWinAgent *wa) {
         wa->db_ready = false;
     }
     rosie_config_clear(&wa->cfg);
+    if (wa->dxgi_cap) {
+        rosie_win_dxgi_capture_destroy(wa->dxgi_cap);
+        wa->dxgi_cap = NULL;
+    }
     DeleteCriticalSection(&wa->mu);
     free(wa);
 }
@@ -1032,10 +1039,41 @@ static bool win_stream_capture_rgba(void     *ctx,
     return ok;
 }
 
+static bool win_stream_capture_gpu(void          *ctx,
+                                   uint64_t       win_id,
+                                   RosieGpuFrame *frame_out,
+                                   int32_t       *origin_x_out,
+                                   int32_t       *origin_y_out,
+                                   bool          *has_cursor_out,
+                                   uint16_t      *cursor_x_norm_out,
+                                   uint16_t      *cursor_y_norm_out) {
+    RosieWinAgent *wa = (RosieWinAgent *)ctx;
+    if (!wa || !frame_out || win_id != 0u) return false;
+    if (!wa->dxgi_tried) {
+        wa->dxgi_tried = true;
+        wa->dxgi_cap = rosie_win_dxgi_capture_create();
+    }
+    if (!wa->dxgi_cap) return false;
+    int32_t ox = 0, oy = 0;
+    if (!rosie_win_dxgi_capture_grab_gpu(wa->dxgi_cap, frame_out, &ox, &oy)) {
+        return false;
+    }
+    if (origin_x_out) *origin_x_out = ox;
+    if (origin_y_out) *origin_y_out = oy;
+    POINT pt;
+    if (has_cursor_out && cursor_x_norm_out && cursor_y_norm_out && GetCursorPos(&pt)) {
+        *has_cursor_out    = true;
+        *cursor_x_norm_out = rosie_remote_px_to_norm((int32_t)pt.x, ox, frame_out->width);
+        *cursor_y_norm_out = rosie_remote_px_to_norm((int32_t)pt.y, oy, frame_out->height);
+    }
+    return true;
+}
+
 const RosieScreenCaptureBackend *rosie_win_agent_screen_capture_backend(RosieWinAgent *wa) {
     if (!wa) return NULL;
-    wa->screen_cap_be.name         = "win32-gdi-bitblt-stream";
+    wa->screen_cap_be.name         = "win32-dxgi-bitblt-stream";
     wa->screen_cap_be.capture_rgba = win_stream_capture_rgba;
+    wa->screen_cap_be.capture_gpu  = win_stream_capture_gpu;
     wa->screen_cap_be.list_windows = win_stream_list_windows;
     wa->screen_cap_be.ctx          = wa;
     return &wa->screen_cap_be;

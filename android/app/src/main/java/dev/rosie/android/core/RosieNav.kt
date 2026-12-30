@@ -21,7 +21,7 @@ sealed class RosieRoute {
     data object VoiceLive : RosieRoute()
 
     // Focused Workspace Screens (opened from Slide-Over Drawer)
-    data class DesktopControl(val initialTab: DesktopTab = DesktopTab.LIVE_SCREEN) : RosieRoute()
+    data class DesktopControl(val initialTab: DesktopTab = DesktopTab.AGENT) : RosieRoute()
     data class Meetings(val initialTab: MeetingTab = MeetingTab.LIVE) : RosieRoute()
     data class MeetingDetail(val meetingId: String) : RosieRoute()
     data object Workflows : RosieRoute()

@@ -139,6 +139,10 @@ ifneq ($(SCREEN_CODEC),builtin)
     NET_CFLAGS    += -DROSIE_HAS_FFMPEG=1 $(patsubst -I%,-isystem %,$(shell pkg-config --cflags libavcodec libavutil libswscale))
     NET_LIBS      += $(shell pkg-config --libs libavcodec libavutil libswscale)
     VIDEO_ENC_SRC := src/video/video_ffmpeg.c
+    ifeq ($(shell pkg-config --exists libavfilter libdrm && echo yes),yes)
+      NET_CFLAGS  += -DROSIE_HAS_DMABUF_VAAPI=1 $(patsubst -I%,-isystem %,$(shell pkg-config --cflags libavfilter libdrm))
+      NET_LIBS    += $(shell pkg-config --libs libavfilter libdrm)
+    endif
   endif
 endif
 EXTRA_CFLAGS += $(NET_CFLAGS)
@@ -817,8 +821,9 @@ win32-check: $(TP_WIN_LIB)
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_gpu.cpp -o build/win32/win_gpu.o
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_uia.cpp -o build/win32/win_uia.o
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_video_mf.cpp -o build/win32/win_video_mf.o
+	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_capture_dxgi.cpp -o build/win32/win_capture_dxgi.o
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_loopback.cpp -o build/win32/win_loopback.o
-	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o build/win32/win_uia.o build/win32/win_video_mf.o build/win32/win_loopback.o $(TP_WIN_LIB) -o build/win32/rosie.exe $(WIN_LIBS)
+	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o build/win32/win_uia.o build/win32/win_video_mf.o build/win32/win_capture_dxgi.o build/win32/win_loopback.o $(TP_WIN_LIB) -o build/win32/rosie.exe $(WIN_LIBS)
 	@echo "Cross-compiled Windows GPU+UIA+MF+WASAPI binaries cleanly: build/win32/rosie.exe & build/win32/rosie_core_tests.exe"
 
 .PHONY: live-e2e-test

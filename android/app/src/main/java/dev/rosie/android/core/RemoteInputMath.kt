@@ -15,9 +15,36 @@ enum class ScreenPreset(
     val quality: Int,
     val autoQuality: Boolean,
 ) {
-    AUTO("Auto", 1280, 30, 72, true),
-    ULTRA_LOW("Ultra Low", 960, 45, 58, true),
-    SHARP("Sharp", 1440, 24, 82, false),
+    AUTO("Auto", 1920, 60, 76, true),
+    ULTRA_LOW("Ultra Low", 1280, 60, 60, true),
+    SHARP("Sharp", 2560, 45, 86, false),
+}
+
+/**
+ * Portable two-step immersive overlay state machine for full-screen Live Desktop (Option A):
+ *  - `HIDDEN`       : 100% pure edge-to-edge desktop; zero chrome, zero accidental taps.
+ *  - `TRIGGER_PILL` : Revealed ONLY by a deliberate 3-finger tap; shows top nav bar + floating
+ *                     "Controls" button so a single tap expands the full shadowed deck.
+ *  - `FULL_PANEL`   : Full shadowed scrim overlay displaying all tool rows & shortcut keys cleanly.
+ */
+enum class LiveOverlayStage {
+    HIDDEN,
+    TRIGGER_PILL,
+    FULL_PANEL,
+}
+
+object LiveOverlayMachine {
+    fun onThreeFingerTap(current: LiveOverlayStage): LiveOverlayStage = when (current) {
+        LiveOverlayStage.HIDDEN -> LiveOverlayStage.TRIGGER_PILL
+        LiveOverlayStage.TRIGGER_PILL, LiveOverlayStage.FULL_PANEL -> LiveOverlayStage.HIDDEN
+    }
+
+    fun onOpenControls(current: LiveOverlayStage): LiveOverlayStage = when (current) {
+        LiveOverlayStage.HIDDEN, LiveOverlayStage.TRIGGER_PILL -> LiveOverlayStage.FULL_PANEL
+        LiveOverlayStage.FULL_PANEL -> LiveOverlayStage.HIDDEN
+    }
+
+    fun onDismissScrim(): LiveOverlayStage = LiveOverlayStage.HIDDEN
 }
 
 enum class ScreenCodecChoice(

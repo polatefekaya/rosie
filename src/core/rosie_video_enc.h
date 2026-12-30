@@ -23,6 +23,47 @@ extern "C" {
 
 typedef struct RosieVideoEnc RosieVideoEnc;
 
+/* Portable, OS-agnostic GPU surface handle for zero-copy capture -> hardware encode.
+ * ZERO Linux DRM / Windows D3D11 / macOS CoreVideo headers leak into core! */
+typedef enum {
+    ROSIE_GPU_FRAME_NONE          = 0,
+    ROSIE_GPU_FRAME_DMABUF        = 1, /* Linux PipeWire / DRM PRIME FD -> VA-API / NVENC */
+    ROSIE_GPU_FRAME_D3D11         = 2, /* Windows DXGI Desktop Duplication ID3D11Texture2D -> MF */
+    ROSIE_GPU_FRAME_CVPIXELBUFFER = 3  /* macOS ScreenCaptureKit CVPixelBufferRef -> VideoToolbox */
+} RosieGpuFrameKind;
+
+typedef struct RosieGpuFrame {
+    RosieGpuFrameKind kind;
+    int32_t           width;
+    int32_t           height;
+    uint64_t          frame_seq; /* monotonic compositor sequence for 0-cost static skip */
+
+    /* Linux DMA-BUF fields (kind == ROSIE_GPU_FRAME_DMABUF) */
+    int               dmabuf_fd;
+    uint32_t          drm_fourcc;
+    uint64_t          drm_modifier;
+    uint32_t          dmabuf_offset;
+    uint32_t          dmabuf_stride;
+
+    /* Windows D3D11 / macOS CVPixelBuffer opaque handles */
+    void             *gpu_device;
+    void             *gpu_texture;
+
+    /* Optional ownership release hook called after encode completes (safe if NULL). */
+    void            (*release)(struct RosieGpuFrame *frame);
+    void             *release_ctx;
+} RosieGpuFrame;
+
+static inline void rosie_gpu_frame_release(RosieGpuFrame *frame) {
+    if (!frame) return;
+    if (frame->release) {
+        void (*fn)(RosieGpuFrame *) = frame->release;
+        frame->release = NULL;
+        fn(frame);
+    }
+    frame->kind = ROSIE_GPU_FRAME_NONE;
+}
+
 typedef struct {
     const char *name;
 
@@ -52,6 +93,15 @@ typedef struct {
                         uint8_t      **out_buf,
                         size_t        *out_len,
                         bool          *is_idr_out);
+
+    /* Optional zero-copy GPU surface encode (DMA-BUF on Linux, D3D11 on Windows, CVPixelBuffer on macOS).
+     * Returns false to trigger automatic seamless fallback to CPU `encode_rgba`. */
+    bool (*encode_gpu)(RosieVideoEnc       *enc,
+                       const RosieGpuFrame *gpu,
+                       bool                 force_idr,
+                       uint8_t            **out_buf,
+                       size_t              *out_len,
+                       bool                *is_idr_out);
 
     /* Live bitrate update (kbps) driven by EWMA network RTT feedback. */
     void (*set_bitrate)(RosieVideoEnc *enc, int32_t bitrate_kbps);

@@ -125,6 +125,7 @@ void rosie_screen_stream_set_codec(RosieScreenStream *st, VwpScreenCodec codec) 
         destroy_video_enc(st);
         st->active_codec    = codec;
         st->last_video_hash = 0u;
+        st->last_gpu_seq    = 0u;
         st->force_keyframe  = true;
     }
 }
@@ -155,6 +156,16 @@ void rosie_screen_stream_set_udp(RosieScreenStream *st, bool udp_mode) {
 
 void rosie_screen_stream_request_keyframe(RosieScreenStream *st) {
     if (st) st->force_keyframe = true;
+}
+
+uint64_t rosie_screen_stream_next_wait_us(const RosieScreenStream *st, uint64_t now_us) {
+    if (!st) return 16000ULL;
+    uint8_t fps = st->target_fps ? st->target_fps : (uint8_t)ROSIE_SSTREAM_DEFAULT_FPS;
+    uint64_t min_interval_us = 1000000ULL / (uint64_t)fps;
+    if (st->last_sent_us == 0u || now_us <= st->last_sent_us) return 0ULL;
+    uint64_t elapsed = now_us - st->last_sent_us;
+    if (elapsed >= min_interval_us) return 0ULL;
+    return min_interval_us - elapsed;
 }
 
 bool rosie_screen_stream_can_send(RosieScreenStream *st, uint64_t now_us) {
@@ -240,6 +251,107 @@ void rosie_screen_stream_on_ack(RosieScreenStream *st, const VwpScreenAckMsg *ac
     }
 }
 
+RosieScreenFrameResult rosie_screen_stream_process_gpu(RosieScreenStream   *st,
+                                                       const RosieGpuFrame *gpu,
+                                                       int32_t              src_origin_x,
+                                                       int32_t              src_origin_y,
+                                                       bool                 has_cursor,
+                                                       uint16_t             cursor_x_norm,
+                                                       uint16_t             cursor_y_norm,
+                                                       uint64_t             now_us,
+                                                       VwpScreenFrameMsg   *frame_out) {
+    if (!st || !gpu || gpu->kind == ROSIE_GPU_FRAME_NONE ||
+        gpu->width <= 0 || gpu->height <= 0 || !frame_out) {
+        return ROSIE_SFRAME_ERROR;
+    }
+    if (st->active_codec == VWP_SCODEC_JPEG) return ROSIE_SFRAME_ERROR;
+    const RosieVideoEncBackend *vbe = rosie_video_enc_backend();
+    if (!vbe || !vbe->create || !vbe->encode_gpu) return ROSIE_SFRAME_ERROR;
+
+    memset(frame_out, 0, sizeof(*frame_out));
+    st->last_src_x = src_origin_x;
+    st->last_src_y = src_origin_y;
+    st->last_src_w = gpu->width;
+    st->last_src_h = gpu->height;
+
+    int32_t dw = 0, dh = 0;
+    rosie_screen_calc_dims(gpu->width, gpu->height, st->max_dim, &dw, &dh);
+    if (dw <= 0 || dh <= 0) return ROSIE_SFRAME_ERROR;
+
+    /* Zero-cost compositor-sequence skip when screen has not changed at all! */
+    if (!st->force_keyframe && st->stats.keyframes_sent > 0u &&
+        gpu->frame_seq != 0u && gpu->frame_seq == st->last_gpu_seq &&
+        st->video_enc && st->video_enc_w == dw && st->video_enc_h == dh &&
+        st->video_enc_codec == st->active_codec) {
+        st->stats.frames_skipped_static++;
+        return ROSIE_SFRAME_UNCHANGED;
+    }
+
+    if (!st->video_enc || st->video_enc_w != dw || st->video_enc_h != dh ||
+        st->video_enc_codec != st->active_codec) {
+        destroy_video_enc(st);
+        int32_t br = st->target_quality >= 80u ? 10000 :
+                     (st->target_quality <= 62u ? 3500 : 6500);
+        st->video_bitrate_kbps = br;
+        st->video_enc = vbe->create(st->active_codec, dw, dh,
+                                    (int32_t)(st->target_fps ? st->target_fps : 60u),
+                                    br, st->video_impl, sizeof(st->video_impl));
+        if (!st->video_enc) return ROSIE_SFRAME_ERROR;
+        st->video_enc_w     = dw;
+        st->video_enc_h     = dh;
+        st->video_enc_codec = st->active_codec;
+        st->force_keyframe  = true;
+    }
+
+    uint64_t t0 = (uint64_t)rosie_time_monotonic_us();
+    uint8_t *encoded = NULL;
+    size_t   enc_len = 0u;
+    bool     is_idr  = false;
+    bool     want_idr = st->force_keyframe || st->stats.keyframes_sent == 0u;
+    if (!vbe->encode_gpu(st->video_enc, gpu, want_idr, &encoded, &enc_len, &is_idr) ||
+        !encoded || enc_len == 0u || enc_len > VWP_MAX_FRAME_BYTES - 128u) {
+        free(encoded);
+        return ROSIE_SFRAME_ERROR;
+    }
+    uint64_t t1 = (uint64_t)rosie_time_monotonic_us();
+    uint32_t enc_us = (t1 >= t0) ? (uint32_t)(t1 - t0) : 0u;
+
+    uint32_t fseq = st->next_seq++;
+    st->last_sent_seq = fseq;
+    st->last_sent_us  = now_us;
+    st->last_gpu_seq  = gpu->frame_seq;
+    st->sent_ts_ring[fseq & 7u] = now_us;
+    st->force_keyframe = false;
+
+    st->stats.frames_encoded++;
+    if (is_idr) st->stats.keyframes_sent++;
+    else        st->stats.deltas_sent++;
+    st->stats.total_bytes_sent += (uint64_t)enc_len;
+    st->stats.ewma_encode_us = (st->stats.ewma_encode_us <= 0.0)
+                             ? (double)enc_us
+                             : (0.75 * st->stats.ewma_encode_us + 0.25 * (double)enc_us);
+
+    frame_out->frame_seq     = fseq;
+    frame_out->flags         = (uint8_t)((is_idr ? VWP_SFRAME_FLAG_KEYFRAME : VWP_SFRAME_FLAG_DELTA) |
+                                         (has_cursor ? VWP_SFRAME_FLAG_HAS_CURSOR : 0u));
+    frame_out->codec         = (uint8_t)st->active_codec;
+    frame_out->src_w         = (uint16_t)(gpu->width > 65535 ? 65535 : gpu->width);
+    frame_out->src_h         = (uint16_t)(gpu->height > 65535 ? 65535 : gpu->height);
+    frame_out->stream_w      = (uint16_t)dw;
+    frame_out->stream_h      = (uint16_t)dh;
+    frame_out->rect_x        = 0u;
+    frame_out->rect_y        = 0u;
+    frame_out->rect_w        = (uint16_t)dw;
+    frame_out->rect_h        = (uint16_t)dh;
+    frame_out->cursor_x      = cursor_x_norm > 10000u ? 10000u : cursor_x_norm;
+    frame_out->cursor_y      = cursor_y_norm > 10000u ? 10000u : cursor_y_norm;
+    frame_out->capture_ts_us = now_us;
+    frame_out->encode_us     = enc_us;
+    frame_out->data          = encoded;
+    frame_out->data_len      = (uint32_t)enc_len;
+    return is_idr ? ROSIE_SFRAME_KEYFRAME : ROSIE_SFRAME_DELTA;
+}
+
 RosieScreenFrameResult rosie_screen_stream_process(RosieScreenStream *st,
                                                    const uint8_t     *src_rgba,
                                                    int32_t            src_w,
@@ -282,11 +394,11 @@ RosieScreenFrameResult rosie_screen_stream_process(RosieScreenStream *st,
             st->video_enc_codec != st->active_codec) {
             destroy_video_enc(st);
             if (vbe && vbe->create) {
-                int32_t br = st->target_quality >= 80u ? 7000 :
-                             (st->target_quality <= 60u ? 2600 : 4500);
+                int32_t br = st->target_quality >= 80u ? 10000 :
+                             (st->target_quality <= 62u ? 3500 : 6500);
                 st->video_bitrate_kbps = br;
                 st->video_enc = vbe->create(st->active_codec, dw, dh,
-                                            (int32_t)(st->target_fps ? st->target_fps : 30u),
+                                            (int32_t)(st->target_fps ? st->target_fps : 60u),
                                             br, st->video_impl, sizeof(st->video_impl));
                 if (st->video_enc) {
                     st->video_enc_w     = dw;

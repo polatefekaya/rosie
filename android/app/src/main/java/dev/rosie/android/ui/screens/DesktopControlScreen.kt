@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,7 +39,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -63,11 +67,11 @@ import dev.rosie.android.ui.components.RosieChip
 import dev.rosie.android.ui.components.RosieGroupedSection
 import dev.rosie.android.ui.components.RosieIconCircleButton
 import dev.rosie.android.ui.components.RosieMascotHost
+import dev.rosie.android.ui.components.RosiePopoverItem
+import dev.rosie.android.ui.components.RosiePopoverMenu
 import dev.rosie.android.ui.components.RosiePrimaryButton
 import dev.rosie.android.ui.components.RosieResponsiveFrame
 import dev.rosie.android.ui.components.RosieSecondaryButton
-import dev.rosie.android.ui.components.RosieSegmentedPill
-import dev.rosie.android.ui.components.RosieSubScreenTopBar
 import dev.rosie.android.ui.components.RosieTextField
 import dev.rosie.android.ui.theme.LocalRosieColors
 import dev.rosie.android.ui.theme.LocalRosieReduceMotion
@@ -135,96 +139,199 @@ fun DesktopControlScreen(
         }
     }
 
-    val maxContentWidth = if (tab == DesktopTab.LIVE_SCREEN) 1180.dp else RosieDimens.MaxReadingWidth
+    val reduceMotion = LocalRosieReduceMotion.current
+    val topBarContent: @Composable (Boolean) -> Unit = { overVideo ->
+        DesktopControlTopBar(
+            tab = tab,
+            overVideo = overVideo,
+            onBack = onBack,
+            onSelectTab = { next -> tab = next },
+            onOpenWorkflows = { controller.push(RosieRoute.Workflows) },
+        )
+    }
 
-    Column(
+    AnimatedContent(
+        targetState = tab == DesktopTab.LIVE_SCREEN,
+        transitionSpec = {
+            val dur = if (reduceMotion) 70 else 190
+            fadeIn(tween(dur)) togetherWith fadeOut(tween((dur - 30).coerceAtLeast(40)))
+        },
         modifier = Modifier
             .fillMaxSize()
-            .background(c.canvas)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding(),
-    ) {
-        RosieSubScreenTopBar(
-            title = "Desktop Control",
-            subtitle = if (state.connected) "${state.cfg.host} · ${state.rttMs.toInt()} ms" else "Desktop offline",
-            onBack = onBack,
-            actions = {
-                RosieIconCircleButton(
-                    icon = RosieIconId.WORKFLOW,
-                    contentDescription = "Workflows",
-                    onClick = { controller.push(RosieRoute.Workflows) },
-                )
-            },
-        )
-
-        RosieResponsiveFrame(maxWidth = RosieDimens.MaxReadingWidth) {
-            Box(
+            .background(if (tab == DesktopTab.LIVE_SCREEN) Color.Black else c.canvas),
+        label = "desktopImmersiveShell",
+    ) { isLive ->
+        if (isLive) {
+            // True 100% edge-to-edge full-screen Live Desktop (top bar & controls float over video!)
+            LiveScreenWorkspace(
+                state = state,
+                controller = controller,
+                isScreenActive = isScreenActive && appInForeground,
+                onRequestMicAndRun = onRequestMicAndRun,
+                topBar = { topBarContent(true) },
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = RosieDimens.Gutter, vertical = 6.dp),
-                contentAlignment = Alignment.Center,
+                    .fillMaxSize()
+                    .background(c.canvas)
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding(),
             ) {
-                RosieSegmentedPill(
-                    labels = listOf("Live Screen", "Agent", "Lapel Mic"),
-                    selectedIndex = when (tab) {
-                        DesktopTab.LIVE_SCREEN -> 0
-                        DesktopTab.AGENT -> 1
-                        DesktopTab.LAPEL_MIC -> 2
-                    },
-                    onSelect = { idx ->
-                        tab = when (idx) {
-                            0 -> DesktopTab.LIVE_SCREEN
-                            1 -> DesktopTab.AGENT
-                            else -> DesktopTab.LAPEL_MIC
+                topBarContent(false)
+
+                RosieResponsiveFrame(maxWidth = RosieDimens.MaxReadingWidth, modifier = Modifier.weight(1f)) {
+                    AnimatedContent(
+                        targetState = tab,
+                        transitionSpec = {
+                            val dur = if (reduceMotion) 70 else 170
+                            fadeIn(tween(dur)) togetherWith fadeOut(tween((dur - 30).coerceAtLeast(40)))
+                        },
+                        label = "desktopNonLiveTab",
+                    ) { activeTab ->
+                        when (activeTab) {
+                            DesktopTab.AGENT -> AgentControlBody(
+                                state = state,
+                                controller = controller,
+                                isScreenActive = isScreenActive,
+                                pipEnabled = agentPipEnabled,
+                                onTogglePip = { agentPipEnabled = !agentPipEnabled },
+                                onExpandLive = { tab = DesktopTab.LIVE_SCREEN },
+                                onRequestMicAndRun = onRequestMicAndRun,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+
+                            DesktopTab.LAPEL_MIC -> LapelMicBody(
+                                state = state,
+                                controller = controller,
+                                isScreenActive = isScreenActive,
+                                onRequestMicAndRun = onRequestMicAndRun,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+
+                            DesktopTab.LIVE_SCREEN -> Spacer(Modifier.fillMaxSize())
                         }
-                    },
-                    fillWidth = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        }
-
-        RosieResponsiveFrame(maxWidth = maxContentWidth, modifier = Modifier.weight(1f)) {
-            val reduceMotion = LocalRosieReduceMotion.current
-            AnimatedContent(
-                targetState = tab,
-                transitionSpec = {
-                    val dur = if (reduceMotion) 70 else 190
-                    fadeIn(tween(dur)) togetherWith fadeOut(tween((dur - 30).coerceAtLeast(40)))
-                },
-                label = "desktopTab",
-            ) { activeTab ->
-                when (activeTab) {
-                    DesktopTab.LIVE_SCREEN -> LiveScreenWorkspace(
-                        state = state,
-                        controller = controller,
-                        isScreenActive = isScreenActive && appInForeground,
-                        onRequestMicAndRun = onRequestMicAndRun,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-
-                    DesktopTab.AGENT -> AgentControlBody(
-                        state = state,
-                        controller = controller,
-                        isScreenActive = isScreenActive,
-                        pipEnabled = agentPipEnabled,
-                        onTogglePip = { agentPipEnabled = !agentPipEnabled },
-                        onExpandLive = { tab = DesktopTab.LIVE_SCREEN },
-                        onRequestMicAndRun = onRequestMicAndRun,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-
-                    DesktopTab.LAPEL_MIC -> LapelMicBody(
-                        state = state,
-                        controller = controller,
-                        isScreenActive = isScreenActive,
-                        onRequestMicAndRun = onRequestMicAndRun,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    }
                 }
             }
         }
+    }
+}
+
+private fun desktopTabLabel(tab: DesktopTab): String = when (tab) {
+    DesktopTab.AGENT -> "Agent"
+    DesktopTab.LIVE_SCREEN -> "Live Screen"
+    DesktopTab.LAPEL_MIC -> "Lapel Mic"
+}
+
+@Composable
+private fun DesktopControlTopBar(
+    tab: DesktopTab,
+    overVideo: Boolean,
+    onBack: () -> Unit,
+    onSelectTab: (DesktopTab) -> Unit,
+    onOpenWorkflows: () -> Unit,
+) {
+    val c = LocalRosieColors.current
+    var modeMenuOpen by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (overVideo) Modifier.statusBarsPadding() else Modifier)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RosieIconCircleButton(
+            icon = RosieIconId.BACK,
+            contentDescription = "Back",
+            containerColor = if (overVideo) Color(0x9E12131A) else c.container,
+            onClick = onBack,
+        )
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = "Desktop Control",
+            style = RosieType.ScreenTitle,
+            color = c.inkPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(8.dp))
+
+        // Model-selector-style Mode Dropdown (defaults to Agent; picking Live Screen connects immediately)
+        Box {
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (overVideo) Color(0xB814151D) else c.container)
+                    .clickable { modeMenuOpen = true }
+                    .padding(horizontal = 13.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text(
+                    text = desktopTabLabel(tab),
+                    style = RosieType.RowTitleMedium,
+                    color = c.inkPrimary,
+                    maxLines = 1,
+                )
+                RosieIcon(
+                    id = RosieIconId.CHEVRON_DOWN,
+                    tint = c.inkSecondary,
+                    size = 15.dp,
+                )
+            }
+
+            RosiePopoverMenu(
+                expanded = modeMenuOpen,
+                onDismiss = { modeMenuOpen = false },
+                alignment = Alignment.TopEnd,
+                offsetYDp = 44,
+                pivot = TransformOrigin(1f, 0f),
+            ) {
+                RosiePopoverItem(
+                    title = "Agent",
+                    subtitle = "Autonomous tasks, approvals & activity feed",
+                    leadingIcon = RosieIconId.BRAIN,
+                    selected = tab == DesktopTab.AGENT,
+                    onClick = {
+                        modeMenuOpen = false
+                        onSelectTab(DesktopTab.AGENT)
+                    },
+                )
+                RosiePopoverItem(
+                    title = "Live Screen",
+                    subtitle = "Full-screen low-latency remote desktop",
+                    leadingIcon = RosieIconId.DESKTOP,
+                    selected = tab == DesktopTab.LIVE_SCREEN,
+                    onClick = {
+                        modeMenuOpen = false
+                        onSelectTab(DesktopTab.LIVE_SCREEN)
+                    },
+                )
+                RosiePopoverItem(
+                    title = "Lapel Mic",
+                    subtitle = "Wireless dictation into focused PC window",
+                    leadingIcon = RosieIconId.MIC,
+                    selected = tab == DesktopTab.LAPEL_MIC,
+                    onClick = {
+                        modeMenuOpen = false
+                        onSelectTab(DesktopTab.LAPEL_MIC)
+                    },
+                )
+            }
+        }
+
+        Spacer(Modifier.width(8.dp))
+        RosieIconCircleButton(
+            icon = RosieIconId.WORKFLOW,
+            contentDescription = "Workflows",
+            containerColor = if (overVideo) Color(0x9E12131A) else c.container,
+            onClick = onOpenWorkflows,
+        )
     }
 }
 

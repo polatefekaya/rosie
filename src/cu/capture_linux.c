@@ -206,6 +206,42 @@ static bool lcap_capture_rgba(void     *ctx,
     return false;
 }
 
+static bool lcap_capture_gpu(void          *ctx,
+                             uint64_t       win_id,
+                             RosieGpuFrame *frame_out,
+                             int32_t       *origin_x_out,
+                             int32_t       *origin_y_out,
+                             bool          *has_cursor_out,
+                             uint16_t      *cursor_x_norm_out,
+                             uint16_t      *cursor_y_norm_out) {
+    RosieLinuxCapture *c = (RosieLinuxCapture *)ctx;
+    if (!c || !frame_out || win_id != 0u) return false;
+    if (origin_x_out)      *origin_x_out      = 0;
+    if (origin_y_out)      *origin_y_out      = 0;
+    if (has_cursor_out)    *has_cursor_out    = false;
+    if (cursor_x_norm_out) *cursor_x_norm_out = 5000u;
+    if (cursor_y_norm_out) *cursor_y_norm_out = 5000u;
+
+    bool allow_portal = (c->mode == LCAP_MODE_PORTAL) ||
+                        (c->mode == LCAP_MODE_AUTO && getenv("WAYLAND_DISPLAY") != NULL);
+    if (!allow_portal) return false;
+
+    pthread_mutex_lock(&c->mu);
+    if (!c->portal_tried) {
+        c->portal_tried = true;
+        c->portal = rosie_portal_pw_capture_create();
+    }
+    bool ok = false;
+    if (c->portal) {
+        ok = rosie_portal_pw_capture_grab_gpu(c->portal, 500u, frame_out);
+        if (ok) {
+            rosie_strlcpy(c->active_name, "portal-dmabuf", sizeof(c->active_name));
+        }
+    }
+    pthread_mutex_unlock(&c->mu);
+    return ok;
+}
+
 static bool lcap_list_windows(void *ctx, VwpScreenWindowsMsg *out) {
     RosieLinuxCapture *c = (RosieLinuxCapture *)ctx;
     if (!c || !out) return false;
@@ -248,6 +284,7 @@ RosieLinuxCapture *rosie_linux_capture_create(void) {
     rosie_strlcpy(c->active_name, "idle", sizeof(c->active_name));
     c->vtable.name         = "linux-universal-capture";
     c->vtable.capture_rgba = lcap_capture_rgba;
+    c->vtable.capture_gpu  = lcap_capture_gpu;
     c->vtable.list_windows = lcap_list_windows;
     c->vtable.ctx          = c;
     return c;

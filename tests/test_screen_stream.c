@@ -21,6 +21,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef ROSIE_HAS_DMABUF_VAAPI
+#include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <libavutil/frame.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_drm.h>
+#endif
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -902,15 +910,196 @@ static void test_universal_keymap(void) {
     ASSERT_EQ_INT(rosie_keymap_button_to_evdev(3), ROSIE_EVDEV_BTN_RIGHT);
 }
 
+static void test_precision_pacing_and_udp_reopen(void) {
+    RosieScreenStream st;
+    rosie_screen_stream_init(&st, NULL);
+    rosie_screen_stream_configure(&st, 1920u, 60u, 76u, true);
+    st.last_sent_us = 1000000ULL;
+
+    /* At 60 fps (16666 us interval), remaining wait must be exact (never quantized to 16ms overshoot!) */
+    uint64_t rem1 = rosie_screen_stream_next_wait_us(&st, 1012000ULL);
+    ASSERT_TRUE(rem1 >= 4600ULL && rem1 <= 4700ULL);
+    uint64_t rem2 = rosie_screen_stream_next_wait_us(&st, 1017000ULL);
+    ASSERT_EQ_INT(rem2, 0);
+
+    /* Zero-copy GPU descriptor with ROSIE_GPU_FRAME_NONE fails gracefully (allows CPU fallback) */
+    RosieGpuFrame empty_gpu;
+    memset(&empty_gpu, 0, sizeof(empty_gpu));
+    VwpScreenFrameMsg out_f;
+    ASSERT_EQ_INT(rosie_screen_stream_process_gpu(&st, &empty_gpu, 0, 0, false, 0, 0, 1020000ULL, &out_f),
+                  ROSIE_SFRAME_ERROR);
+    rosie_screen_stream_clear(&st);
+
+    /* Simulate Live Screen close + reopen on same TLS connection: replay reset MUST accept nonceSeq=1! */
+    RosieUdpReplayWin rw;
+    rosie_udp_replay_reset(&rw);
+    ASSERT_TRUE(rosie_udp_replay_check_and_accept(&rw, 1u));
+    ASSERT_TRUE(rosie_udp_replay_check_and_accept(&rw, 500u));
+    ASSERT_TRUE(!rosie_udp_replay_check_and_accept(&rw, 1u)); /* rejected in old session */
+    rosie_udp_replay_reset(&rw); /* server resets on MEDIA_SETUP / STOP */
+    ASSERT_TRUE(rosie_udp_replay_check_and_accept(&rw, 1u));  /* accepted immediately on reopen! */
+}
+
+#ifdef ROSIE_HAS_DMABUF_VAAPI
+static int count_open_fds(void) {
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int cnt = 0;
+    while (readdir(d) != NULL) cnt++;
+    closedir(d);
+    return cnt;
+}
+
+static void test_dmabuf_release_fd(RosieGpuFrame *f) {
+    if (f && f->dmabuf_fd >= 0) {
+        close(f->dmabuf_fd);
+        f->dmabuf_fd = -1;
+    }
+}
+
+/* Real Hardware GPU Zero-Copy DMA-BUF -> VA-API `scale_vaapi` -> AV1 / HEVC / H.264 Test!
+ * Exports a genuine 1920x1080 kernel DRM PRIME DMA-BUF FD from `/dev/dri/renderD128`,
+ * feeds it through `rosie_screen_stream_process_gpu()` (scaling to 1280x720 NV12 100% in VRAM),
+ * validates IDR + static skip + P-frame + mid-GOP Forced-IDR, and proves ZERO FD leaks! */
+static void test_real_hw_dmabuf_zero_copy(void) {
+    if (access("/dev/dri/renderD128", R_OK | W_OK) != 0) return;
+    const RosieVideoEncBackend *vbe = rosie_video_enc_backend();
+    if (!vbe || !vbe->encode_gpu) return;
+    uint8_t avail = vbe->probe_codecs();
+
+    int fds_before = count_open_fds();
+
+    AVBufferRef *va_dev = NULL;
+    if (av_hwdevice_ctx_create(&va_dev, AV_HWDEVICE_TYPE_VAAPI, "/dev/dri/renderD128", NULL, 0) < 0) {
+        return;
+    }
+    AVBufferRef *va_frames = av_hwframe_ctx_alloc(va_dev);
+    ASSERT_TRUE(va_frames != NULL);
+    AVHWFramesContext *fc = (AVHWFramesContext *)va_frames->data;
+    fc->format            = AV_PIX_FMT_VAAPI;
+    fc->sw_format         = AV_PIX_FMT_BGR0;
+    fc->width             = 1920;
+    fc->height            = 1080;
+    fc->initial_pool_size = 2;
+    if (av_hwframe_ctx_init(va_frames) < 0) {
+        av_buffer_unref(&va_frames);
+        av_buffer_unref(&va_dev);
+        return;
+    }
+
+    AVFrame *sw_f  = av_frame_alloc();
+    AVFrame *va_f  = av_frame_alloc();
+    AVFrame *drm_f = av_frame_alloc();
+    ASSERT_TRUE(sw_f && va_f && drm_f);
+    sw_f->format = AV_PIX_FMT_BGR0;
+    sw_f->width  = 1920;
+    sw_f->height = 1080;
+    ASSERT_EQ_INT(av_frame_get_buffer(sw_f, 32), 0);
+    for (int y = 0; y < 1080; y++) {
+        uint8_t *row = sw_f->data[0] + (size_t)y * (size_t)sw_f->linesize[0];
+        for (int x = 0; x < 1920; x++) {
+            row[x * 4 + 0] = (uint8_t)((x * 3 + y) & 0xFF);
+            row[x * 4 + 1] = (uint8_t)((y * 2) & 0xFF);
+            row[x * 4 + 2] = (uint8_t)(((x ^ y) + 40) & 0xFF);
+            row[x * 4 + 3] = 255u;
+        }
+    }
+
+    ASSERT_EQ_INT(av_hwframe_get_buffer(va_frames, va_f, 0), 0);
+    ASSERT_EQ_INT(av_hwframe_transfer_data(va_f, sw_f, 0), 0);
+
+    drm_f->format = AV_PIX_FMT_DRM_PRIME;
+    int map_rc = av_hwframe_map(drm_f, va_f, AV_HWFRAME_MAP_READ);
+    ASSERT_EQ_INT(map_rc, 0);
+    const AVDRMFrameDescriptor *desc = (const AVDRMFrameDescriptor *)drm_f->data[0];
+    ASSERT_TRUE(desc != NULL && desc->nb_objects >= 1 && desc->nb_layers >= 1);
+    ASSERT_TRUE(desc->objects[0].fd >= 0);
+
+    static const VwpScreenCodec k_codecs[3] = { VWP_SCODEC_AV1, VWP_SCODEC_HEVC, VWP_SCODEC_H264 };
+    for (int i = 0; i < 3; i++) {
+        VwpScreenCodec c = k_codecs[i];
+        if (!(avail & rosie_video_codec_bit(c))) continue;
+
+        RosieScreenStream st;
+        rosie_screen_stream_init(&st, NULL);
+        rosie_screen_stream_configure(&st, 1280u, 60u, 76u, true);
+        rosie_screen_stream_set_codec(&st, c);
+
+        /* Helper lambda-style block: build fresh owned dup of the real DMA-BUF FD for each frame */
+        for (int step = 0; step < 4; step++) {
+            RosieGpuFrame gf;
+            memset(&gf, 0, sizeof(gf));
+            gf.kind          = ROSIE_GPU_FRAME_DMABUF;
+            gf.width         = 1920;
+            gf.height        = 1080;
+            gf.frame_seq     = (step == 1) ? 1u : (uint64_t)(step + 1);
+            gf.dmabuf_fd     = fcntl(desc->objects[0].fd, F_DUPFD_CLOEXEC, 0);
+            gf.drm_fourcc    = desc->layers[0].format;
+            gf.drm_modifier  = desc->objects[0].format_modifier;
+            gf.dmabuf_offset = (uint32_t)desc->layers[0].planes[0].offset;
+            gf.dmabuf_stride = (uint32_t)desc->layers[0].planes[0].pitch;
+            gf.release       = test_dmabuf_release_fd;
+            ASSERT_TRUE(gf.dmabuf_fd >= 0);
+
+            if (step == 3) rosie_screen_stream_request_keyframe(&st);
+
+            VwpScreenFrameMsg out;
+            RosieScreenFrameResult res = rosie_screen_stream_process_gpu(
+                &st, &gf, 0, 0, true, 5000u, 5000u, 1000000ULL + (uint64_t)step * 16666ULL, &out);
+            rosie_gpu_frame_release(&gf);
+
+            if (step == 0) {
+                ASSERT_EQ_INT(res, ROSIE_SFRAME_KEYFRAME);
+                ASSERT_TRUE((out.flags & VWP_SFRAME_FLAG_KEYFRAME) != 0u);
+                ASSERT_EQ_INT(out.stream_w, 1280);
+                ASSERT_EQ_INT(out.stream_h, 720);
+                ASSERT_TRUE(out.data != NULL && out.data_len > 64u);
+                printf("  [DMABUF-0COPY] %s (%s) 1080p->720p | IDR: %u B in %u us",
+                       rosie_video_codec_name(c), st.video_impl, (unsigned)out.data_len, (unsigned)out.encode_us);
+                vwp_screen_frame_clear(&out);
+            } else if (step == 1) {
+                /* Same compositor frame_seq -> 0 ns static skip! */
+                ASSERT_EQ_INT(res, ROSIE_SFRAME_UNCHANGED);
+            } else if (step == 2) {
+                ASSERT_TRUE(res == ROSIE_SFRAME_DELTA || res == ROSIE_SFRAME_KEYFRAME);
+                ASSERT_TRUE(out.data != NULL && out.data_len > 16u);
+                printf(" | P: %u B in %u us", (unsigned)out.data_len, (unsigned)out.encode_us);
+                vwp_screen_frame_clear(&out);
+            } else if (step == 3) {
+                ASSERT_EQ_INT(res, ROSIE_SFRAME_KEYFRAME);
+                ASSERT_TRUE((out.flags & VWP_SFRAME_FLAG_KEYFRAME) != 0u);
+                ASSERT_TRUE(out.data != NULL && out.data_len > 64u);
+                printf(" | Forced-IDR: %u B in %u us\n", (unsigned)out.data_len, (unsigned)out.encode_us);
+                vwp_screen_frame_clear(&out);
+            }
+        }
+        rosie_screen_stream_clear(&st);
+    }
+
+    av_frame_free(&drm_f);
+    av_frame_free(&va_f);
+    av_frame_free(&sw_f);
+    av_buffer_unref(&va_frames);
+    av_buffer_unref(&va_dev);
+
+    int fds_after = count_open_fds();
+    ASSERT_EQ_INT(fds_after, fds_before);
+}
+#endif
+
 int main(void) {
-    printf("=== Rosie Slice 4/5/6 Screen Codec, Keymap, VWP1.4, Hardware AV1/HEVC/H.264 & TLS 1.3 E2E Suite ===\n");
+    printf("=== Rosie Slice 4/5/6/7 Screen Codec, DMA-BUF Zero-Copy, Keymap, VWP1.4, HW AV1/HEVC/H.264 & TLS 1.3 Suite ===\n");
     test_universal_keymap();
     test_jpeg_codec_and_downscaler();
     test_vwp13_wire_and_fuzz();
     test_vwp14_frames_and_negotiation();
     test_udp_aead_crypto_replay_and_frag();
+    test_precision_pacing_and_udp_reopen();
     test_screen_stream_engine_and_benchmark();
     test_hw_video_encoders();
+#ifdef ROSIE_HAS_DMABUF_VAAPI
+    test_real_hw_dmabuf_zero_copy();
+#endif
 #ifdef ROSIE_HAS_TLS
     test_tls13_server_screen_and_input_e2e();
 #endif

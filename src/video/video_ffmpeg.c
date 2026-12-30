@@ -20,6 +20,13 @@
 #include <libavutil/log.h>
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
+#ifdef ROSIE_HAS_DMABUF_VAAPI
+#include <drm_fourcc.h>
+#include <libavfilter/avfilter.h>
+#include <libavfilter/buffersink.h>
+#include <libavfilter/buffersrc.h>
+#include <libavutil/hwcontext_drm.h>
+#endif
 
 #include <pthread.h>
 #include <stdio.h>
@@ -47,6 +54,19 @@ struct RosieVideoEnc {
     struct SwsContext *sws;
     int32_t            sws_src_w;
     int32_t            sws_src_h;
+
+#ifdef ROSIE_HAS_DMABUF_VAAPI
+    /* Cached zero-copy GPU DMA-BUF -> VA-API VPP (`scale_vaapi`) pipeline */
+    AVBufferRef       *drm_dev;
+    AVBufferRef       *drm_frames;
+    AVBufferRef       *va_in_frames;
+    AVFilterGraph     *vpp_graph;
+    AVFilterContext   *vpp_src;
+    AVFilterContext   *vpp_sink;
+    int32_t            vpp_src_w;
+    int32_t            vpp_src_h;
+    uint32_t           vpp_fourcc;
+#endif
 };
 
 static const char *vaapi_render_node(void) {
@@ -57,8 +77,26 @@ static const char *vaapi_render_node(void) {
     return NULL;
 }
 
+static void ff_release_dmabuf_vpp(RosieVideoEnc *e) {
+    if (!e) return;
+#ifdef ROSIE_HAS_DMABUF_VAAPI
+    if (e->vpp_graph)    avfilter_graph_free(&e->vpp_graph);
+    e->vpp_src  = NULL;
+    e->vpp_sink = NULL;
+    if (e->va_in_frames) av_buffer_unref(&e->va_in_frames);
+    if (e->drm_frames)   av_buffer_unref(&e->drm_frames);
+    if (e->drm_dev)      av_buffer_unref(&e->drm_dev);
+    e->vpp_src_w  = 0;
+    e->vpp_src_h  = 0;
+    e->vpp_fourcc = 0u;
+#else
+    (void)e;
+#endif
+}
+
 static void ff_release_codec_only(RosieVideoEnc *e) {
     if (!e) return;
+    ff_release_dmabuf_vpp(e);
     if (e->pkt)       av_packet_free(&e->pkt);
     if (e->hw_frame)  av_frame_free(&e->hw_frame);
     if (e->sw_frame)  av_frame_free(&e->sw_frame);
@@ -75,16 +113,15 @@ static void ff_destroy(RosieVideoEnc *e) {
 }
 
 static int vaapi_cqp_for_bitrate(VwpScreenCodec codec, int32_t bitrate_kbps) {
-    /* Map target bitrate tier to constant-quality QP so variable desktop FPS (2..60 fps)
-     * stays razor-sharp without VBR rate-control starvation or macroblock mush. */
+    /* Crisp desktop text & smooth 60fps video CQP tuning for AMD VCN / Intel VA-API. */
     if (codec == VWP_SCODEC_AV1) {
-        if (bitrate_kbps >= 6500) return 96;
-        if (bitrate_kbps >= 4000) return 118;
-        return 140;
+        if (bitrate_kbps >= 9000) return 72;
+        if (bitrate_kbps >= 5500) return 86;
+        return 104;
     }
-    if (bitrate_kbps >= 6500) return 22;
-    if (bitrate_kbps >= 4000) return 26;
-    return 31;
+    if (bitrate_kbps >= 9000) return 20;
+    if (bitrate_kbps >= 5500) return 23;
+    return 27;
 }
 
 static bool try_open_encoder(RosieVideoEnc *e,
@@ -458,11 +495,288 @@ static void ff_set_bitrate(RosieVideoEnc *e, int32_t bitrate_kbps) {
     }
 }
 
+#ifdef ROSIE_HAS_DMABUF_VAAPI
+static enum AVPixelFormat drm_fourcc_to_av_swfmt(uint32_t fourcc) {
+    switch (fourcc) {
+    case DRM_FORMAT_XRGB8888: return AV_PIX_FMT_BGR0;
+    case DRM_FORMAT_ARGB8888: return AV_PIX_FMT_BGRA;
+    case DRM_FORMAT_XBGR8888: return AV_PIX_FMT_RGB0;
+    case DRM_FORMAT_ABGR8888: return AV_PIX_FMT_RGBA;
+    case DRM_FORMAT_NV12:     return AV_PIX_FMT_NV12;
+    default:                  return AV_PIX_FMT_NONE;
+    }
+}
+
+static void dmabuf_desc_noop_free(void *opaque, uint8_t *data) {
+    (void)opaque;
+    (void)data;
+}
+
+static bool ensure_dmabuf_vpp(RosieVideoEnc *e, int32_t src_w, int32_t src_h, uint32_t fourcc) {
+    if (!e || !e->use_vaapi || !e->hw_dev) return false;
+    if (e->vpp_graph && e->vpp_src_w == src_w && e->vpp_src_h == src_h && e->vpp_fourcc == fourcc) {
+        return true;
+    }
+    ff_release_dmabuf_vpp(e);
+
+    enum AVPixelFormat sw_fmt = drm_fourcc_to_av_swfmt(fourcc);
+    if (sw_fmt == AV_PIX_FMT_NONE) return false;
+
+    const char *node = vaapi_render_node();
+    if (!node || av_hwdevice_ctx_create(&e->drm_dev, AV_HWDEVICE_TYPE_DRM, node, NULL, 0) < 0) {
+        ff_release_dmabuf_vpp(e);
+        return false;
+    }
+
+    e->drm_frames = av_hwframe_ctx_alloc(e->drm_dev);
+    if (!e->drm_frames) {
+        ff_release_dmabuf_vpp(e);
+        return false;
+    }
+    AVHWFramesContext *dfc = (AVHWFramesContext *)e->drm_frames->data;
+    dfc->format    = AV_PIX_FMT_DRM_PRIME;
+    dfc->sw_format = sw_fmt;
+    dfc->width     = src_w;
+    dfc->height    = src_h;
+    if (av_hwframe_ctx_init(e->drm_frames) < 0) {
+        ff_release_dmabuf_vpp(e);
+        return false;
+    }
+
+    if (av_hwframe_ctx_create_derived(&e->va_in_frames, AV_PIX_FMT_VAAPI,
+                                      e->hw_dev, e->drm_frames, 0) < 0) {
+        ff_release_dmabuf_vpp(e);
+        return false;
+    }
+
+    e->vpp_graph = avfilter_graph_alloc();
+    if (!e->vpp_graph) {
+        ff_release_dmabuf_vpp(e);
+        return false;
+    }
+    e->vpp_graph->nb_threads = 1;
+
+    const AVFilter *f_buf  = avfilter_get_by_name("buffer");
+    const AVFilter *f_scl  = avfilter_get_by_name("scale_vaapi");
+    const AVFilter *f_sink = avfilter_get_by_name("buffersink");
+    if (!f_buf || !f_scl || !f_sink) {
+        ff_release_dmabuf_vpp(e);
+        return false;
+    }
+
+    e->vpp_src = avfilter_graph_alloc_filter(e->vpp_graph, f_buf, "in");
+    if (!e->vpp_src) {
+        ff_release_dmabuf_vpp(e);
+        return false;
+    }
+
+    AVBufferSrcParameters *par = av_buffersrc_parameters_alloc();
+    if (!par) {
+        ff_release_dmabuf_vpp(e);
+        return false;
+    }
+    par->format              = AV_PIX_FMT_VAAPI;
+    par->width               = src_w;
+    par->height              = src_h;
+    par->time_base           = (AVRational){ 1, e->fps > 0 ? e->fps : 60 };
+    par->sample_aspect_ratio = (AVRational){ 1, 1 };
+    par->hw_frames_ctx       = e->va_in_frames;
+    int prc = av_buffersrc_parameters_set(e->vpp_src, par);
+    av_free(par);
+    if (prc < 0 || avfilter_init_str(e->vpp_src, NULL) < 0) {
+        ff_release_dmabuf_vpp(e);
+        return false;
+    }
+
+    char scl_args[128];
+    snprintf(scl_args, sizeof(scl_args), "w=%d:h=%d:format=nv12", e->width, e->height);
+    AVFilterContext *scl_ctx = NULL;
+    if (avfilter_graph_create_filter(&scl_ctx, f_scl, "vpp", scl_args, NULL, e->vpp_graph) < 0) {
+        ff_release_dmabuf_vpp(e);
+        return false;
+    }
+    scl_ctx->hw_device_ctx = av_buffer_ref(e->hw_dev);
+
+    if (avfilter_graph_create_filter(&e->vpp_sink, f_sink, "out", NULL, NULL, e->vpp_graph) < 0) {
+        ff_release_dmabuf_vpp(e);
+        return false;
+    }
+    if (avfilter_link(e->vpp_src, 0, scl_ctx, 0) < 0 ||
+        avfilter_link(scl_ctx, 0, e->vpp_sink, 0) < 0 ||
+        avfilter_graph_config(e->vpp_graph, NULL) < 0) {
+        ff_release_dmabuf_vpp(e);
+        return false;
+    }
+
+    e->vpp_src_w  = src_w;
+    e->vpp_src_h  = src_h;
+    e->vpp_fourcc = fourcc;
+    return true;
+}
+
+static bool ff_encode_gpu(RosieVideoEnc       *e,
+                          const RosieGpuFrame *gpu,
+                          bool                 force_idr,
+                          uint8_t            **out_buf,
+                          size_t              *out_len,
+                          bool                *is_idr_out) {
+    if (!e || !e->ctx || !e->use_vaapi || !gpu || !out_buf || !out_len) return false;
+    if (gpu->kind != ROSIE_GPU_FRAME_DMABUF || gpu->dmabuf_fd < 0 ||
+        gpu->width <= 0 || gpu->height <= 0) {
+        return false;
+    }
+    *out_buf = NULL;
+    *out_len = 0u;
+    if (is_idr_out) *is_idr_out = false;
+
+    if (!ensure_dmabuf_vpp(e, gpu->width, gpu->height, gpu->drm_fourcc)) {
+        return false;
+    }
+
+    AVDRMFrameDescriptor desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.nb_objects = 1;
+    desc.objects[0].fd = gpu->dmabuf_fd;
+    desc.objects[0].size = (size_t)gpu->dmabuf_stride * (size_t)gpu->height + (size_t)gpu->dmabuf_offset;
+    desc.objects[0].format_modifier = gpu->drm_modifier;
+    desc.nb_layers = 1;
+    desc.layers[0].format = gpu->drm_fourcc;
+    desc.layers[0].nb_planes = 1;
+    desc.layers[0].planes[0].object_index = 0;
+    desc.layers[0].planes[0].offset = (ptrdiff_t)gpu->dmabuf_offset;
+    desc.layers[0].planes[0].pitch  = (ptrdiff_t)gpu->dmabuf_stride;
+
+    AVFrame *drm_f = av_frame_alloc();
+    AVFrame *va_in = av_frame_alloc();
+    AVFrame *va_nv = av_frame_alloc();
+    if (!drm_f || !va_in || !va_nv) {
+        av_frame_free(&drm_f);
+        av_frame_free(&va_in);
+        av_frame_free(&va_nv);
+        return false;
+    }
+
+    drm_f->format        = AV_PIX_FMT_DRM_PRIME;
+    drm_f->width         = gpu->width;
+    drm_f->height        = gpu->height;
+    drm_f->hw_frames_ctx = av_buffer_ref(e->drm_frames);
+    drm_f->buf[0]        = av_buffer_create((uint8_t *)&desc, sizeof(desc), dmabuf_desc_noop_free, NULL, 0);
+    if (!drm_f->buf[0]) {
+        av_frame_free(&va_nv);
+        av_frame_free(&va_in);
+        av_frame_free(&drm_f);
+        return false;
+    }
+    drm_f->data[0]       = drm_f->buf[0]->data;
+
+    va_in->format        = AV_PIX_FMT_VAAPI;
+    va_in->hw_frames_ctx = av_buffer_ref(e->va_in_frames);
+
+    bool ok = false;
+    if (av_hwframe_map(va_in, drm_f, AV_HWFRAME_MAP_READ) == 0) {
+        va_in->width  = gpu->width;
+        va_in->height = gpu->height;
+        va_in->pts    = e->pts;
+        if (av_buffersrc_add_frame_flags(e->vpp_src, va_in, AV_BUFFERSRC_FLAG_PUSH) >= 0 &&
+            av_buffersink_get_frame(e->vpp_sink, va_nv) >= 0) {
+            va_nv->pts       = e->pts++;
+            va_nv->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+#if LIBAVUTIL_VERSION_MAJOR >= 58
+            if (force_idr) va_nv->flags |= AV_FRAME_FLAG_KEY;
+            else           va_nv->flags &= ~AV_FRAME_FLAG_KEY;
+#endif
+            if (avcodec_send_frame(e->ctx, va_nv) == 0) {
+                av_packet_unref(e->pkt);
+                if (avcodec_receive_packet(e->ctx, e->pkt) == 0 && e->pkt->size > 0) {
+                    bool is_key = (e->pkt->flags & AV_PKT_FLAG_KEY) != 0;
+                    if (force_idr && !is_key && e->enc_name[0] != '\0') {
+                        /* Genuine zero-copy mid-GOP IDR reopen (e.g. av1_vaapi on RDNA4) */
+                        char saved_name[32];
+                        rosie_strlcpy(saved_name, e->enc_name, sizeof(saved_name));
+                        int32_t saved_w   = e->width;
+                        int32_t saved_h   = e->height;
+                        int32_t saved_fps = e->fps;
+                        int32_t saved_br  = e->bitrate_kbps;
+                        av_frame_unref(va_nv);
+                        av_frame_unref(va_in);
+                        ff_release_codec_only(e);
+                        if (try_open_encoder(e, saved_name, true, saved_w, saved_h, saved_fps, saved_br) &&
+                            ensure_dmabuf_vpp(e, gpu->width, gpu->height, gpu->drm_fourcc)) {
+                            av_frame_unref(drm_f);
+                            drm_f->format        = AV_PIX_FMT_DRM_PRIME;
+                            drm_f->width         = gpu->width;
+                            drm_f->height        = gpu->height;
+                            drm_f->hw_frames_ctx = av_buffer_ref(e->drm_frames);
+                            drm_f->buf[0]        = av_buffer_create((uint8_t *)&desc, sizeof(desc),
+                                                                    dmabuf_desc_noop_free, NULL, 0);
+                            drm_f->data[0]       = drm_f->buf[0] ? drm_f->buf[0]->data : NULL;
+                            va_in->format        = AV_PIX_FMT_VAAPI;
+                            va_in->hw_frames_ctx = av_buffer_ref(e->va_in_frames);
+                            if (drm_f->data[0] && av_hwframe_map(va_in, drm_f, AV_HWFRAME_MAP_READ) == 0) {
+                                va_in->width  = gpu->width;
+                                va_in->height = gpu->height;
+                                va_in->pts    = e->pts;
+                                if (av_buffersrc_add_frame_flags(e->vpp_src, va_in, AV_BUFFERSRC_FLAG_PUSH) >= 0 &&
+                                    av_buffersink_get_frame(e->vpp_sink, va_nv) >= 0) {
+                                    va_nv->pts       = e->pts++;
+                                    va_nv->pict_type = AV_PICTURE_TYPE_I;
+#if LIBAVUTIL_VERSION_MAJOR >= 58
+                                    va_nv->flags |= AV_FRAME_FLAG_KEY;
+#endif
+                                    if (avcodec_send_frame(e->ctx, va_nv) == 0) {
+                                        av_packet_unref(e->pkt);
+                                        if (avcodec_receive_packet(e->ctx, e->pkt) == 0 && e->pkt->size > 0) {
+                                            is_key = (e->pkt->flags & AV_PKT_FLAG_KEY) != 0;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (e->pkt && e->pkt->size > 0) {
+                        size_t extra = 0u;
+                        if (is_key && e->ctx->extradata && e->ctx->extradata_size > 0 &&
+                            (e->codec_id == VWP_SCODEC_H264 || e->codec_id == VWP_SCODEC_HEVC)) {
+                            if ((size_t)e->pkt->size < (size_t)e->ctx->extradata_size ||
+                                memcmp(e->pkt->data, e->ctx->extradata, (size_t)e->ctx->extradata_size) != 0) {
+                                extra = (size_t)e->ctx->extradata_size;
+                            }
+                        }
+                        size_t total = extra + (size_t)e->pkt->size;
+                        uint8_t *buf = (uint8_t *)malloc(total);
+                        if (buf) {
+                            if (extra > 0u) memcpy(buf, e->ctx->extradata, extra);
+                            memcpy(buf + extra, e->pkt->data, (size_t)e->pkt->size);
+                            *out_buf = buf;
+                            *out_len = total;
+                            if (is_idr_out) *is_idr_out = is_key;
+                            ok = true;
+                        }
+                        av_packet_unref(e->pkt);
+                    }
+                }
+            }
+        }
+    }
+
+    av_frame_free(&va_nv);
+    av_frame_free(&va_in);
+    av_frame_free(&drm_f);
+    return ok;
+}
+#endif /* ROSIE_HAS_DMABUF_VAAPI */
+
 static const RosieVideoEncBackend k_ffmpeg_video_enc = {
     .name         = "ffmpeg-hw-video",
     .probe_codecs = ff_probe_codecs,
     .create       = ff_create,
     .encode_rgba  = ff_encode_rgba,
+#ifdef ROSIE_HAS_DMABUF_VAAPI
+    .encode_gpu   = ff_encode_gpu,
+#else
+    .encode_gpu   = NULL,
+#endif
     .set_bitrate  = ff_set_bitrate,
     .destroy      = ff_destroy,
 };

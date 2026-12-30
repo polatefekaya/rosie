@@ -9,6 +9,8 @@
 #ifndef ROSIE_CU_CAPTURE_PORTAL_PW_H
 #define ROSIE_CU_CAPTURE_PORTAL_PW_H
 
+#include "core/rosie_video_enc.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -23,6 +25,13 @@ bool rosie_portal_pw_available(void);
 
 /* Create and start a Portal + PipeWire capture session. Returns NULL if unavailable or cancelled. */
 RosiePortalPwCapture *rosie_portal_pw_capture_create(void);
+
+/* Zero-copy GPU DMA-BUF grab when compositor delivers `SPA_DATA_DmaBuf`.
+ * Caller releases `*out` with `rosie_gpu_frame_release(out)`. Returns false if the compositor
+ * is delivering CPU SHM frames (caller should use `rosie_portal_pw_capture_grab()`). */
+bool rosie_portal_pw_capture_grab_gpu(RosiePortalPwCapture *c,
+                                      uint32_t              timeout_ms,
+                                      RosieGpuFrame        *out);
 
 /* Copy the latest compositor-pushed RGBA8 frame (blocks up to `timeout_ms` only for the very first
  * frame). Caller frees `*rgba_out` with `free()`. Returns false if the portal stream closed. */

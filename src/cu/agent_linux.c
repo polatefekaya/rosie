@@ -8130,10 +8130,42 @@ static bool linux_stream_list_windows(void *ctx, VwpScreenWindowsMsg *out) {
     return (be && be->list_windows) ? be->list_windows(be->ctx, out) : false;
 }
 
+static bool linux_stream_capture_gpu(void          *ctx,
+                                     uint64_t       win_id,
+                                     RosieGpuFrame *frame_out,
+                                     int32_t       *origin_x_out,
+                                     int32_t       *origin_y_out,
+                                     bool          *has_cursor_out,
+                                     uint16_t      *cursor_x_norm_out,
+                                     uint16_t      *cursor_y_norm_out) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (!la || !frame_out) return false;
+    pthread_mutex_lock(&la->stream_cap_mu);
+    if (!la->universal_cap) la->universal_cap = rosie_linux_capture_create();
+    RosieLinuxCapture *ucap = la->universal_cap;
+    pthread_mutex_unlock(&la->stream_cap_mu);
+
+    const RosieScreenCaptureBackend *be = rosie_linux_capture_backend(ucap);
+    if (!be || !be->capture_gpu) return false;
+    bool got = be->capture_gpu(be->ctx, win_id, frame_out, origin_x_out, origin_y_out,
+                               has_cursor_out, cursor_x_norm_out, cursor_y_norm_out);
+    if (got && win_id == 0u && has_cursor_out && !(*has_cursor_out) &&
+        cursor_x_norm_out && cursor_y_norm_out && frame_out->width > 0 && frame_out->height > 0) {
+        int32_t cx = 0, cy = 0;
+        if (linux_query_cursor_fast(&cx, &cy)) {
+            *has_cursor_out    = true;
+            *cursor_x_norm_out = rosie_remote_px_to_norm(cx, 0, frame_out->width);
+            *cursor_y_norm_out = rosie_remote_px_to_norm(cy, 0, frame_out->height);
+        }
+    }
+    return got;
+}
+
 const RosieScreenCaptureBackend *rosie_linux_agent_screen_capture_backend(RosieLinuxAgent *la) {
     if (!la) return NULL;
     la->stream_cap_be.name         = "linux-universal-stream";
     la->stream_cap_be.capture_rgba = linux_stream_capture_rgba;
+    la->stream_cap_be.capture_gpu  = linux_stream_capture_gpu;
     la->stream_cap_be.list_windows = linux_stream_list_windows;
     la->stream_cap_be.ctx          = la;
     return &la->stream_cap_be;

@@ -9,9 +9,14 @@
 
 #ifdef ROSIE_HAS_PIPEWIRE
 #include <pipewire/pipewire.h>
+#include <spa/param/buffers.h>
 #include <spa/param/video/format-utils.h>
 #include <spa/param/video/raw.h>
 #include <spa/pod/builder.h>
+#include <spa/pod/iter.h>
+#ifdef ROSIE_HAS_DMABUF_VAAPI
+#include <drm_fourcc.h>
+#endif
 #endif
 
 #include <errno.h>
@@ -50,6 +55,11 @@ bool rosie_portal_pw_available(void) {
 #ifndef ROSIE_HAS_PIPEWIRE
 
 RosiePortalPwCapture *rosie_portal_pw_capture_create(void) { return NULL; }
+bool rosie_portal_pw_capture_grab_gpu(RosiePortalPwCapture *c, uint32_t timeout_ms,
+                                      RosieGpuFrame *out) {
+    (void)c; (void)timeout_ms; (void)out;
+    return false;
+}
 bool rosie_portal_pw_capture_grab(RosiePortalPwCapture *c, uint32_t timeout_ms,
                                   uint8_t **rgba_out, int32_t *w_out, int32_t *h_out,
                                   int32_t *stride_out) {
@@ -122,7 +132,7 @@ static bool portal_call_request(GDBusConnection *bus,
     PortalSyncWait w = { .loop = loop, .done = false, .code = 2u, .results = NULL };
     guint sub = g_dbus_connection_signal_subscribe(
         bus, SC_PORTAL_BUS, SC_REQ_IFACE, "Response", req_path,
-        NULL, G_DBUS_SIGNAL_FLAGS_NO_MATCH_RULE, on_portal_response, &w, NULL
+        NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_portal_response, &w, NULL
     );
     GSource *tm = g_timeout_source_new(timeout_ms);
     g_source_set_callback(tm, on_portal_timeout, &w, NULL);
@@ -208,7 +218,47 @@ struct RosiePortalPwCapture {
     int32_t                height;
     uint64_t               frame_seq;
     bool                   stream_closed;
+
+    /* Zero-copy DMA-BUF latest-frame slot (owned FD, closed on overwrite or destroy) */
+    int                    dmabuf_fd;
+    uint32_t               dmabuf_fourcc;
+    uint64_t               dmabuf_modifier;
+    uint32_t               dmabuf_offset;
+    uint32_t               dmabuf_stride;
+    bool                   has_dmabuf_modifier;
+    bool                   dmabuf_logged;
 };
+
+#ifndef DRM_FORMAT_XRGB8888
+#define DRM_FORMAT_XRGB8888 0x34325258u /* 'XR24' == SPA_VIDEO_FORMAT_BGRx */
+#define DRM_FORMAT_ARGB8888 0x34325241u /* 'AR24' == SPA_VIDEO_FORMAT_BGRA */
+#define DRM_FORMAT_XBGR8888 0x34324258u /* 'XB24' == SPA_VIDEO_FORMAT_RGBx */
+#define DRM_FORMAT_ABGR8888 0x34324241u /* 'AB24' == SPA_VIDEO_FORMAT_RGBA */
+#endif
+#ifndef DRM_FORMAT_MOD_LINEAR
+#define DRM_FORMAT_MOD_LINEAR  0ULL
+#endif
+#ifndef DRM_FORMAT_MOD_INVALID
+#define DRM_FORMAT_MOD_INVALID 0x00ffffffffffffffULL
+#endif
+
+static uint32_t spa_format_to_drm_fourcc(uint32_t spa_fmt) {
+    switch (spa_fmt) {
+    case SPA_VIDEO_FORMAT_BGRx: return DRM_FORMAT_XRGB8888;
+    case SPA_VIDEO_FORMAT_BGRA: return DRM_FORMAT_ARGB8888;
+    case SPA_VIDEO_FORMAT_RGBx: return DRM_FORMAT_XBGR8888;
+    case SPA_VIDEO_FORMAT_RGBA: return DRM_FORMAT_ABGR8888;
+    default:                    return 0u;
+    }
+}
+
+static void release_dmabuf_frame(RosieGpuFrame *f) {
+    if (!f) return;
+    if (f->dmabuf_fd >= 0) {
+        close(f->dmabuf_fd);
+        f->dmabuf_fd = -1;
+    }
+}
 
 static bool g_pw_vid_init = false;
 
@@ -247,6 +297,36 @@ static void on_pw_param_changed(void *ud, uint32_t id, const struct spa_pod *par
     }
     if (spa_format_video_raw_parse(param, &c->vid_info.info.raw) < 0) return;
     c->has_format = true;
+
+    const struct spa_pod_prop *mod_prop =
+        spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier);
+    if (mod_prop && mod_prop->value.type == SPA_TYPE_Long) {
+        int64_t m = 0;
+        if (spa_pod_get_long(&mod_prop->value, &m) == 0) {
+            c->dmabuf_modifier     = (uint64_t)m;
+            c->has_dmabuf_modifier = true;
+        }
+    } else {
+        c->dmabuf_modifier     = DRM_FORMAT_MOD_LINEAR;
+        c->has_dmabuf_modifier = false;
+    }
+
+    /* Advertise zero-copy DMA-BUF + SHM MemFd/MemPtr buffer support to PipeWire! */
+    uint8_t bbuf[512];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(bbuf, sizeof(bbuf));
+    int32_t data_types = (1 << SPA_DATA_DmaBuf) | (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+    const struct spa_pod *bparams[1] = {
+        (const struct spa_pod *)spa_pod_builder_add_object(
+            &b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+            SPA_PARAM_BUFFERS_buffers,  SPA_POD_CHOICE_RANGE_Int(4, 2, 8),
+            SPA_PARAM_BUFFERS_blocks,   SPA_POD_Int(1),
+            SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(data_types)
+        ),
+    };
+#pragma GCC diagnostic pop
+    (void)pw_stream_update_params(c->stream, bparams, 1);
 }
 
 static void on_pw_state_changed(void *ud, enum pw_stream_state old_s,
@@ -277,32 +357,64 @@ static void on_pw_process(void *ud) {
     if (!b) return;
 
     struct spa_buffer *buf = b->buffer;
-    if (c->has_format && buf && buf->n_datas > 0u && buf->datas[0].data != NULL &&
-        buf->datas[0].chunk != NULL && buf->datas[0].chunk->size > 0u) {
+    if (c->has_format && buf && buf->n_datas > 0u && buf->datas[0].chunk != NULL) {
         int32_t w = (int32_t)c->vid_info.info.raw.size.width;
         int32_t h = (int32_t)c->vid_info.info.raw.size.height;
         int32_t stride = buf->datas[0].chunk->stride;
         if (stride <= 0) stride = w * 4;
-        size_t need = (size_t)w * (size_t)h * 4u;
-        if (w > 0 && h > 0 && w <= 8192 && h <= 8192 &&
-            buf->datas[0].chunk->size >= (uint32_t)((size_t)stride * (size_t)h)) {
-            const uint8_t *src = (const uint8_t *)buf->datas[0].data + buf->datas[0].chunk->offset;
-            pthread_mutex_lock(&c->mu);
-            if (need > c->rgba_cap) {
-                uint8_t *nb = (uint8_t *)realloc(c->rgba, need);
-                if (nb) {
-                    c->rgba     = nb;
-                    c->rgba_cap = need;
+
+        /* Fast Path 1: Zero-copy GPU DMA-BUF FD (0 CPU pixel copies!) */
+        if (buf->datas[0].type == SPA_DATA_DmaBuf && buf->datas[0].fd >= 0 &&
+            w > 0 && h > 0 && w <= 8192 && h <= 8192) {
+            uint32_t fourcc = spa_format_to_drm_fourcc(c->vid_info.info.raw.format);
+            if (fourcc != 0u) {
+                int dup_fd = fcntl((int)buf->datas[0].fd, F_DUPFD_CLOEXEC, 0);
+                if (dup_fd >= 0) {
+                    pthread_mutex_lock(&c->mu);
+                    if (c->dmabuf_fd >= 0) close(c->dmabuf_fd);
+                    c->dmabuf_fd     = dup_fd;
+                    c->dmabuf_fourcc = fourcc;
+                    c->dmabuf_offset = buf->datas[0].chunk->offset;
+                    c->dmabuf_stride = (uint32_t)stride;
+                    c->width         = w;
+                    c->height        = h;
+                    c->frame_seq++;
+                    if (!c->dmabuf_logged) {
+                        c->dmabuf_logged = true;
+                        fprintf(stderr, "rosie-capture: PipeWire zero-copy DMA-BUF active (%dx%d, fourcc=0x%08x, mod=0x%llx)\n",
+                                w, h, fourcc, (unsigned long long)c->dmabuf_modifier);
+                    }
+                    pthread_cond_broadcast(&c->cv);
+                    pthread_mutex_unlock(&c->mu);
                 }
             }
-            if (c->rgba && c->rgba_cap >= need) {
-                convert_pixels_to_rgba(src, stride, c->rgba, w, h, c->vid_info.info.raw.format);
-                c->width  = w;
-                c->height = h;
-                c->frame_seq++;
-                pthread_cond_broadcast(&c->cv);
+        } else if (buf->datas[0].data != NULL && buf->datas[0].chunk->size > 0u) {
+            /* Fast Path 2: CPU SHM MemFd/MemPtr fallback */
+            size_t need = (size_t)w * (size_t)h * 4u;
+            if (w > 0 && h > 0 && w <= 8192 && h <= 8192 &&
+                buf->datas[0].chunk->size >= (uint32_t)((size_t)stride * (size_t)h)) {
+                const uint8_t *src = (const uint8_t *)buf->datas[0].data + buf->datas[0].chunk->offset;
+                pthread_mutex_lock(&c->mu);
+                if (c->dmabuf_fd >= 0) {
+                    close(c->dmabuf_fd);
+                    c->dmabuf_fd = -1;
+                }
+                if (need > c->rgba_cap) {
+                    uint8_t *nb = (uint8_t *)realloc(c->rgba, need);
+                    if (nb) {
+                        c->rgba     = nb;
+                        c->rgba_cap = need;
+                    }
+                }
+                if (c->rgba && c->rgba_cap >= need) {
+                    convert_pixels_to_rgba(src, stride, c->rgba, w, h, c->vid_info.info.raw.format);
+                    c->width  = w;
+                    c->height = h;
+                    c->frame_seq++;
+                    pthread_cond_broadcast(&c->cv);
+                }
+                pthread_mutex_unlock(&c->mu);
             }
-            pthread_mutex_unlock(&c->mu);
         }
     }
     pw_stream_queue_buffer(c->stream, b);
@@ -441,10 +553,12 @@ RosiePortalPwCapture *rosie_portal_pw_capture_create(void) {
         g_object_unref(bus);
         return NULL;
     }
-    c->bus            = bus;
-    c->session_handle = session_handle;
-    c->pw_fd          = pw_fd;
-    c->node_id        = node_id;
+    c->bus             = bus;
+    c->session_handle  = session_handle;
+    c->pw_fd           = pw_fd;
+    c->node_id         = node_id;
+    c->dmabuf_fd       = -1;
+    c->dmabuf_modifier = DRM_FORMAT_MOD_LINEAR;
     pthread_mutex_init(&c->mu, NULL);
     pthread_condattr_t cattr;
     pthread_condattr_init(&cattr);
@@ -485,7 +599,7 @@ RosiePortalPwCapture *rosie_portal_pw_capture_create(void) {
     }
     pw_stream_add_listener(c->stream, &c->stream_listener, &k_pw_vid_events, c);
 
-    uint8_t pod_buf[1024];
+    uint8_t pod_buf[1536];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
     struct spa_rectangle def_size = SPA_RECTANGLE(1920, 1080);
     struct spa_rectangle min_size = SPA_RECTANGLE(64, 64);
@@ -496,7 +610,27 @@ RosiePortalPwCapture *rosie_portal_pw_capture_create(void) {
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
-    const struct spa_pod *params[1] = {
+    /* Offer Format 0 with DRM modifier (enables zero-copy GPU DMA-BUF on Hyprland/KWin/Mutter)
+     * and Format 1 without modifier (universal SHM MemFd fallback if DMA-BUF isn't offered). */
+    const struct spa_pod *params[2] = {
+        (const struct spa_pod *)spa_pod_builder_add_object(
+            &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+            SPA_FORMAT_mediaType,    SPA_POD_Id(SPA_MEDIA_TYPE_video),
+            SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+            SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(
+                5,
+                SPA_VIDEO_FORMAT_BGRx,
+                SPA_VIDEO_FORMAT_BGRx,
+                SPA_VIDEO_FORMAT_BGRA,
+                SPA_VIDEO_FORMAT_RGBx,
+                SPA_VIDEO_FORMAT_RGBA),
+            SPA_FORMAT_VIDEO_modifier, SPA_POD_CHOICE_ENUM_Long(
+                2,
+                (int64_t)DRM_FORMAT_MOD_LINEAR,
+                (int64_t)DRM_FORMAT_MOD_LINEAR),
+            SPA_FORMAT_VIDEO_size,      SPA_POD_CHOICE_RANGE_Rectangle(&def_size, &min_size, &max_size),
+            SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&def_fps, &min_fps, &max_fps)
+        ),
         (const struct spa_pod *)spa_pod_builder_add_object(
             &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
             SPA_FORMAT_mediaType,    SPA_POD_Id(SPA_MEDIA_TYPE_video),
@@ -518,7 +652,7 @@ RosiePortalPwCapture *rosie_portal_pw_capture_create(void) {
         PW_STREAM_FLAG_AUTOCONNECT |
         PW_STREAM_FLAG_MAP_BUFFERS;
 
-    if (pw_stream_connect(c->stream, PW_DIRECTION_INPUT, c->node_id, sflags, params, 1) < 0) {
+    if (pw_stream_connect(c->stream, PW_DIRECTION_INPUT, c->node_id, sflags, params, 2) < 0) {
         pw_thread_loop_unlock(c->loop);
         rosie_portal_pw_capture_destroy(c);
         return NULL;
@@ -532,6 +666,46 @@ RosiePortalPwCapture *rosie_portal_pw_capture_create(void) {
     fprintf(stderr, "rosie-capture: XDG ScreenCast Portal + PipeWire push stream active (node=%u)\n",
             (unsigned)c->node_id);
     return c;
+}
+
+bool rosie_portal_pw_capture_grab_gpu(RosiePortalPwCapture *c,
+                                      uint32_t              timeout_ms,
+                                      RosieGpuFrame        *out) {
+    if (!c || !out) return false;
+    memset(out, 0, sizeof(*out));
+    out->dmabuf_fd = -1;
+
+    pthread_mutex_lock(&c->mu);
+    if (c->frame_seq == 0u && !c->stream_closed && timeout_ms > 0u) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t ns = (uint64_t)ts.tv_nsec + (uint64_t)timeout_ms * 1000000ULL;
+        ts.tv_sec  += (time_t)(ns / 1000000000ULL);
+        ts.tv_nsec  = (long)(ns % 1000000000ULL);
+        while (c->frame_seq == 0u && !c->stream_closed) {
+            if (pthread_cond_timedwait(&c->cv, &c->mu, &ts) == ETIMEDOUT) break;
+        }
+    }
+    bool ok = false;
+    if (!c->stream_closed && c->dmabuf_fd >= 0 && c->width > 0 && c->height > 0 &&
+        c->dmabuf_fourcc != 0u) {
+        int dup_fd = fcntl(c->dmabuf_fd, F_DUPFD_CLOEXEC, 0);
+        if (dup_fd >= 0) {
+            out->kind          = ROSIE_GPU_FRAME_DMABUF;
+            out->width         = c->width;
+            out->height        = c->height;
+            out->frame_seq     = c->frame_seq;
+            out->dmabuf_fd     = dup_fd;
+            out->drm_fourcc    = c->dmabuf_fourcc;
+            out->drm_modifier  = c->dmabuf_modifier;
+            out->dmabuf_offset = c->dmabuf_offset;
+            out->dmabuf_stride = c->dmabuf_stride;
+            out->release       = release_dmabuf_frame;
+            ok = true;
+        }
+    }
+    pthread_mutex_unlock(&c->mu);
+    return ok;
 }
 
 bool rosie_portal_pw_capture_grab(RosiePortalPwCapture *c,
@@ -611,6 +785,10 @@ void rosie_portal_pw_capture_destroy(RosiePortalPwCapture *c) {
     if (c->bus) g_object_unref(c->bus);
     pthread_cond_destroy(&c->cv);
     pthread_mutex_destroy(&c->mu);
+    if (c->dmabuf_fd >= 0) {
+        close(c->dmabuf_fd);
+        c->dmabuf_fd = -1;
+    }
     free(c->rgba);
     free(c);
 }

@@ -10,6 +10,7 @@ import dev.rosie.android.net.VwpProtocol
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -86,6 +87,7 @@ class HardwareVideoDecoder(
     private val latest = AtomicReference<HwVideoTelemetry?>(null)
     private val active = AtomicBoolean(false)
     private val genCounter = AtomicLong(0L)
+    private val pendingFrames = AtomicInteger(0)
 
     // Owned exclusively by `executor` thread
     private var codec: MediaCodec? = null
@@ -168,9 +170,20 @@ class HardwareVideoDecoder(
         ) {
             return
         }
+        // Keep decoder queue strictly shallow (<= 3 frames) so VPU stalls never build latency lag!
+        if (!msg.isKeyframe && pendingFrames.get() >= 3) {
+            continuity.markPacketLoss()
+            requestIdrThrottled(msg.frameSeq)
+            return
+        }
+        pendingFrames.incrementAndGet()
         executor.execute {
-            if (!active.get()) return@execute
-            decodeFrameOnWorker(msg)
+            try {
+                if (!active.get()) return@execute
+                decodeFrameOnWorker(msg)
+            } finally {
+                pendingFrames.decrementAndGet()
+            }
         }
     }
 
@@ -227,10 +240,10 @@ class HardwareVideoDecoder(
                 }
             }
 
-            // Immediately drain any ready output frames directly to the GPU surface
+            // Immediately drain any ready output frames directly to the Hardware Composer Surface
             val info = MediaCodec.BufferInfo()
             var rendered = 0
-            var waitUs = 12_000L
+            var waitUs = 4_000L
             for (attempt in 0 until 6) {
                 val outIdx = mc.dequeueOutputBuffer(info, waitUs)
                 waitUs = 0L
@@ -305,7 +318,11 @@ class HardwareVideoDecoder(
             }
             val fmt = MediaFormat.createVideoFormat(mime, w, h).apply {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
+                if (Build.VERSION.SDK_INT >= 23) {
+                    // Clock mobile VPU up to minimum decode latency (prevents 30Hz power-save lag!)
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                }
                 if (Build.VERSION.SDK_INT >= 30) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }

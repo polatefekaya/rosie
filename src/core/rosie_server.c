@@ -2655,6 +2655,11 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                     cli->screen_initialized = false;
                 }
                 cli->udp_peer_ready = false;
+                cli->udp_configured = false;
+                cli->udp_session_id = 0u;
+                cli->udp_tx_seq     = 0u;
+                rosie_udp_replay_reset(&cli->udp_rx_replay);
+                rosie_secure_zero(cli->udp_key, sizeof(cli->udp_key));
             } else {
                 if (!cli->screen_initialized) {
                     rosie_screen_stream_init(&cli->screen_stream, NULL);
@@ -2765,16 +2770,17 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
             }
             rosie_screen_stream_set_codec(&cli->screen_stream, chosen);
             if (want_udp) {
-                if (!cli->udp_configured) {
-                    if (rosie_csprng(cli->udp_key, sizeof(cli->udp_key))) {
-                        uint32_t sid = ++srv->next_udp_sid;
-                        if (sid == 0u) sid = ++srv->next_udp_sid;
-                        cli->udp_session_id = sid;
-                        cli->udp_tx_seq     = 0u;
-                        cli->udp_peer_ready = false;
-                        rosie_udp_replay_reset(&cli->udp_rx_replay);
-                        cli->udp_configured = true;
-                    }
+                /* Always issue a fresh ephemeral AEAD-UDP session ID + key + replay window on every
+                 * MEDIA_SETUP! Otherwise reopening Live Screen on the same TLS connection would send
+                 * nonceSeq=1 probes that get silently dropped by the previous session's replay window. */
+                if (rosie_csprng(cli->udp_key, sizeof(cli->udp_key))) {
+                    uint32_t sid = ++srv->next_udp_sid;
+                    if (sid == 0u) sid = ++srv->next_udp_sid;
+                    cli->udp_session_id = sid;
+                    cli->udp_tx_seq     = 0u;
+                    cli->udp_peer_ready = false;
+                    rosie_udp_replay_reset(&cli->udp_rx_replay);
+                    cli->udp_configured = true;
                 }
                 if (cli->udp_configured) {
                     rep.udp_port       = srv->udp_port;
@@ -2783,6 +2789,7 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                 }
             } else {
                 cli->udp_peer_ready = false;
+                cli->udp_configured = false;
             }
             if (want_audio && !cli->screen_audio_active) {
                 cli->screen_audio_active = true;
@@ -3245,7 +3252,7 @@ static void server_screen_main(void *ud) {
         } ReadySub;
         ReadySub subs[ROSIE_SERVER_MAX_CLIENTS];
         int n_subs = 0;
-        uint32_t min_wait_ms = 33u;
+        uint64_t min_wait_us = 16000ULL;
 
         rosie_mutex_lock(&srv->mu);
         rosie_mutex_lock(&srv->screen_mu);
@@ -3258,29 +3265,34 @@ static void server_screen_main(void *ud) {
             bool tx_busy = false;
             if (!c->udp_peer_ready) {
                 rosie_mutex_lock(&c->send_mu);
-                tx_busy = (c->tx_queued_frames >= 4u);
+                tx_busy = (c->tx_queued_frames >= 2u);
                 rosie_mutex_unlock(&c->send_mu);
             }
-            if (tx_busy) continue;
+            if (tx_busy) {
+                if (4000ULL < min_wait_us) min_wait_us = 4000ULL;
+                continue;
+            }
 
             rosie_screen_stream_set_udp(&c->screen_stream, c->udp_peer_ready);
             bool urgent_idr = atomic_load(&c->udp_nack_idr) || c->screen_stream.force_keyframe;
             if (urgent_idr || rosie_screen_stream_can_send(&c->screen_stream, now_us)) {
                 subs[n_subs].conn_id = c->conn_id;
                 subs[n_subs].win_id  = c->screen_win_id;
-                subs[n_subs].fps     = c->screen_stream.target_fps ? c->screen_stream.target_fps : 24u;
+                subs[n_subs].fps     = c->screen_stream.target_fps ? c->screen_stream.target_fps : 60u;
                 n_subs++;
+            } else {
+                uint64_t rem_us = rosie_screen_stream_next_wait_us(&c->screen_stream, now_us);
+                if (rem_us < min_wait_us) min_wait_us = rem_us;
             }
-            uint8_t cfps = c->screen_stream.target_fps ? c->screen_stream.target_fps : 24u;
-            uint32_t interval_ms = 1000u / (uint32_t)cfps;
-            if (interval_ms < 8u) interval_ms = 8u;
-            if (interval_ms < min_wait_ms) min_wait_ms = interval_ms;
         }
         rosie_mutex_unlock(&srv->screen_mu);
         rosie_mutex_unlock(&srv->mu);
 
         if (n_subs == 0) {
-            srv_event_wait_ms(&srv->screen_ev, min_wait_ms < 16u ? min_wait_ms : 16u);
+            uint32_t wait_ms = (uint32_t)((min_wait_us + 999ULL) / 1000ULL);
+            if (wait_ms < 1u) wait_ms = 1u;
+            if (wait_ms > 16u) wait_ms = 16u;
+            srv_event_wait_ms(&srv->screen_ev, wait_ms);
             continue;
         }
 
@@ -3292,19 +3304,30 @@ static void server_screen_main(void *ud) {
             if (handled[i]) continue;
             uint64_t target_win = subs[i].win_id;
 
+            RosieGpuFrame gpu_frame;
+            memset(&gpu_frame, 0, sizeof(gpu_frame));
+            gpu_frame.dmabuf_fd = -1;
             uint8_t *rgba = NULL;
             int32_t  sw = 0, sh = 0, sstride = 0, ox = 0, oy = 0;
             bool     has_cur = false;
             uint16_t cx_n = 0u, cy_n = 0u;
+            bool     got_gpu = false;
+            bool     got_rgba = false;
 
-            bool got = cap->capture_rgba(cap->ctx, target_win, &rgba, &sw, &sh, &sstride,
-                                         &ox, &oy, &has_cur, &cx_n, &cy_n);
+            if (cap->capture_gpu) {
+                got_gpu = cap->capture_gpu(cap->ctx, target_win, &gpu_frame,
+                                           &ox, &oy, &has_cur, &cx_n, &cy_n);
+            }
+            if (!got_gpu) {
+                got_rgba = cap->capture_rgba(cap->ctx, target_win, &rgba, &sw, &sh, &sstride,
+                                             &ox, &oy, &has_cur, &cx_n, &cy_n);
+            }
             uint64_t cap_us = (uint64_t)rosie_time_monotonic_us();
 
             for (int j = i; j < n_subs; j++) {
                 if (subs[j].win_id != target_win) continue;
                 handled[j] = true;
-                if (!got || !rgba || sw <= 0 || sh <= 0) continue;
+                if (!got_gpu && (!got_rgba || !rgba || sw <= 0 || sh <= 0)) continue;
 
                 VwpScreenFrameMsg frame;
                 memset(&frame, 0, sizeof(frame));
@@ -3317,7 +3340,7 @@ static void server_screen_main(void *ud) {
                 memset(&udp_peer, 0, sizeof(udp_peer));
                 memset(udp_key, 0, sizeof(udp_key));
 
-                /* Step 1: Encode under ONLY srv->screen_mu (NEVER hold srv->mu during sws_scale / GPU encode!) */
+                /* Step 1: Encode under ONLY srv->screen_mu (NEVER hold srv->mu during GPU/CPU encode!) */
                 rosie_mutex_lock(&srv->screen_mu);
                 for (int k = 0; k < ROSIE_SERVER_MAX_CLIENTS; k++) {
                     ServerClient *c = &srv->clients[k];
@@ -3334,9 +3357,28 @@ static void server_screen_main(void *ud) {
                             rosie_screen_stream_request_keyframe(&c->screen_stream);
                         }
                         rosie_screen_stream_set_udp(&c->screen_stream, c->udp_peer_ready);
-                        res = rosie_screen_stream_process(&c->screen_stream,
-                                                          rgba, sw, sh, sstride, ox, oy,
-                                                          has_cur, cx_n, cy_n, cap_us, &frame);
+                        if (got_gpu) {
+                            res = rosie_screen_stream_process_gpu(&c->screen_stream, &gpu_frame,
+                                                                  ox, oy, has_cur, cx_n, cy_n,
+                                                                  cap_us, &frame);
+                            if (res == ROSIE_SFRAME_ERROR) {
+                                /* Seamless fallback if active codec is JPEG or GPU import rejected! */
+                                if (!got_rgba) {
+                                    got_rgba = cap->capture_rgba(cap->ctx, target_win, &rgba,
+                                                                 &sw, &sh, &sstride,
+                                                                 &ox, &oy, &has_cur, &cx_n, &cy_n);
+                                }
+                                if (got_rgba && rgba && sw > 0 && sh > 0) {
+                                    res = rosie_screen_stream_process(&c->screen_stream,
+                                                                      rgba, sw, sh, sstride, ox, oy,
+                                                                      has_cur, cx_n, cy_n, cap_us, &frame);
+                                }
+                            }
+                        } else {
+                            res = rosie_screen_stream_process(&c->screen_stream,
+                                                              rgba, sw, sh, sstride, ox, oy,
+                                                              has_cur, cx_n, cy_n, cap_us, &frame);
+                        }
                         atomic_store(&c->screen_src_x, (int)c->screen_stream.last_src_x);
                         atomic_store(&c->screen_src_y, (int)c->screen_stream.last_src_y);
                         atomic_store(&c->screen_src_w, (int)c->screen_stream.last_src_w);
@@ -3383,14 +3425,26 @@ static void server_screen_main(void *ud) {
                     vwp_screen_frame_clear(&frame);
                 }
             }
+            rosie_gpu_frame_release(&gpu_frame);
             free(rgba);
         }
 
-        uint64_t elapsed_ms = ((uint64_t)rosie_time_monotonic_us() - now_us) / 1000ULL;
-        uint32_t sleep_ms = (elapsed_ms < (uint64_t)min_wait_ms)
-                          ? (uint32_t)((uint64_t)min_wait_ms - elapsed_ms) : 2u;
-        if (sleep_ms < 2u) sleep_ms = 2u;
-        srv_event_wait_ms(&srv->screen_ev, sleep_ms);
+        /* Precision deadline pacing: sleep ONLY the exact remaining time until next frame slot! */
+        uint64_t after_us = (uint64_t)rosie_time_monotonic_us();
+        uint64_t next_due_us = 16000ULL;
+        rosie_mutex_lock(&srv->screen_mu);
+        for (int i = 0; i < ROSIE_SERVER_MAX_CLIENTS; i++) {
+            ServerClient *c = &srv->clients[i];
+            if (!c->in_use || !c->screen_active || !c->screen_initialized) continue;
+            uint64_t rem = rosie_screen_stream_next_wait_us(&c->screen_stream, after_us);
+            if (rem < next_due_us) next_due_us = rem;
+        }
+        rosie_mutex_unlock(&srv->screen_mu);
+        if (next_due_us >= 1000ULL) {
+            uint32_t sleep_ms = (uint32_t)(next_due_us / 1000ULL);
+            if (sleep_ms > 16u) sleep_ms = 16u;
+            srv_event_wait_ms(&srv->screen_ev, sleep_ms);
+        }
     }
 
     vwp_buf_clear(&wire);

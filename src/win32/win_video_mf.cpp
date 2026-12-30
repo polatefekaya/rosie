@@ -9,6 +9,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <d3d11.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mftransform.h>
@@ -70,16 +71,20 @@ typedef HRESULT (WINAPI *FnMFTEnumEx)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO
 typedef HRESULT (WINAPI *FnMFCreateMediaType)(IMFMediaType **);
 typedef HRESULT (WINAPI *FnMFCreateSample)(IMFSample **);
 typedef HRESULT (WINAPI *FnMFCreateMemoryBuffer)(DWORD, IMFMediaBuffer **);
+typedef HRESULT (WINAPI *FnMFCreateDXGIDeviceManager)(UINT *, IMFDXGIDeviceManager **);
+typedef HRESULT (WINAPI *FnMFCreateDXGISurfaceBuffer)(REFIID, IUnknown *, UINT, BOOL, IMFMediaBuffer **);
 
 struct MfApi {
-    HMODULE                dll;
-    FnMFStartup            pStartup;
-    FnMFTEnumEx            pEnumEx;
-    FnMFCreateMediaType    pCreateMediaType;
-    FnMFCreateSample       pCreateSample;
-    FnMFCreateMemoryBuffer pCreateMemoryBuffer;
-    bool                   loaded;
-    bool                   ok;
+    HMODULE                      dll;
+    FnMFStartup                  pStartup;
+    FnMFTEnumEx                  pEnumEx;
+    FnMFCreateMediaType          pCreateMediaType;
+    FnMFCreateSample             pCreateSample;
+    FnMFCreateMemoryBuffer       pCreateMemoryBuffer;
+    FnMFCreateDXGIDeviceManager  pCreateDxgiMgr;
+    FnMFCreateDXGISurfaceBuffer  pCreateDxgiBuf;
+    bool                         loaded;
+    bool                         ok;
 };
 
 static MfApi g_mf = {};
@@ -94,6 +99,8 @@ static bool mf_ensure_loaded() {
     g_mf.pCreateMediaType    = reinterpret_cast<FnMFCreateMediaType>(reinterpret_cast<void *>(GetProcAddress(g_mf.dll, "MFCreateMediaType")));
     g_mf.pCreateSample       = reinterpret_cast<FnMFCreateSample>(reinterpret_cast<void *>(GetProcAddress(g_mf.dll, "MFCreateSample")));
     g_mf.pCreateMemoryBuffer = reinterpret_cast<FnMFCreateMemoryBuffer>(reinterpret_cast<void *>(GetProcAddress(g_mf.dll, "MFCreateMemoryBuffer")));
+    g_mf.pCreateDxgiMgr      = reinterpret_cast<FnMFCreateDXGIDeviceManager>(reinterpret_cast<void *>(GetProcAddress(g_mf.dll, "MFCreateDXGIDeviceManager")));
+    g_mf.pCreateDxgiBuf      = reinterpret_cast<FnMFCreateDXGISurfaceBuffer>(reinterpret_cast<void *>(GetProcAddress(g_mf.dll, "MFCreateDXGISurfaceBuffer")));
     if (!g_mf.pStartup || !g_mf.pEnumEx || !g_mf.pCreateMediaType ||
         !g_mf.pCreateSample || !g_mf.pCreateMemoryBuffer) {
         return false;
@@ -154,10 +161,16 @@ struct RosieVideoEnc {
     int32_t        height;
     int32_t        fps;
     int64_t        frame_idx;
-    IMFTransform  *mft;
-    ICodecAPI     *codec_api;
-    bool           mft_owns_output;
-    DWORD          out_buf_size;
+    IMFTransform          *mft;
+    ICodecAPI             *codec_api;
+    bool                   mft_owns_output;
+    DWORD                  out_buf_size;
+    ID3D11Texture2D       *dxgi_staging;
+    int32_t                dxgi_stg_w;
+    int32_t                dxgi_stg_h;
+    IMFDXGIDeviceManager  *dxgi_mgr;
+    bool                   dxgi_mgr_tried;
+    bool                   dxgi_direct_ok;
 };
 
 static void mf_set_u32_prop(ICodecAPI *api, const GUID &key, UINT32 val) {
@@ -180,6 +193,8 @@ static void mf_set_bool_prop(ICodecAPI *api, const GUID &key, BOOL val) {
 
 static void mf_destroy(RosieVideoEnc *e) {
     if (!e) return;
+    if (e->dxgi_staging) e->dxgi_staging->Release();
+    if (e->dxgi_mgr)     e->dxgi_mgr->Release();
     if (e->mft) {
         e->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
         e->mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -433,11 +448,195 @@ static void mf_set_bitrate(RosieVideoEnc *e, int32_t bitrate_kbps) {
     mf_set_u32_prop(e->codec_api, k_CODECAPI_AVEncCommonMeanBitRate_L, static_cast<UINT32>(bitrate_kbps) * 1000u);
 }
 
+/* Fast direct BGRA8 (DXGI desktop) -> NV12 scaled conversion with zero extra RGBA copy. */
+static void bgra_to_nv12_scaled(const uint8_t *bgra, int32_t sw, int32_t sh, int32_t sstride,
+                                uint8_t *nv12, int32_t dw, int32_t dh) {
+    uint8_t *y_plane  = nv12;
+    uint8_t *uv_plane = nv12 + static_cast<size_t>(dw) * static_cast<size_t>(dh);
+    for (int32_t dy = 0; dy < dh; dy++) {
+        int32_t sy = static_cast<int32_t>((static_cast<int64_t>(dy) * sh) / dh);
+        const uint8_t *srow = bgra + static_cast<size_t>(sy) * static_cast<size_t>(sstride);
+        uint8_t *yrow = y_plane + static_cast<size_t>(dy) * static_cast<size_t>(dw);
+        uint8_t *uvrow = ((dy & 1) == 0) ? (uv_plane + static_cast<size_t>(dy / 2) * static_cast<size_t>(dw)) : nullptr;
+        for (int32_t dx = 0; dx < dw; dx++) {
+            int32_t sx = static_cast<int32_t>((static_cast<int64_t>(dx) * sw) / dw);
+            const uint8_t *p = srow + static_cast<size_t>(sx) * 4u;
+            int b = p[0], g = p[1], r = p[2];
+            int yv = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            if (yv < 0) yv = 0;
+            if (yv > 255) yv = 255;
+            yrow[dx] = static_cast<uint8_t>(yv);
+            if (uvrow && (dx & 1) == 0) {
+                int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+                int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                if (u < 0) u = 0;
+                if (u > 255) u = 255;
+                if (v < 0) v = 0;
+                if (v > 255) v = 255;
+                uvrow[dx]     = static_cast<uint8_t>(u);
+                uvrow[dx + 1] = static_cast<uint8_t>(v);
+            }
+        }
+    }
+}
+
+static bool mf_encode_gpu(RosieVideoEnc       *e,
+                          const RosieGpuFrame *gpu,
+                          bool                 force_idr,
+                          uint8_t            **out_buf,
+                          size_t              *out_len,
+                          bool                *is_idr_out) {
+    if (!e || !e->mft || !gpu || gpu->kind != ROSIE_GPU_FRAME_D3D11 ||
+        !gpu->gpu_device || !gpu->gpu_texture || !out_buf || !out_len) {
+        return false;
+    }
+    *out_buf = nullptr;
+    *out_len = 0u;
+    if (is_idr_out) *is_idr_out = false;
+
+    ID3D11Device *dev = static_cast<ID3D11Device *>(gpu->gpu_device);
+    ID3D11Texture2D *tex = static_cast<ID3D11Texture2D *>(gpu->gpu_texture);
+    ID3D11DeviceContext *dctx = nullptr;
+    dev->GetImmediateContext(&dctx);
+    if (!dctx) return false;
+
+    if (!e->dxgi_mgr_tried && g_mf.pCreateDxgiMgr && g_mf.pCreateDxgiBuf) {
+        e->dxgi_mgr_tried = true;
+        UINT tok = 0u;
+        if (SUCCEEDED(g_mf.pCreateDxgiMgr(&tok, &e->dxgi_mgr)) && e->dxgi_mgr) {
+            if (SUCCEEDED(e->dxgi_mgr->ResetDevice(dev, tok))) {
+                e->dxgi_direct_ok = SUCCEEDED(e->mft->ProcessMessage(
+                    MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(e->dxgi_mgr)));
+            }
+        }
+    }
+
+    if (force_idr) mf_set_u32_prop(e->codec_api, k_CODECAPI_AVEncVideoForceKeyFrame_L, 1u);
+
+    D3D11_TEXTURE2D_DESC td;
+    tex->GetDesc(&td);
+    if (!e->dxgi_staging || e->dxgi_stg_w != static_cast<int32_t>(td.Width) ||
+        e->dxgi_stg_h != static_cast<int32_t>(td.Height)) {
+        if (e->dxgi_staging) {
+            e->dxgi_staging->Release();
+            e->dxgi_staging = nullptr;
+        }
+        D3D11_TEXTURE2D_DESC sd = td;
+        sd.Usage          = D3D11_USAGE_STAGING;
+        sd.BindFlags      = 0;
+        sd.MiscFlags      = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &e->dxgi_staging))) {
+            e->dxgi_stg_w = static_cast<int32_t>(td.Width);
+            e->dxgi_stg_h = static_cast<int32_t>(td.Height);
+        }
+    }
+    if (!e->dxgi_staging) {
+        dctx->Release();
+        return false;
+    }
+
+    dctx->CopyResource(e->dxgi_staging, tex);
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    memset(&mapped, 0, sizeof(mapped));
+    if (FAILED(dctx->Map(e->dxgi_staging, 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+        dctx->Release();
+        return false;
+    }
+
+    DWORD nv12_bytes = static_cast<DWORD>((static_cast<size_t>(e->width) * static_cast<size_t>(e->height) * 3u) / 2u);
+    IMFMediaBuffer *in_buf = nullptr;
+    IMFSample *in_samp = nullptr;
+    if (FAILED(g_mf.pCreateMemoryBuffer(nv12_bytes, &in_buf)) || FAILED(g_mf.pCreateSample(&in_samp))) {
+        dctx->Unmap(e->dxgi_staging, 0);
+        dctx->Release();
+        if (in_buf) in_buf->Release();
+        if (in_samp) in_samp->Release();
+        return false;
+    }
+
+    BYTE *raw = nullptr;
+    bool locked = SUCCEEDED(in_buf->Lock(&raw, nullptr, nullptr)) && raw != nullptr;
+    if (locked) {
+        bgra_to_nv12_scaled(static_cast<const uint8_t *>(mapped.pData),
+                            e->dxgi_stg_w, e->dxgi_stg_h, static_cast<int32_t>(mapped.RowPitch),
+                            raw, e->width, e->height);
+        in_buf->Unlock();
+        in_buf->SetCurrentLength(nv12_bytes);
+    }
+    dctx->Unmap(e->dxgi_staging, 0);
+    dctx->Release();
+    if (!locked) {
+        in_buf->Release();
+        in_samp->Release();
+        return false;
+    }
+
+    in_samp->AddBuffer(in_buf);
+    in_buf->Release();
+    LONGLONG dur = 10000000LL / (e->fps > 0 ? e->fps : 60);
+    in_samp->SetSampleTime(e->frame_idx * dur);
+    in_samp->SetSampleDuration(dur);
+    e->frame_idx++;
+
+    HRESULT hr = e->mft->ProcessInput(0, in_samp, 0);
+    in_samp->Release();
+    if (FAILED(hr)) return false;
+
+    MFT_OUTPUT_DATA_BUFFER odb = {};
+    odb.dwStreamID = 0;
+    IMFSample *alloc_out = nullptr;
+    if (!e->mft_owns_output) {
+        IMFMediaBuffer *ob = nullptr;
+        if (FAILED(g_mf.pCreateSample(&alloc_out)) ||
+            FAILED(g_mf.pCreateMemoryBuffer(e->out_buf_size, &ob))) {
+            if (ob) ob->Release();
+            if (alloc_out) alloc_out->Release();
+            return false;
+        }
+        alloc_out->AddBuffer(ob);
+        ob->Release();
+        odb.pSample = alloc_out;
+    }
+
+    DWORD status = 0u;
+    hr = e->mft->ProcessOutput(0, 1, &odb, &status);
+    if (odb.pEvents) odb.pEvents->Release();
+    if (FAILED(hr) || !odb.pSample) {
+        if (alloc_out) alloc_out->Release();
+        return false;
+    }
+
+    UINT32 clean_pt = 0u;
+    bool is_key = SUCCEEDED(odb.pSample->GetUINT32(k_MFSampleExtension_CleanPoint_L, &clean_pt)) && clean_pt != 0u;
+    IMFMediaBuffer *contig = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(odb.pSample->ConvertToContiguousBuffer(&contig)) && contig) {
+        BYTE *odata = nullptr;
+        DWORD olen = 0u;
+        if (SUCCEEDED(contig->Lock(&odata, nullptr, &olen)) && odata && olen > 0u) {
+            uint8_t *copy = static_cast<uint8_t *>(malloc(olen));
+            if (copy) {
+                memcpy(copy, odata, olen);
+                *out_buf = copy;
+                *out_len = olen;
+                if (is_idr_out) *is_idr_out = is_key;
+                ok = true;
+            }
+            contig->Unlock();
+        }
+        contig->Release();
+    }
+    odb.pSample->Release();
+    return ok;
+}
+
 static const RosieVideoEncBackend k_win_mf_video_enc = {
     "win-mediafoundation-hw",
     mf_probe_codecs,
     mf_create,
     mf_encode_rgba,
+    mf_encode_gpu,
     mf_set_bitrate,
     mf_destroy,
 };

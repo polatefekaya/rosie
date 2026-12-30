@@ -249,6 +249,7 @@ if(WIN32)
         src/win32/win_gpu.cpp
         src/win32/win_uia.cpp
         src/win32/win_video_mf.cpp
+        src/win32/win_capture_dxgi.cpp
         src/win32/win_loopback.cpp
         src/win32/win_audio.c
         src/win32/win_media.c

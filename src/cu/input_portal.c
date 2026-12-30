@@ -72,7 +72,7 @@ static bool rd_call_request(GDBusConnection *bus, const char *iface, const char 
     RdWait w = { .loop = loop, .done = false, .code = 2u, .results = NULL };
     guint sub = g_dbus_connection_signal_subscribe(
         bus, RD_PORTAL_BUS, RD_REQ_IFACE, "Response", req_path,
-        NULL, G_DBUS_SIGNAL_FLAGS_NO_MATCH_RULE, on_rd_resp, &w, NULL
+        NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_rd_resp, &w, NULL
     );
     GSource *tm = g_timeout_source_new(timeout_ms);
     g_source_set_callback(tm, on_rd_timeout, &w, NULL);

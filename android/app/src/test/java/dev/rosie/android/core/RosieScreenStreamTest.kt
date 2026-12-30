@@ -565,4 +565,32 @@ class RosieScreenStreamTest {
         assertFalse(gate.shouldDecode(frameSeq = 10, isKeyframe = false))
         assertTrue(gate.shouldDecode(frameSeq = 11, isKeyframe = true))
     }
+
+    @Test
+    fun `LiveOverlayMachine Option A two-step reveal and default Agent route`() {
+        // Default DesktopControl route MUST land on AGENT so Live Screen never starts accidentally
+        val defRoute = RosieRoute.DesktopControl()
+        assertEquals(DesktopTab.AGENT, defRoute.initialTab)
+
+        // Upgraded 60 fps presets
+        assertEquals(60, ScreenPreset.AUTO.targetFps)
+        assertEquals(1920, ScreenPreset.AUTO.maxDim)
+        assertEquals(60, ScreenPreset.ULTRA_LOW.targetFps)
+        assertEquals(2560, ScreenPreset.SHARP.maxDim)
+
+        // Option A: HIDDEN --(3-finger tap)--> TRIGGER_PILL --(tap Controls)--> FULL_PANEL --(scrim)--> HIDDEN
+        var stage = LiveOverlayStage.HIDDEN
+        stage = LiveOverlayMachine.onThreeFingerTap(stage)
+        assertEquals(LiveOverlayStage.TRIGGER_PILL, stage)
+
+        stage = LiveOverlayMachine.onOpenControls(stage)
+        assertEquals(LiveOverlayStage.FULL_PANEL, stage)
+
+        stage = LiveOverlayMachine.onDismissScrim()
+        assertEquals(LiveOverlayStage.HIDDEN, stage)
+
+        // 3-finger tap while TRIGGER_PILL or FULL_PANEL cleanly hides back to pure full-screen
+        assertEquals(LiveOverlayStage.HIDDEN, LiveOverlayMachine.onThreeFingerTap(LiveOverlayStage.TRIGGER_PILL))
+        assertEquals(LiveOverlayStage.HIDDEN, LiveOverlayMachine.onThreeFingerTap(LiveOverlayStage.FULL_PANEL))
+    }
 }

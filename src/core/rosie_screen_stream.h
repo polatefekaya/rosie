@@ -41,7 +41,7 @@ typedef enum {
     ROSIE_SFRAME_DELTA     = 2  /* Tight dirty-rect patch encoded */
 } RosieScreenFrameResult;
 
-/* Platform-agnostic Live Screen Capture Vtable (Linux Wayland Retina/grim | Win32 BitBlt/DXGI). */
+/* Platform-agnostic Live Screen Capture Vtable (Linux Portal/Wayland/X11 | Win32 DXGI/BitBlt). */
 typedef struct {
     const char *name;
     bool (*capture_rgba)(void     *ctx,
@@ -55,6 +55,16 @@ typedef struct {
                          bool     *has_cursor_out,
                          uint16_t *cursor_x_norm_out,
                          uint16_t *cursor_y_norm_out);
+    /* Optional zero-copy GPU capture (Linux PipeWire DMA-BUF, Windows DXGI D3D11).
+     * Caller releases `*frame_out` via `rosie_gpu_frame_release()`. */
+    bool (*capture_gpu)(void          *ctx,
+                        uint64_t       win_id,
+                        RosieGpuFrame *frame_out,
+                        int32_t       *origin_x_out,
+                        int32_t       *origin_y_out,
+                        bool          *has_cursor_out,
+                        uint16_t      *cursor_x_norm_out,
+                        uint16_t      *cursor_y_norm_out);
     bool (*list_windows)(void *ctx, VwpScreenWindowsMsg *out);
     void *ctx;
 } RosieScreenCaptureBackend;
@@ -80,6 +90,7 @@ typedef struct {
     VwpScreenCodec            video_enc_codec;
     int32_t                   video_bitrate_kbps;
     uint64_t                  last_video_hash;
+    uint64_t                  last_gpu_seq;
     char                      video_impl[32];
 
     uint16_t max_dim;        /* target longest edge in px (640..1920) */
@@ -147,6 +158,22 @@ void rosie_screen_stream_on_ack(RosieScreenStream *st, const VwpScreenAckMsg *ac
 /* Compute even-aligned scaled stream dimensions fitting within `max_dim`. */
 void rosie_screen_calc_dims(int32_t src_w, int32_t src_h, uint16_t max_dim,
                             int32_t *out_w, int32_t *out_h);
+
+/* Exact microseconds until the next frame is eligible to send (0 if ready right now!). */
+uint64_t rosie_screen_stream_next_wait_us(const RosieScreenStream *st, uint64_t now_us);
+
+/* Zero-copy GPU frame fast path (Linux DMA-BUF / Windows D3D11 -> HW AV1/HEVC/H.264).
+ * Returns ROSIE_SFRAME_ERROR when zero-copy is unsupported for the active codec/surface
+ * so the caller can seamlessly fall back to CPU `rosie_screen_stream_process()`. */
+RosieScreenFrameResult rosie_screen_stream_process_gpu(RosieScreenStream   *st,
+                                                       const RosieGpuFrame *gpu,
+                                                       int32_t              src_origin_x,
+                                                       int32_t              src_origin_y,
+                                                       bool                 has_cursor,
+                                                       uint16_t             cursor_x_norm,
+                                                       uint16_t             cursor_y_norm,
+                                                       uint64_t             now_us,
+                                                       VwpScreenFrameMsg   *frame_out);
 
 /* Process one raw RGBA capture frame -> downscale -> 32x32 tile diff -> Keyframe or Delta JPEG.
  * On `ROSIE_SFRAME_KEYFRAME` or `ROSIE_SFRAME_DELTA`, `frame_out->data` is malloc'd (free via
