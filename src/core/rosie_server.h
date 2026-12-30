@@ -18,6 +18,7 @@
 #include "rosie_config.h"
 #include "rosie_pipeline.h"
 #include "rosie_screen_stream.h"
+#include "rosie_vdisplay.h"
 #include "rosie_vwp.h"
 
 #include <stdatomic.h>
@@ -150,6 +151,11 @@ typedef struct {
     /* Optional (Slice 4): live low-latency screen capture backend (`VWP_MSG_SCREEN_CTRL/FRAME/ACK/WINDOWS`).
      * Runs strictly on-demand (0% CPU when no companion is subscribed) and gated on `cli->is_owner && !cli->is_satellite`. */
     const RosieScreenCaptureBackend *screen_capture;
+
+    /* Optional (v2.17): headless virtual display backend (creates high-res virtual output when
+     * physical monitors are asleep/headless without waking them, and tears down cleanly on stop). */
+    const RosieVirtualDisplayBackend *virtual_display;
+    void (*on_target_output_changed)(const char *output_name, void *userdata);
 
     /* Optional (Slice 4): direct low-latency remote pointer/keyboard control (`VWP_MSG_REMOTE_INPUT`).
      * Dispatched on a dedicated fast-path thread bypassing slow LLM/ASR jobs; strictly owner-only. */

@@ -40,7 +40,8 @@ ifeq ($(shell pkg-config --exists atspi-2 && echo yes),yes)
   CU_ATSPI_PKG := atspi-2 gobject-2.0
 endif
 
-WL_PROTO_DIR := /usr/share/wayland-protocols/staging
+WL_PROTO_DIR        := /usr/share/wayland-protocols/staging
+WL_STABLE_PROTO_DIR := /usr/share/wayland-protocols/stable
 CU_WL_GEN_H  := build/gen/ext-foreign-toplevel-list-v1-client-protocol.h \
                 build/gen/ext-image-capture-source-v1-client-protocol.h \
                 build/gen/ext-image-copy-capture-v1-client-protocol.h \
@@ -49,6 +50,12 @@ CU_WL_GEN_C  := build/gen/ext-foreign-toplevel-list-v1-protocol.c \
                 build/gen/ext-image-capture-source-v1-protocol.c \
                 build/gen/ext-image-copy-capture-v1-protocol.c \
                 build/gen/wlr-virtual-pointer-unstable-v1-protocol.c
+ifeq ($(shell test -f $(WL_STABLE_PROTO_DIR)/linux-dmabuf/linux-dmabuf-v1.xml && pkg-config --exists gbm libdrm && echo yes),yes)
+  CU_WL_GEN_H  += build/gen/linux-dmabuf-v1-client-protocol.h
+  CU_WL_GEN_C  += build/gen/linux-dmabuf-v1-protocol.c
+  EXTRA_CFLAGS += -DROSIE_HAS_WL_DMABUF=1 $(patsubst -I%,-isystem %,$(shell pkg-config --cflags gbm libdrm))
+  EXTRA_LIBS   += $(shell pkg-config --libs gbm libdrm)
+endif
 CU_GEN_DEPS  := $(CU_WL_GEN_H) $(CU_WL_GEN_C) $(CU_VK_SPV_H)
 EXTRA_CFLAGS += -Ibuild/gen
 
@@ -269,6 +276,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_video_enc.c \
              src/core/rosie_fec.c \
              src/core/rosie_udp_media.c \
+             src/core/rosie_vdisplay.c \
              src/core/rosie_screen_stream.c \
              src/core/rosie_iot.c \
              src/core/rosie_action_bus.c \
@@ -323,6 +331,7 @@ SRCS := $(CORE_SRCS) \
         src/cu/capture_portal_pw.c \
         src/cu/capture_x11.c \
         src/cu/capture_linux.c \
+        src/cu/vdisplay_linux.c \
         src/cu/cu_onnx_reid.c \
         src/cu/a11y_atspi.c \
         src/cu/ocr_onnx.c \
@@ -411,6 +420,13 @@ build/gen/wlr-virtual-pointer-unstable-v1-client-protocol.h: protocols/wlr-virtu
 	@mkdir -p build/gen
 	wayland-scanner client-header $< $@
 build/gen/wlr-virtual-pointer-unstable-v1-protocol.c: protocols/wlr-virtual-pointer-unstable-v1.xml
+	@mkdir -p build/gen
+	wayland-scanner private-code $< $@
+
+build/gen/linux-dmabuf-v1-client-protocol.h: $(WL_STABLE_PROTO_DIR)/linux-dmabuf/linux-dmabuf-v1.xml
+	@mkdir -p build/gen
+	wayland-scanner client-header $< $@
+build/gen/linux-dmabuf-v1-protocol.c: $(WL_STABLE_PROTO_DIR)/linux-dmabuf/linux-dmabuf-v1.xml
 	@mkdir -p build/gen
 	wayland-scanner private-code $< $@
 

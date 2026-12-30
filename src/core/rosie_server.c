@@ -428,8 +428,10 @@ struct RosieServer {
     size_t             job_count;
 
     /* Slice 4/5/8B: Dedicated zero-idle live screen streaming, AEAD-UDP fast lane & 48kHz stereo Opus */
-    RosieMutex         screen_mu;
-    SrvEvent           screen_ev;
+    RosieMutex                 screen_mu;
+    RosieMutex                 vdisplay_mu;
+    RosieVirtualDisplayManager vdisplay_mgr;
+    SrvEvent                   screen_ev;
     atomic_int         screen_subs;
     atomic_int         audio_subs;
     uint32_t           audio_seq;
@@ -1634,6 +1636,16 @@ static void server_worker_main(void *arg) {
 
 /* ---------- Protocol Message Handlers (called on I/O thread) ---------- */
 
+static void server_apply_vdisplay_output(RosieServer *srv, const char *output_name) {
+    if (!srv) return;
+    if (srv->hooks.screen_capture && srv->hooks.screen_capture->set_target_output) {
+        srv->hooks.screen_capture->set_target_output(srv->hooks.screen_capture->ctx, output_name);
+    }
+    if (srv->hooks.on_target_output_changed) {
+        srv->hooks.on_target_output_changed(output_name, srv->hooks.userdata);
+    }
+}
+
 static void close_client_slot(RosieServer *srv, int idx) {
     char peer_copy[64] = "", dev_copy[64] = "";
     bool was_ready = false;
@@ -1666,6 +1678,7 @@ static void close_client_slot(RosieServer *srv, int idx) {
     c->is_satellite = false;
     c->sat_room[0]  = '\0';
     rosie_mutex_lock(&srv->screen_mu);
+    bool had_screen = c->screen_active;
     if (c->screen_active) {
         c->screen_active = false;
         atomic_fetch_sub(&srv->screen_subs, 1);
@@ -1697,6 +1710,13 @@ static void close_client_slot(RosieServer *srv, int idx) {
     }
     c->in_use = false;
     rosie_mutex_unlock(&srv->mu);
+
+    if (had_screen && srv->hooks.virtual_display) {
+        rosie_mutex_lock(&srv->vdisplay_mu);
+        rosie_vdisplay_mgr_release(&srv->vdisplay_mgr);
+        server_apply_vdisplay_output(srv, rosie_vdisplay_mgr_active_output(&srv->vdisplay_mgr));
+        rosie_mutex_unlock(&srv->vdisplay_mu);
+    }
 
     out_frame_free_list(cur_tx);
     out_frame_free_list(q_head);
@@ -2681,10 +2701,17 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
             }
 
             bool stop_audio_hw = false;
+            bool vd_do_stop    = false;
+            bool vd_do_acquire = false;
+            bool vd_is_new     = false;
+            bool vd_native     = false;
+            uint16_t vd_max_dim = 0u;
+            uint8_t  vd_fps     = 0u;
             rosie_mutex_lock(&srv->screen_mu);
             if (sc.op == (uint8_t)VWP_SCTRL_STOP) {
                 if (cli->screen_active) {
                     cli->screen_active = false;
+                    vd_do_stop = true;
                     atomic_fetch_sub(&srv->screen_subs, 1);
                 }
                 if (cli->screen_audio_active) {
@@ -2720,11 +2747,16 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                                                       sc.target_fps, sc.quality, auto_q,
                                                       sc.min_bitrate_kbps, sc.max_bitrate_kbps);
                     rosie_screen_stream_set_10bit(&cli->screen_stream, hdr10_p010);
+                    vd_do_acquire = (sc.win_id == 0u);
+                    vd_native     = native_res;
+                    vd_max_dim    = sc.max_dim;
+                    vd_fps        = sc.target_fps;
                     if (sc.op == (uint8_t)VWP_SCTRL_START) {
                         cli->screen_win_id = sc.win_id;
                         rosie_screen_stream_request_keyframe(&cli->screen_stream);
                         if (!cli->screen_active) {
                             cli->screen_active = true;
+                            vd_is_new = true;
                             atomic_fetch_add(&srv->screen_subs, 1);
                             if (!srv->hooks.transcribe_audio) {
                                 fprintf(stderr, "rosie: live screen stream started (%s, win=%llu, %s @ %ufps, %u..%u kbps)\n",
@@ -2745,6 +2777,18 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                 }
             }
             rosie_mutex_unlock(&srv->screen_mu);
+            if (srv->hooks.virtual_display && (vd_do_stop || vd_do_acquire)) {
+                rosie_mutex_lock(&srv->vdisplay_mu);
+                if (vd_do_stop) {
+                    rosie_vdisplay_mgr_release(&srv->vdisplay_mgr);
+                } else if (vd_do_acquire) {
+                    RosieVirtualDisplayInfo vinfo;
+                    (void)rosie_vdisplay_mgr_acquire(&srv->vdisplay_mgr, vd_is_new,
+                                                     vd_max_dim, vd_native, vd_fps, &vinfo);
+                }
+                server_apply_vdisplay_output(srv, rosie_vdisplay_mgr_active_output(&srv->vdisplay_mgr));
+                rosie_mutex_unlock(&srv->vdisplay_mu);
+            }
             if (stop_audio_hw && srv->hooks.desktop_audio_toggle) {
                 srv->hooks.desktop_audio_toggle(false, srv->hooks.userdata);
             }
@@ -3836,6 +3880,8 @@ RosieServer *rosie_server_start(
     rosie_mutex_init(&srv->mu);
     rosie_mutex_init(&srv->job_mu);
     rosie_mutex_init(&srv->screen_mu);
+    rosie_mutex_init(&srv->vdisplay_mu);
+    rosie_vdisplay_mgr_init(&srv->vdisplay_mgr, srv->hooks.virtual_display);
     rosie_mutex_init(&srv->udp_tx_mu);
     rosie_mutex_init(&srv->audio_enc_mu);
     rosie_mutex_init(&srv->input_mu);
@@ -4197,6 +4243,8 @@ void rosie_server_stop(RosieServer *srv) {
         srv->desk_opus_enc = NULL;
     }
 #endif
+    rosie_vdisplay_mgr_clear(&srv->vdisplay_mgr);
+    rosie_mutex_destroy(&srv->vdisplay_mu);
     rosie_mutex_destroy(&srv->audio_enc_mu);
     rosie_mutex_destroy(&srv->udp_tx_mu);
     rosie_mutex_destroy(&srv->screen_mu);

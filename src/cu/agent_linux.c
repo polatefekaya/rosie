@@ -4,6 +4,7 @@
 #endif
 #include "cu/agent_linux.h"
 #include "cu/capture_linux.h"
+#include "cu/vdisplay_linux.h"
 
 #include "compositor/compositor.h"
 #include "core/rosie_action_bus.h"
@@ -122,6 +123,7 @@ struct RosieLinuxAgent {
     /* Universal on-demand Linux live screen capture probe chain (Portal+PW -> Wayland -> X11 SHM) */
     pthread_mutex_t             stream_cap_mu;
     RosieLinuxCapture          *universal_cap;
+    RosieLinuxVDisplay         *vdisplay;
     RosieScreenCaptureBackend   stream_cap_be;
     RosieCuTileEngine           tiles;
     bool                        tiles_inited;
@@ -4084,6 +4086,10 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
     if (la->universal_cap) {
         rosie_linux_capture_destroy(la->universal_cap);
         la->universal_cap = NULL;
+    }
+    if (la->vdisplay) {
+        rosie_linux_vdisplay_destroy(la->vdisplay);
+        la->vdisplay = NULL;
     }
     pthread_mutex_unlock(&la->stream_cap_mu);
     pthread_mutex_destroy(&la->stream_cap_mu);
@@ -8172,15 +8178,42 @@ static void linux_stream_set_frame_notify(void *ctx, void (*cb)(void *ud), void 
     if (be && be->set_frame_notify) be->set_frame_notify(be->ctx, cb, ud);
 }
 
+static void linux_stream_set_target_output(void *ctx, const char *output_name) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (!la) return;
+    pthread_mutex_lock(&la->stream_cap_mu);
+    if (!la->universal_cap) la->universal_cap = rosie_linux_capture_create();
+    RosieLinuxCapture *ucap = la->universal_cap;
+    pthread_mutex_unlock(&la->stream_cap_mu);
+    const RosieScreenCaptureBackend *be = rosie_linux_capture_backend(ucap);
+    if (be && be->set_target_output) be->set_target_output(be->ctx, output_name);
+}
+
 const RosieScreenCaptureBackend *rosie_linux_agent_screen_capture_backend(RosieLinuxAgent *la) {
     if (!la) return NULL;
-    la->stream_cap_be.name             = "linux-universal-stream";
-    la->stream_cap_be.capture_rgba     = linux_stream_capture_rgba;
-    la->stream_cap_be.capture_gpu      = linux_stream_capture_gpu;
-    la->stream_cap_be.set_frame_notify = linux_stream_set_frame_notify;
-    la->stream_cap_be.list_windows     = linux_stream_list_windows;
-    la->stream_cap_be.ctx              = la;
+    la->stream_cap_be.name              = "linux-universal-stream";
+    la->stream_cap_be.capture_rgba      = linux_stream_capture_rgba;
+    la->stream_cap_be.capture_gpu       = linux_stream_capture_gpu;
+    la->stream_cap_be.set_frame_notify  = linux_stream_set_frame_notify;
+    la->stream_cap_be.set_target_output = linux_stream_set_target_output;
+    la->stream_cap_be.list_windows      = linux_stream_list_windows;
+    la->stream_cap_be.ctx               = la;
     return &la->stream_cap_be;
+}
+
+const RosieVirtualDisplayBackend *rosie_linux_agent_virtual_display_backend(RosieLinuxAgent *la) {
+    if (!la) return NULL;
+    pthread_mutex_lock(&la->stream_cap_mu);
+    if (!la->vdisplay) la->vdisplay = rosie_linux_vdisplay_create();
+    RosieLinuxVDisplay *vd = la->vdisplay;
+    pthread_mutex_unlock(&la->stream_cap_mu);
+    return rosie_linux_vdisplay_backend(vd);
+}
+
+void rosie_linux_agent_set_target_output(RosieLinuxAgent *la, const char *output_name) {
+    (void)la;
+    const RosieCuInputBackend *inp = rosie_cu_input_backend();
+    if (inp && inp->set_target_output) inp->set_target_output(output_name);
 }
 
 bool rosie_linux_agent_remote_input(RosieLinuxAgent         *la,

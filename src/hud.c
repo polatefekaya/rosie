@@ -923,6 +923,13 @@ static void hud_srv_desktop_audio_toggle(bool enable, void *userdata) {
     g_mutex_unlock(&h->srv_audio_mu);
 }
 
+static void hud_srv_target_output_changed(const char *output_name, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !h->agent) return;
+    if (atomic_load_explicit(&h->shutting_down, memory_order_acquire)) return;
+    rosie_linux_agent_set_target_output(h->agent, output_name);
+}
+
 static bool hud_srv_remote_input(
     const VwpRemoteInputMsg *in,
     int32_t                  src_x,
@@ -1202,8 +1209,10 @@ static void hud_sync_network_server(HudApp *h) {
         .chat_op_stream     = hud_srv_chat_op_stream,
         .vault_query        = hud_srv_vault_query,
         .vault_blob         = hud_srv_vault_blob,
-        .screen_capture       = h->agent ? rosie_linux_agent_screen_capture_backend(h->agent) : NULL,
-        .remote_input         = hud_srv_remote_input,
+        .screen_capture           = h->agent ? rosie_linux_agent_screen_capture_backend(h->agent) : NULL,
+        .virtual_display          = h->agent ? rosie_linux_agent_virtual_display_backend(h->agent) : NULL,
+        .on_target_output_changed = hud_srv_target_output_changed,
+        .remote_input             = hud_srv_remote_input,
         .clipboard_set        = hud_srv_clipboard_set,
         .clipboard_get        = hud_srv_clipboard_get,
         .desktop_audio_toggle = hud_srv_desktop_audio_toggle,

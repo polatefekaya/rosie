@@ -75,6 +75,8 @@ typedef struct {
     /* Optional fast-path live remote control hooks (Slice 5A) */
     bool (*pointer_btn)(int32_t x, int32_t y, int button, bool pressed);
     bool (*move_norm)(uint16_t x_norm, uint16_t y_norm);
+    /* Optional target output binding (e.g. "HEADLESS-2" for headless virtual display input). */
+    void (*set_target_output)(const char *output_name);
 } RosieCuInputBackend;
 
 typedef struct {

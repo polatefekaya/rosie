@@ -1,4 +1,14 @@
-/* Universal Linux Screen Capture Strategy Chain implementation. */
+/* Universal Linux Screen Capture Strategy Chain implementation.
+ *
+ * Tier priority (ZERO hardcoded compositor assumptions, ZERO modal dialog spam):
+ *   1. Direct Wayland `ext-image-copy-capture-v1` + `zwp_linux_dmabuf_v1` (zero-copy GPU DMA-BUF,
+ *      zero Portal dialogs, native headless virtual output support on Hyprland/Sway/Niri/Labwc/COSMIC)
+ *   2. XDG Desktop Portal ScreenCast + PipeWire DMA-BUF (GNOME Mutter / KDE Plasma 6 fallback;
+ *      uses persist_mode=2 restore_token and NEVER spam-reprompts in a retry loop!)
+ *   3. Direct Wayland `ext-image-copy-capture-v1` SHM fallback (minimal/VM GPUs without GBM)
+ *   4. X11 MIT-SHM via runtime dlopen (XFCE, i3, Cinnamon, MATE, KDE/GNOME X11)
+ *   5. Generic `rosie_screen_backend()` last-resort fallback.
+ */
 #define _POSIX_C_SOURCE 200809L
 #include "cu/capture_linux.h"
 #include "cu/capture_portal_pw.h"
@@ -24,12 +34,14 @@ struct RosieLinuxCapture {
     pthread_mutex_t           mu;
     LCapMode                  mode;
     char                      active_name[32];
+    char                      target_output[64];
 
     RosiePortalPwCapture     *portal;
-    int64_t                   portal_retry_after_us;
+    bool                      portal_tried; /* NEVER spam interactive Portal dialogs on a timer! */
 
     RosieCuRetina            *wl_retina;
     bool                      wl_tried;
+    bool                      wl_dmabuf_broken;
     uint64_t                  wl_bound_win;
 
     RosieX11Capture          *x11;
@@ -50,6 +62,78 @@ static LCapMode parse_capture_mode(void) {
     return LCAP_MODE_AUTO;
 }
 
+static bool ensure_wl_retina_bound_locked(RosieLinuxCapture *c, uint64_t win_id) {
+    const RosieCuRetinaBackend *rbe = rosie_cu_retina_backend();
+    if (!rbe || !rbe->create || !rbe->bind_target) return false;
+
+    if (!c->wl_tried) {
+        c->wl_tried     = true;
+        c->wl_retina    = rbe->create();
+        c->wl_bound_win = UINT64_MAX;
+        if (c->wl_retina) {
+            if (rbe->set_paint_cursors)    rbe->set_paint_cursors(c->wl_retina, true);
+            if (rbe->set_preferred_output) rbe->set_preferred_output(c->wl_retina, c->target_output);
+        }
+    }
+    if (!c->wl_retina) return false;
+
+    if (c->wl_bound_win != win_id) {
+        if (!rbe->bind_target(c->wl_retina, win_id)) {
+            /* Output hotplug / virtual display transition -> recreate Wayland connection once */
+            if (rbe->destroy) rbe->destroy(c->wl_retina);
+            c->wl_retina    = rbe->create();
+            c->wl_bound_win = UINT64_MAX;
+            if (!c->wl_retina) return false;
+            if (rbe->set_paint_cursors)    rbe->set_paint_cursors(c->wl_retina, true);
+            if (rbe->set_preferred_output) rbe->set_preferred_output(c->wl_retina, c->target_output);
+            if (!rbe->bind_target(c->wl_retina, win_id)) return false;
+        }
+        c->wl_bound_win = win_id;
+    }
+    return true;
+}
+
+static bool recreate_wl_retina_locked(RosieLinuxCapture *c, uint64_t win_id) {
+    const RosieCuRetinaBackend *rbe = rosie_cu_retina_backend();
+    if (!rbe || !rbe->create || !rbe->bind_target) return false;
+    if (c->wl_retina && rbe->destroy) rbe->destroy(c->wl_retina);
+    c->wl_retina    = rbe->create();
+    c->wl_bound_win = UINT64_MAX;
+    if (!c->wl_retina) return false;
+    if (rbe->set_paint_cursors)    rbe->set_paint_cursors(c->wl_retina, true);
+    if (rbe->set_preferred_output) rbe->set_preferred_output(c->wl_retina, c->target_output);
+    if (!rbe->bind_target(c->wl_retina, win_id)) return false;
+    c->wl_bound_win = win_id;
+    return true;
+}
+
+static bool try_wayland_gpu_locked(RosieLinuxCapture *c,
+                                   uint64_t           win_id,
+                                   RosieGpuFrame     *frame_out,
+                                   int32_t           *origin_x_out,
+                                   int32_t           *origin_y_out) {
+    if (c->wl_dmabuf_broken) return false;
+    const RosieCuRetinaBackend *rbe = rosie_cu_retina_backend();
+    if (!rbe || !rbe->acquire_gpu_frame) return false;
+    if (!ensure_wl_retina_bound_locked(c, win_id)) return false;
+
+    int32_t ox = 0, oy = 0;
+    bool got = rbe->acquire_gpu_frame(c->wl_retina, 25u, frame_out, &ox, &oy);
+    if (!got) {
+        /* Output stopped / mode changed (e.g. headless virtual output attached or resized) -> rebind once */
+        if (recreate_wl_retina_locked(c, win_id)) {
+            got = rbe->acquire_gpu_frame(c->wl_retina, 60u, frame_out, &ox, &oy);
+        }
+    }
+    if (got) {
+        if (origin_x_out) *origin_x_out = ox;
+        if (origin_y_out) *origin_y_out = oy;
+        rosie_strlcpy(c->active_name, "wayland-dmabuf", sizeof(c->active_name));
+        return true;
+    }
+    return false;
+}
+
 static bool try_wayland_capture_locked(RosieLinuxCapture *c,
                                        uint64_t           win_id,
                                        uint8_t          **rgba_out,
@@ -57,54 +141,91 @@ static bool try_wayland_capture_locked(RosieLinuxCapture *c,
                                        int32_t           *h_out,
                                        int32_t           *stride_out) {
     const RosieCuRetinaBackend *rbe = rosie_cu_retina_backend();
-    if (!rbe || !rbe->create) return false;
-    if (!c->wl_tried) {
-        c->wl_tried     = true;
-        c->wl_retina    = rbe->create();
-        c->wl_bound_win = UINT64_MAX;
-    }
-    if (!c->wl_retina) return false;
+    if (!rbe || !rbe->acquire_rgba_fast) return false;
+    if (!ensure_wl_retina_bound_locked(c, win_id)) return false;
 
-    if (c->wl_bound_win != win_id) {
-        if (!rbe->bind_target(c->wl_retina, win_id)) {
-            /* Monitor hotplug / DPMS wake can invalidate old output handle -> recreate once cleanly! */
-            if (rbe->destroy) rbe->destroy(c->wl_retina);
-            c->wl_retina    = rbe->create();
-            c->wl_bound_win = UINT64_MAX;
-            if (!c->wl_retina || !rbe->bind_target(c->wl_retina, win_id)) return false;
+    const uint8_t *borrowed = NULL;
+    int32_t bw = 0, bh = 0, bstride = 0;
+    bool changed = false;
+    bool got = rbe->acquire_rgba_fast(c->wl_retina, 25u, &borrowed, &bw, &bh, &bstride, &changed);
+    if (!got) {
+        if (recreate_wl_retina_locked(c, win_id)) {
+            got = rbe->acquire_rgba_fast(c->wl_retina, 50u, &borrowed, &bw, &bh, &bstride, &changed);
         }
-        c->wl_bound_win = win_id;
+    }
+    if (got && borrowed && bw > 0 && bh > 0 && bstride >= bw * 4) {
+        size_t bytes = (size_t)bstride * (size_t)bh;
+        uint8_t *copy = (uint8_t *)malloc(bytes);
+        if (copy) {
+            memcpy(copy, borrowed, bytes);
+            *rgba_out   = copy;
+            *w_out      = bw;
+            *h_out      = bh;
+            *stride_out = bstride;
+            rosie_strlcpy(c->active_name, "wayland-ext-copy", sizeof(c->active_name));
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool try_portal_init_locked(RosieLinuxCapture *c) {
+    if (c->portal) return true;
+    if (c->portal_tried) return false;
+    c->portal_tried = true;
+    c->portal = rosie_portal_pw_capture_create();
+    if (c->portal && c->notify_cb) {
+        rosie_portal_pw_capture_set_notify(c->portal, c->notify_cb, c->notify_ud);
+    }
+    return c->portal != NULL;
+}
+
+static bool lcap_capture_gpu(void          *ctx,
+                             uint64_t       win_id,
+                             RosieGpuFrame *frame_out,
+                             int32_t       *origin_x_out,
+                             int32_t       *origin_y_out,
+                             bool          *has_cursor_out,
+                             uint16_t      *cursor_x_norm_out,
+                             uint16_t      *cursor_y_norm_out) {
+    RosieLinuxCapture *c = (RosieLinuxCapture *)ctx;
+    if (!c || !frame_out) return false;
+    if (origin_x_out)      *origin_x_out      = 0;
+    if (origin_y_out)      *origin_y_out      = 0;
+    if (has_cursor_out)    *has_cursor_out    = false;
+    if (cursor_x_norm_out) *cursor_x_norm_out = 5000u;
+    if (cursor_y_norm_out) *cursor_y_norm_out = 5000u;
+
+    bool has_wl = (getenv("WAYLAND_DISPLAY") != NULL);
+
+    pthread_mutex_lock(&c->mu);
+
+    /* Tier 1 (Zero-Dialog Native Wayland GPU DMA-BUF): Hyprland, Sway, Niri, River, Labwc, COSMIC.
+     * Supports BOTH full outputs (including headless virtual displays!) AND individual windows! */
+    bool allow_wl = (c->mode == LCAP_MODE_WAYLAND) || (c->mode == LCAP_MODE_AUTO && has_wl);
+    if (allow_wl) {
+        if (try_wayland_gpu_locked(c, win_id, frame_out, origin_x_out, origin_y_out)) {
+            pthread_mutex_unlock(&c->mu);
+            return true;
+        }
     }
 
-    if (rbe->acquire_rgba_fast) {
-        const uint8_t *borrowed = NULL;
-        int32_t bw = 0, bh = 0, bstride = 0;
-        bool changed = false;
-        bool got = rbe->acquire_rgba_fast(c->wl_retina, 25u, &borrowed, &bw, &bh, &bstride, &changed);
-        if (!got && rbe->destroy) {
-            /* Output session stopped (e.g. DPMS off/on or monitor unplug) -> rebind live output once! */
-            rbe->destroy(c->wl_retina);
-            c->wl_retina    = rbe->create();
-            c->wl_bound_win = UINT64_MAX;
-            if (c->wl_retina && rbe->bind_target(c->wl_retina, win_id)) {
-                c->wl_bound_win = win_id;
-                got = rbe->acquire_rgba_fast(c->wl_retina, 50u, &borrowed, &bw, &bh, &bstride, &changed);
-            }
-        }
-        if (got && borrowed && bw > 0 && bh > 0 && bstride >= bw * 4) {
-            size_t bytes = (size_t)bstride * (size_t)bh;
-            uint8_t *copy = (uint8_t *)malloc(bytes);
-            if (copy) {
-                memcpy(copy, borrowed, bytes);
-                *rgba_out   = copy;
-                *w_out      = bw;
-                *h_out      = bh;
-                *stride_out = bstride;
-                rosie_strlcpy(c->active_name, "wayland-ext-copy", sizeof(c->active_name));
+    /* Tier 2 (GNOME / KDE Plasma 6 fallback): XDG ScreenCast Portal + PipeWire GPU DMA-BUF.
+     * Only invoked when Wayland ext-image-copy-capture isn't available or explicitly requested. */
+    bool allow_portal = (c->mode == LCAP_MODE_PORTAL) ||
+                        (c->mode == LCAP_MODE_AUTO && has_wl && !c->wl_retina);
+    if (allow_portal && win_id == 0u) {
+        if (try_portal_init_locked(c)) {
+            bool ok = rosie_portal_pw_capture_grab_gpu(c->portal, 500u, frame_out);
+            if (ok) {
+                rosie_strlcpy(c->active_name, "portal-dmabuf", sizeof(c->active_name));
+                pthread_mutex_unlock(&c->mu);
                 return true;
             }
         }
     }
+
+    pthread_mutex_unlock(&c->mu);
     return false;
 }
 
@@ -131,51 +252,31 @@ static bool lcap_capture_rgba(void     *ctx,
     if (cursor_x_norm_out) *cursor_x_norm_out = 5000u;
     if (cursor_y_norm_out) *cursor_y_norm_out = 5000u;
 
+    bool has_wl = (getenv("WAYLAND_DISPLAY") != NULL);
+
     pthread_mutex_lock(&c->mu);
 
-    /* Individual background window capture uses direct Wayland foreign-toplevel capture when available */
-    if (win_id != 0u && c->mode != LCAP_MODE_X11) {
+    /* Tier 1 (SHM fallback on Wayland compositors with ext-image-copy-capture-v1, zero dialogs!) */
+    bool allow_wl = (c->mode == LCAP_MODE_WAYLAND) || (c->mode == LCAP_MODE_AUTO && has_wl);
+    if (allow_wl) {
         if (try_wayland_capture_locked(c, win_id, rgba_out, w_out, h_out, stride_out)) {
             pthread_mutex_unlock(&c->mu);
             return true;
         }
     }
 
-    /* Tier 1 (Fastest & Universal Push Stream): XDG ScreenCast Portal + PipeWire Video
-     * Works across GNOME Wayland, KDE Plasma 6, Hyprland, Sway, Niri, COSMIC, LXQt! */
+    /* Tier 2 (GNOME / KDE Plasma 6): XDG ScreenCast Portal + PipeWire (tried once, never spammed!) */
     bool allow_portal = (c->mode == LCAP_MODE_PORTAL) ||
-                        (c->mode == LCAP_MODE_AUTO && getenv("WAYLAND_DISPLAY") != NULL);
+                        (c->mode == LCAP_MODE_AUTO && has_wl && !c->wl_retina);
     if (allow_portal && win_id == 0u) {
-        int64_t now_us = rosie_time_monotonic_us();
-        if (!c->portal && now_us >= c->portal_retry_after_us) {
-            c->portal = rosie_portal_pw_capture_create();
-            if (c->portal && c->notify_cb) {
-                rosie_portal_pw_capture_set_notify(c->portal, c->notify_cb, c->notify_ud);
-            }
-            if (!c->portal) {
-                c->portal_retry_after_us = rosie_time_monotonic_us() + 15000000LL; /* retry after 15s (e.g. monitor wake) */
-            }
-        }
-        if (c->portal) {
+        if (try_portal_init_locked(c)) {
             if (rosie_portal_pw_capture_grab(c->portal, 500u, rgba_out, w_out, h_out, stride_out)) {
                 rosie_strlcpy(c->active_name, "portal-pipewire", sizeof(c->active_name));
                 pthread_mutex_unlock(&c->mu);
                 return true;
             }
-            /* Portal stream closed (e.g. monitor sleep / user stopped sharing) -> cleanly drop & schedule retry */
             rosie_portal_pw_capture_destroy(c->portal);
             c->portal = NULL;
-            c->portal_retry_after_us = rosie_time_monotonic_us() + 15000000LL;
-        }
-    }
-
-    /* Tier 2: Direct Wayland ext-image-copy-capture-v1 (zero-dialog wlroots/Hyprland/Niri/Sway) */
-    bool allow_wl = (c->mode == LCAP_MODE_WAYLAND) ||
-                    (c->mode == LCAP_MODE_AUTO && getenv("WAYLAND_DISPLAY") != NULL);
-    if (allow_wl) {
-        if (try_wayland_capture_locked(c, win_id, rgba_out, w_out, h_out, stride_out)) {
-            pthread_mutex_unlock(&c->mu);
-            return true;
         }
     }
 
@@ -232,48 +333,6 @@ static bool lcap_capture_rgba(void     *ctx,
     return false;
 }
 
-static bool lcap_capture_gpu(void          *ctx,
-                             uint64_t       win_id,
-                             RosieGpuFrame *frame_out,
-                             int32_t       *origin_x_out,
-                             int32_t       *origin_y_out,
-                             bool          *has_cursor_out,
-                             uint16_t      *cursor_x_norm_out,
-                             uint16_t      *cursor_y_norm_out) {
-    RosieLinuxCapture *c = (RosieLinuxCapture *)ctx;
-    if (!c || !frame_out || win_id != 0u) return false;
-    if (origin_x_out)      *origin_x_out      = 0;
-    if (origin_y_out)      *origin_y_out      = 0;
-    if (has_cursor_out)    *has_cursor_out    = false;
-    if (cursor_x_norm_out) *cursor_x_norm_out = 5000u;
-    if (cursor_y_norm_out) *cursor_y_norm_out = 5000u;
-
-    bool allow_portal = (c->mode == LCAP_MODE_PORTAL) ||
-                        (c->mode == LCAP_MODE_AUTO && getenv("WAYLAND_DISPLAY") != NULL);
-    if (!allow_portal) return false;
-
-    pthread_mutex_lock(&c->mu);
-    int64_t now_us = rosie_time_monotonic_us();
-    if (!c->portal && now_us >= c->portal_retry_after_us) {
-        c->portal = rosie_portal_pw_capture_create();
-        if (c->portal && c->notify_cb) {
-            rosie_portal_pw_capture_set_notify(c->portal, c->notify_cb, c->notify_ud);
-        }
-        if (!c->portal) {
-            c->portal_retry_after_us = rosie_time_monotonic_us() + 15000000LL;
-        }
-    }
-    bool ok = false;
-    if (c->portal) {
-        ok = rosie_portal_pw_capture_grab_gpu(c->portal, 500u, frame_out);
-        if (ok) {
-            rosie_strlcpy(c->active_name, "portal-dmabuf", sizeof(c->active_name));
-        }
-    }
-    pthread_mutex_unlock(&c->mu);
-    return ok;
-}
-
 static void lcap_set_frame_notify(void *ctx, void (*cb)(void *ud), void *ud) {
     RosieLinuxCapture *c = (RosieLinuxCapture *)ctx;
     if (!c) return;
@@ -281,6 +340,25 @@ static void lcap_set_frame_notify(void *ctx, void (*cb)(void *ud), void *ud) {
     c->notify_cb = cb;
     c->notify_ud = ud;
     if (c->portal) rosie_portal_pw_capture_set_notify(c->portal, cb, ud);
+    pthread_mutex_unlock(&c->mu);
+}
+
+static void lcap_set_target_output(void *ctx, const char *output_name) {
+    RosieLinuxCapture *c = (RosieLinuxCapture *)ctx;
+    if (!c) return;
+    const char *want = (output_name && *output_name) ? output_name : "";
+    pthread_mutex_lock(&c->mu);
+    if (strcmp(c->target_output, want) != 0) {
+        rosie_strlcpy(c->target_output, want, sizeof(c->target_output));
+        if (c->wl_retina) {
+            const RosieCuRetinaBackend *rbe = rosie_cu_retina_backend();
+            if (rbe && rbe->set_preferred_output) {
+                rbe->set_preferred_output(c->wl_retina, want);
+            }
+            /* Force immediate rebind to the new output on the very next frame */
+            c->wl_bound_win = UINT64_MAX;
+        }
+    }
     pthread_mutex_unlock(&c->mu);
 }
 
@@ -295,6 +373,10 @@ static bool lcap_list_windows(void *ctx, VwpScreenWindowsMsg *out) {
         c->wl_tried     = true;
         c->wl_retina    = rbe->create();
         c->wl_bound_win = UINT64_MAX;
+        if (c->wl_retina) {
+            if (rbe->set_paint_cursors)    rbe->set_paint_cursors(c->wl_retina, true);
+            if (rbe->set_preferred_output) rbe->set_preferred_output(c->wl_retina, c->target_output);
+        }
     }
     if (c->wl_retina && rbe && rbe->list_windows) {
         RosieCuWindowInfo wbuf[VWP_SCREEN_MAX_WINDOWS];
@@ -324,12 +406,13 @@ RosieLinuxCapture *rosie_linux_capture_create(void) {
     c->mode = parse_capture_mode();
     c->wl_bound_win = UINT64_MAX;
     rosie_strlcpy(c->active_name, "idle", sizeof(c->active_name));
-    c->vtable.name             = "linux-universal-capture";
-    c->vtable.capture_rgba     = lcap_capture_rgba;
-    c->vtable.capture_gpu      = lcap_capture_gpu;
-    c->vtable.set_frame_notify = lcap_set_frame_notify;
-    c->vtable.list_windows     = lcap_list_windows;
-    c->vtable.ctx          = c;
+    c->vtable.name              = "linux-universal-capture";
+    c->vtable.capture_rgba      = lcap_capture_rgba;
+    c->vtable.capture_gpu       = lcap_capture_gpu;
+    c->vtable.set_frame_notify  = lcap_set_frame_notify;
+    c->vtable.set_target_output = lcap_set_target_output;
+    c->vtable.list_windows      = lcap_list_windows;
+    c->vtable.ctx               = c;
     return c;
 }
 

@@ -17,6 +17,7 @@
 
 #include <glib.h>
 #include <linux/input-event-codes.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,18 +25,35 @@
 #include <time.h>
 #include <wayland-client.h>
 
+#define VP_MAX_OUTPUTS 16
+
+typedef struct {
+    uint32_t          reg_name;
+    struct wl_output *handle;
+    char              name[64];
+    int32_t           x;
+    int32_t           y;
+    int32_t           w;
+    int32_t           h;
+    bool              active;
+} VpOutput;
+
 typedef struct {
     struct wl_display                      *dpy;
     struct wl_registry                     *reg;
     struct wl_seat                         *seat;
     struct zwlr_virtual_pointer_manager_v1 *mgr;
+    uint32_t                                mgr_version;
     struct zwlr_virtual_pointer_v1         *vp;
+    VpOutput                                outputs[VP_MAX_OUTPUTS];
+    size_t                                  n_outputs;
+    char                                    target_output[64];
+    uint32_t                                bound_output_reg;
     int32_t                                 extent_w;
     int32_t                                 extent_h;
-    int32_t                                 cur_out_x;
-    int32_t                                 cur_out_y;
     uint32_t                                held_btn_mask;
     bool                                    init_tried;
+    bool                                    outputs_dirty;
 } WlVirtualPointer;
 
 static pthread_mutex_t  g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -58,29 +76,60 @@ static bool spawn_sync_quiet(const char *const *argv) {
     return ok == TRUE && status == 0;
 }
 
+static void vp_recompute_extent_locked(WlVirtualPointer *vp) {
+    int32_t max_r = 0, max_b = 0;
+    for (size_t i = 0; i < vp->n_outputs; i++) {
+        if (!vp->outputs[i].active || vp->outputs[i].w <= 0 || vp->outputs[i].h <= 0) continue;
+        int32_t r = vp->outputs[i].x + vp->outputs[i].w;
+        int32_t b = vp->outputs[i].y + vp->outputs[i].h;
+        if (r > max_r) max_r = r;
+        if (b > max_b) max_b = b;
+    }
+    vp->extent_w = max_r;
+    vp->extent_h = max_b;
+}
+
+static const VpOutput *vp_find_target_output_locked(const WlVirtualPointer *vp) {
+    if (!vp || !vp->target_output[0]) return NULL;
+    for (size_t i = 0; i < vp->n_outputs; i++) {
+        if (vp->outputs[i].active && vp->outputs[i].handle &&
+            strcmp(vp->outputs[i].name, vp->target_output) == 0) {
+            return &vp->outputs[i];
+        }
+    }
+    return NULL;
+}
+
 static void vp_output_mode(void *data, struct wl_output *out, uint32_t flags,
                            int32_t width, int32_t height, int32_t refresh) {
     (void)out; (void)refresh;
-    WlVirtualPointer *vp = (WlVirtualPointer *)data;
-    if ((flags & WL_OUTPUT_MODE_CURRENT) && width > 0 && height > 0) {
-        int32_t right  = vp->cur_out_x + width;
-        int32_t bottom = vp->cur_out_y + height;
-        if (right > vp->extent_w)  vp->extent_w = right;
-        if (bottom > vp->extent_h) vp->extent_h = bottom;
+    VpOutput *o = (VpOutput *)data;
+    if (o && (flags & WL_OUTPUT_MODE_CURRENT) && width > 0 && height > 0) {
+        o->w = width;
+        o->h = height;
+        g_vp.outputs_dirty = true;
     }
 }
-static void vp_output_geom(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph,
+static void vp_output_geom(void *d, struct wl_output *out, int32_t x, int32_t y, int32_t pw, int32_t ph,
                            int32_t sub, const char *mk, const char *md, int32_t tr) {
-    (void)o; (void)pw; (void)ph; (void)sub; (void)mk; (void)md; (void)tr;
-    WlVirtualPointer *vp = (WlVirtualPointer *)d;
-    if (vp) {
-        vp->cur_out_x = x > 0 ? x : 0;
-        vp->cur_out_y = y > 0 ? y : 0;
+    (void)out; (void)pw; (void)ph; (void)sub; (void)mk; (void)md; (void)tr;
+    VpOutput *o = (VpOutput *)d;
+    if (o) {
+        o->x = x > 0 ? x : 0;
+        o->y = y > 0 ? y : 0;
+        g_vp.outputs_dirty = true;
     }
 }
-static void vp_output_done(void *d, struct wl_output *o) { (void)d; (void)o; }
+static void vp_output_done(void *d, struct wl_output *o) { (void)d; (void)o; g_vp.outputs_dirty = true; }
 static void vp_output_scale(void *d, struct wl_output *o, int32_t f) { (void)d; (void)o; (void)f; }
-static void vp_output_name(void *d, struct wl_output *o, const char *n) { (void)d; (void)o; (void)n; }
+static void vp_output_name(void *d, struct wl_output *out, const char *n) {
+    (void)out;
+    VpOutput *o = (VpOutput *)d;
+    if (o && n) {
+        rosie_strlcpy(o->name, n, sizeof(o->name));
+        g_vp.outputs_dirty = true;
+    }
+}
 static void vp_output_desc(void *d, struct wl_output *o, const char *s) { (void)d; (void)o; (void)s; }
 
 static const struct wl_output_listener k_vp_output_listener = {
@@ -100,17 +149,41 @@ static void vp_reg_global(void *data, struct wl_registry *reg, uint32_t name,
         vp->mgr = (struct zwlr_virtual_pointer_manager_v1 *)wl_registry_bind(
             reg, name, &zwlr_virtual_pointer_manager_v1_interface, v
         );
+        vp->mgr_version = v;
     } else if (strcmp(iface, wl_seat_interface.name) == 0 && !vp->seat) {
         vp->seat = (struct wl_seat *)wl_registry_bind(reg, name, &wl_seat_interface, 1u);
     } else if (strcmp(iface, wl_output_interface.name) == 0) {
-        uint32_t v = version < 4u ? version : 4u;
-        struct wl_output *out = (struct wl_output *)wl_registry_bind(reg, name, &wl_output_interface, v);
-        if (out) wl_output_add_listener(out, &k_vp_output_listener, vp);
+        VpOutput *slot = NULL;
+        for (size_t i = 0; i < vp->n_outputs; i++) {
+            if (!vp->outputs[i].active) { slot = &vp->outputs[i]; break; }
+        }
+        if (!slot && vp->n_outputs < VP_MAX_OUTPUTS) slot = &vp->outputs[vp->n_outputs++];
+        if (slot) {
+            memset(slot, 0, sizeof(*slot));
+            uint32_t v = version < 4u ? version : 4u;
+            slot->reg_name = name;
+            slot->handle   = (struct wl_output *)wl_registry_bind(reg, name, &wl_output_interface, v);
+            slot->active   = (slot->handle != NULL);
+            if (slot->handle) wl_output_add_listener(slot->handle, &k_vp_output_listener, slot);
+            vp->outputs_dirty = true;
+        }
     }
 }
 
 static void vp_reg_remove(void *data, struct wl_registry *reg, uint32_t name) {
-    (void)data; (void)reg; (void)name;
+    WlVirtualPointer *vp = (WlVirtualPointer *)data;
+    (void)reg;
+    if (!vp) return;
+    for (size_t i = 0; i < vp->n_outputs; i++) {
+        if (vp->outputs[i].active && vp->outputs[i].reg_name == name) {
+            if (vp->outputs[i].handle) wl_output_destroy(vp->outputs[i].handle);
+            vp->outputs[i].handle = NULL;
+            vp->outputs[i].active = false;
+            if (vp->bound_output_reg == name) vp->bound_output_reg = 0u;
+            vp->outputs_dirty = true;
+            break;
+        }
+    }
 }
 
 static const struct wl_registry_listener k_vp_reg_listener = {
@@ -118,8 +191,52 @@ static const struct wl_registry_listener k_vp_reg_listener = {
     .global_remove = vp_reg_remove,
 };
 
+static void vp_rebind_pointer_locked(void) {
+    if (!g_vp.mgr) return;
+    const VpOutput *target = vp_find_target_output_locked(&g_vp);
+    uint32_t want_reg = target ? target->reg_name : 0u;
+    if (g_vp.vp && g_vp.bound_output_reg == want_reg) return;
+
+    if (g_vp.vp) {
+        zwlr_virtual_pointer_v1_destroy(g_vp.vp);
+        g_vp.vp = NULL;
+    }
+    if (target && target->handle && g_vp.mgr_version >= 2u) {
+        g_vp.vp = zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(
+            g_vp.mgr, g_vp.seat, target->handle);
+        g_vp.bound_output_reg = target->reg_name;
+    } else {
+        g_vp.vp = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(g_vp.mgr, g_vp.seat);
+        g_vp.bound_output_reg = 0u;
+    }
+    wl_display_flush(g_vp.dpy);
+}
+
+static void vp_drain_events_locked(void) {
+    if (!g_vp.dpy) return;
+    while (wl_display_prepare_read(g_vp.dpy) != 0) {
+        if (wl_display_dispatch_pending(g_vp.dpy) < 0) return;
+    }
+    wl_display_flush(g_vp.dpy);
+    struct pollfd pfd = { .fd = wl_display_get_fd(g_vp.dpy), .events = POLLIN };
+    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+        wl_display_read_events(g_vp.dpy);
+        wl_display_dispatch_pending(g_vp.dpy);
+    } else {
+        wl_display_cancel_read(g_vp.dpy);
+    }
+    if (g_vp.outputs_dirty) {
+        g_vp.outputs_dirty = false;
+        vp_recompute_extent_locked(&g_vp);
+        vp_rebind_pointer_locked();
+    }
+}
+
 static bool vp_ensure_locked(void) {
-    if (g_vp.vp) return true;
+    if (g_vp.vp) {
+        vp_drain_events_locked();
+        return g_vp.vp != NULL;
+    }
     if (g_vp.init_tried) return false;
     g_vp.init_tried = true;
 
@@ -134,6 +251,8 @@ static bool vp_ensure_locked(void) {
     wl_registry_add_listener(g_vp.reg, &k_vp_reg_listener, &g_vp);
     wl_display_roundtrip(g_vp.dpy);
     wl_display_roundtrip(g_vp.dpy);
+    vp_recompute_extent_locked(&g_vp);
+    g_vp.outputs_dirty = false;
 
     if (!g_vp.mgr) {
         wl_registry_destroy(g_vp.reg);
@@ -142,7 +261,7 @@ static bool vp_ensure_locked(void) {
         g_vp.dpy = NULL;
         return false;
     }
-    g_vp.vp = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(g_vp.mgr, g_vp.seat);
+    vp_rebind_pointer_locked();
     wl_display_roundtrip(g_vp.dpy);
     return g_vp.vp != NULL;
 }
@@ -151,13 +270,26 @@ static void vp_move_cursor_locked(int32_t x, int32_t y) {
     if (x < 0) x = 0;
     if (y < 0) y = 0;
 
-    /* Prefer native zero-root `zwlr_virtual_pointer_v1_motion_absolute` (works across Hyprland 0.57
-     * HyprLua, Sway, Niri, River, Labwc without HyprLua syntax issues!); fallback to `hyprctl`. */
+    /* Prefer native zero-root `zwlr_virtual_pointer_v1_motion_absolute` (works across Hyprland,
+     * Sway, Niri, River, Labwc; when bound to a virtual display output, maps 1:1 into output-local coords!). */
     if (g_vp.vp) {
-        uint32_t ew = (uint32_t)(g_vp.extent_w > 0 ? g_vp.extent_w : 1920);
-        uint32_t eh = (uint32_t)(g_vp.extent_h > 0 ? g_vp.extent_h : 1080);
-        uint32_t ux = (uint32_t)x < ew ? (uint32_t)x : (ew - 1u);
-        uint32_t uy = (uint32_t)y < eh ? (uint32_t)y : (eh - 1u);
+        const VpOutput *target = (g_vp.bound_output_reg != 0u) ? vp_find_target_output_locked(&g_vp) : NULL;
+        uint32_t ew, eh, ux, uy;
+        if (target && target->w > 0 && target->h > 0) {
+            int32_t lx = x - target->x;
+            int32_t ly = y - target->y;
+            if (lx < 0) lx = 0;
+            if (ly < 0) ly = 0;
+            ew = (uint32_t)target->w;
+            eh = (uint32_t)target->h;
+            ux = (uint32_t)lx < ew ? (uint32_t)lx : (ew - 1u);
+            uy = (uint32_t)ly < eh ? (uint32_t)ly : (eh - 1u);
+        } else {
+            ew = (uint32_t)(g_vp.extent_w > 0 ? g_vp.extent_w : 1920);
+            eh = (uint32_t)(g_vp.extent_h > 0 ? g_vp.extent_h : 1080);
+            ux = (uint32_t)x < ew ? (uint32_t)x : (ew - 1u);
+            uy = (uint32_t)y < eh ? (uint32_t)y : (eh - 1u);
+        }
         zwlr_virtual_pointer_v1_motion_absolute(g_vp.vp, now_ms(), ux, uy, ew, eh);
         zwlr_virtual_pointer_v1_frame(g_vp.vp);
         wl_display_flush(g_vp.dpy);
@@ -601,17 +733,33 @@ static void wl_release_all(void) {
     spawn_sync_quiet(argv);
 }
 
+static void wl_set_target_output(const char *output_name) {
+    const char *want = (output_name && *output_name) ? output_name : "";
+    pthread_mutex_lock(&g_vp_mu);
+    if (strcmp(g_vp.target_output, want) != 0) {
+        rosie_strlcpy(g_vp.target_output, want, sizeof(g_vp.target_output));
+        if (g_vp.dpy) {
+            wl_display_roundtrip(g_vp.dpy);
+            wl_display_roundtrip(g_vp.dpy);
+            vp_recompute_extent_locked(&g_vp);
+            vp_rebind_pointer_locked();
+        }
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+}
+
 static const RosieCuInputBackend k_wl_input_backend = {
-    .name        = "linux-wayland-x11-input",
-    .click       = wl_click,
-    .drag        = wl_drag,
-    .drag_ex     = wl_drag_ex,
-    .scroll      = wl_scroll,
-    .type_utf8   = wl_type_utf8,
-    .key_combo   = wl_key_combo,
-    .release_all = wl_release_all,
-    .pointer_btn = wl_pointer_btn,
-    .move_norm   = wl_move_norm,
+    .name              = "linux-wayland-x11-input",
+    .click             = wl_click,
+    .drag              = wl_drag,
+    .drag_ex           = wl_drag_ex,
+    .scroll            = wl_scroll,
+    .type_utf8         = wl_type_utf8,
+    .key_combo         = wl_key_combo,
+    .release_all       = wl_release_all,
+    .pointer_btn       = wl_pointer_btn,
+    .move_norm         = wl_move_norm,
+    .set_target_output = wl_set_target_output,
 };
 
 const RosieCuInputBackend *rosie_cu_input_backend(void) {

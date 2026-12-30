@@ -14,6 +14,7 @@
 #include "core/rosie_cu_retina.h"
 #include "core/rosie_cu_tiles.h"
 #include "core/rosie_os_services.h"
+#include "core/rosie_base.h"
 #include "cu/retina_vk.h"
 
 #include <errno.h>
@@ -23,12 +24,47 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/types.h>
 #include <unistd.h>
 #include <wayland-client.h>
 
 #include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
+#ifdef ROSIE_HAS_WL_DMABUF
+#include "linux-dmabuf-v1-client-protocol.h"
+#include <drm_fourcc.h>
+#include <gbm.h>
+#include <xf86drm.h>
+#endif
+
+#define WL_RETINA_MAX_OUTPUTS 16
+#define WL_RETINA_MAX_MODS    32
+
+typedef struct {
+    uint32_t          reg_name;
+    struct wl_output *handle;
+    char              name[64];
+    int32_t           x;
+    int32_t           y;
+    int32_t           w;
+    int32_t           h;
+    bool              active;
+} WlOutputEntry;
+
+#ifdef ROSIE_HAS_WL_DMABUF
+typedef struct {
+    struct gbm_bo    *bo;
+    struct wl_buffer *wl_buf;
+    int               fd;
+    uint32_t          fourcc;
+    uint64_t          modifier;
+    uint32_t          offset;
+    uint32_t          stride;
+    uint32_t          w;
+    uint32_t          h;
+} WlDmabufSlot;
+#endif
 
 typedef struct {
     uint64_t                                win_id;
@@ -42,13 +78,32 @@ struct RosieCuRetina {
     struct wl_display *display;
     struct wl_registry *registry;
     struct wl_shm *shm;
-    struct wl_output *primary_output;
-    uint32_t primary_output_name;
+
+    WlOutputEntry outputs[WL_RETINA_MAX_OUTPUTS];
+    size_t        n_outputs;
+    char          preferred_output[64];
+    uint32_t      bound_output_reg_name;
+    int32_t       bound_origin_x;
+    int32_t       bound_origin_y;
+    bool          paint_cursors;
 
     struct ext_foreign_toplevel_list_v1 *toplevel_list;
     struct ext_output_image_capture_source_manager_v1 *out_src_mgr;
     struct ext_foreign_toplevel_image_capture_source_manager_v1 *tl_src_mgr;
     struct ext_image_copy_capture_manager_v1 *copy_mgr;
+#ifdef ROSIE_HAS_WL_DMABUF
+    struct zwp_linux_dmabuf_v1 *dmabuf_mgr;
+    dev_t                       dmabuf_dev;
+    bool                        has_dmabuf_dev;
+    uint32_t                    dmabuf_fourcc;
+    uint64_t                    dmabuf_mods[WL_RETINA_MAX_MODS];
+    uint32_t                    dmabuf_n_mods;
+    bool                        dmabuf_has_linear;
+    int                         drm_fd;
+    struct gbm_device          *gbm_dev;
+    WlDmabufSlot                dmabuf_slot;
+    bool                        dmabuf_logged;
+#endif
 
     WlToplevelEntry windows[ROSIE_CU_MAX_WINDOWS];
     size_t          n_windows;
@@ -157,17 +212,63 @@ static const struct ext_foreign_toplevel_list_v1_listener k_tl_list_listener = {
     .finished = tl_list_finished,
 };
 
-/* ---------------- Registry ---------------- */
+/* ---------------- Output Listener & Registry ---------------- */
+
+static void out_geometry(void *data, struct wl_output *o, int32_t x, int32_t y,
+                         int32_t pw, int32_t ph, int32_t sub, const char *mk,
+                         const char *md, int32_t tr) {
+    (void)o; (void)pw; (void)ph; (void)sub; (void)mk; (void)md; (void)tr;
+    WlOutputEntry *e = (WlOutputEntry *)data;
+    if (e) { e->x = x; e->y = y; }
+}
+static void out_mode(void *data, struct wl_output *o, uint32_t flags,
+                     int32_t w, int32_t h, int32_t refresh) {
+    (void)o; (void)refresh;
+    WlOutputEntry *e = (WlOutputEntry *)data;
+    if (e && (flags & WL_OUTPUT_MODE_CURRENT) && w > 0 && h > 0) {
+        e->w = w;
+        e->h = h;
+    }
+}
+static void out_done(void *d, struct wl_output *o) { (void)d; (void)o; }
+static void out_scale(void *d, struct wl_output *o, int32_t f) { (void)d; (void)o; (void)f; }
+static void out_name(void *data, struct wl_output *o, const char *name) {
+    (void)o;
+    WlOutputEntry *e = (WlOutputEntry *)data;
+    if (e && name) rosie_strlcpy(e->name, name, sizeof(e->name));
+}
+static void out_desc(void *d, struct wl_output *o, const char *s) { (void)d; (void)o; (void)s; }
+
+static const struct wl_output_listener k_out_listener = {
+    .geometry    = out_geometry,
+    .mode        = out_mode,
+    .done        = out_done,
+    .scale       = out_scale,
+    .name        = out_name,
+    .description = out_desc,
+};
 
 static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
                        const char *iface, uint32_t version) {
     RosieCuRetina *r = (RosieCuRetina *)data;
     if (strcmp(iface, wl_shm_interface.name) == 0) {
         r->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1u);
-    } else if (strcmp(iface, wl_output_interface.name) == 0 && !r->primary_output) {
-        r->primary_output = wl_registry_bind(reg, name, &wl_output_interface,
-                                             version < 4u ? version : 4u);
-        r->primary_output_name = name;
+    } else if (strcmp(iface, wl_output_interface.name) == 0) {
+        WlOutputEntry *slot = NULL;
+        for (size_t i = 0; i < r->n_outputs; i++) {
+            if (!r->outputs[i].active) { slot = &r->outputs[i]; break; }
+        }
+        if (!slot && r->n_outputs < WL_RETINA_MAX_OUTPUTS) {
+            slot = &r->outputs[r->n_outputs++];
+        }
+        if (slot) {
+            memset(slot, 0, sizeof(*slot));
+            slot->reg_name = name;
+            slot->handle   = wl_registry_bind(reg, name, &wl_output_interface,
+                                              version < 4u ? version : 4u);
+            slot->active   = (slot->handle != NULL);
+            if (slot->handle) wl_output_add_listener(slot->handle, &k_out_listener, slot);
+        }
     } else if (strcmp(iface, ext_foreign_toplevel_list_v1_interface.name) == 0) {
         r->toplevel_list = wl_registry_bind(reg, name, &ext_foreign_toplevel_list_v1_interface, 1u);
         ext_foreign_toplevel_list_v1_add_listener(r->toplevel_list, &k_tl_list_listener, r);
@@ -179,17 +280,31 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
                                          &ext_foreign_toplevel_image_capture_source_manager_v1_interface, 1u);
     } else if (strcmp(iface, ext_image_copy_capture_manager_v1_interface.name) == 0) {
         r->copy_mgr = wl_registry_bind(reg, name, &ext_image_copy_capture_manager_v1_interface, 1u);
+#ifdef ROSIE_HAS_WL_DMABUF
+    } else if (strcmp(iface, zwp_linux_dmabuf_v1_interface.name) == 0 && !r->dmabuf_mgr) {
+        uint32_t v = version < 4u ? version : 4u;
+        if (v >= 2u) {
+            r->dmabuf_mgr = wl_registry_bind(reg, name, &zwp_linux_dmabuf_v1_interface, v);
+        }
+#endif
     }
 }
 
 static void reg_global_remove(void *data, struct wl_registry *reg, uint32_t name) {
     RosieCuRetina *r = (RosieCuRetina *)data;
     (void)reg;
-    if (r && r->primary_output && name == r->primary_output_name) {
-        wl_output_destroy(r->primary_output);
-        r->primary_output = NULL;
-        r->primary_output_name = 0u;
-        r->session_stopped = true;
+    if (!r) return;
+    for (size_t i = 0; i < r->n_outputs; i++) {
+        if (r->outputs[i].active && r->outputs[i].reg_name == name) {
+            if (r->outputs[i].handle) wl_output_destroy(r->outputs[i].handle);
+            r->outputs[i].handle = NULL;
+            r->outputs[i].active = false;
+            if (r->bound_output_reg_name == name) {
+                r->bound_output_reg_name = 0u;
+                r->session_stopped = true;
+            }
+            break;
+        }
     }
 }
 
@@ -222,12 +337,49 @@ static void sess_shm_format(void *data, struct ext_image_copy_capture_session_v1
 
 static void sess_dmabuf_device(void *data, struct ext_image_copy_capture_session_v1 *s,
                                struct wl_array *dev) {
-    (void)data; (void)s; (void)dev;
+    (void)s;
+#ifdef ROSIE_HAS_WL_DMABUF
+    RosieCuRetina *r = (RosieCuRetina *)data;
+    if (r && dev && dev->size == sizeof(dev_t) && dev->data) {
+        memcpy(&r->dmabuf_dev, dev->data, sizeof(dev_t));
+        r->has_dmabuf_dev = true;
+    }
+#else
+    (void)data; (void)dev;
+#endif
 }
 
 static void sess_dmabuf_format(void *data, struct ext_image_copy_capture_session_v1 *s,
                                uint32_t fmt, struct wl_array *mods) {
-    (void)data; (void)s; (void)fmt; (void)mods;
+    (void)s;
+#ifdef ROSIE_HAS_WL_DMABUF
+    RosieCuRetina *r = (RosieCuRetina *)data;
+    if (!r) return;
+    bool supported = (fmt == DRM_FORMAT_XRGB8888 || fmt == DRM_FORMAT_ARGB8888 ||
+                      fmt == DRM_FORMAT_XBGR8888 || fmt == DRM_FORMAT_ABGR8888);
+    if (!supported) return;
+
+    /* Prefer XRGB8888 / ARGB8888 (universally accepted by AMD/Intel VA-API VPP!) */
+    bool better = (r->dmabuf_fourcc == 0u) ||
+                  (fmt == DRM_FORMAT_XRGB8888 && r->dmabuf_fourcc != DRM_FORMAT_XRGB8888);
+    if (!better) return;
+
+    r->dmabuf_fourcc     = fmt;
+    r->dmabuf_n_mods     = 0u;
+    r->dmabuf_has_linear = false;
+    if (mods && mods->data && mods->size >= sizeof(uint64_t)) {
+        size_t n = mods->size / sizeof(uint64_t);
+        const uint64_t *arr = (const uint64_t *)mods->data;
+        for (size_t i = 0; i < n && r->dmabuf_n_mods < WL_RETINA_MAX_MODS; i++) {
+            uint64_t m = arr[i];
+            if (m == DRM_FORMAT_MOD_INVALID) continue;
+            if (m == DRM_FORMAT_MOD_LINEAR) r->dmabuf_has_linear = true;
+            r->dmabuf_mods[r->dmabuf_n_mods++] = m;
+        }
+    }
+#else
+    (void)data; (void)fmt; (void)mods;
+#endif
 }
 
 static void sess_done(void *data, struct ext_image_copy_capture_session_v1 *s) {
@@ -344,6 +496,125 @@ static bool ensure_shm_buffer(RosieCuRetina *r) {
     return r->wl_buf != NULL && r->rgba_cache != NULL;
 }
 
+#ifdef ROSIE_HAS_WL_DMABUF
+static void release_wl_dmabuf_frame(RosieGpuFrame *f) {
+    if (!f) return;
+    if (f->dmabuf_fd >= 0) {
+        close(f->dmabuf_fd);
+        f->dmabuf_fd = -1;
+    }
+}
+
+static void destroy_dmabuf_buffers(RosieCuRetina *r) {
+    if (!r) return;
+    WlDmabufSlot *s = &r->dmabuf_slot;
+    if (s->wl_buf) { wl_buffer_destroy(s->wl_buf); s->wl_buf = NULL; }
+    if (s->fd >= 0) { close(s->fd); s->fd = -1; }
+    if (s->bo) { gbm_bo_destroy(s->bo); s->bo = NULL; }
+    s->w = 0u; s->h = 0u;
+}
+
+static bool ensure_gbm_device(RosieCuRetina *r) {
+    if (r->gbm_dev) return true;
+    int fd = -1;
+    if (r->has_dmabuf_dev) {
+        drmDevicePtr dev = NULL;
+        if (drmGetDeviceFromDevId(r->dmabuf_dev, 0u, &dev) == 0 && dev) {
+            if ((dev->available_nodes & (1 << DRM_NODE_RENDER)) && dev->nodes[DRM_NODE_RENDER]) {
+                fd = open(dev->nodes[DRM_NODE_RENDER], O_RDWR | O_CLOEXEC);
+            } else if ((dev->available_nodes & (1 << DRM_NODE_PRIMARY)) && dev->nodes[DRM_NODE_PRIMARY]) {
+                fd = open(dev->nodes[DRM_NODE_PRIMARY], O_RDWR | O_CLOEXEC);
+            }
+            drmFreeDevice(&dev);
+        }
+    }
+    if (fd < 0) fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct gbm_device *g = gbm_create_device(fd);
+    if (!g) {
+        close(fd);
+        return false;
+    }
+    r->drm_fd  = fd;
+    r->gbm_dev = g;
+    return true;
+}
+
+static bool ensure_dmabuf_buffers(RosieCuRetina *r) {
+    if (!r || !r->dmabuf_mgr || r->buf_w == 0u || r->buf_h == 0u || r->dmabuf_fourcc == 0u) {
+        return false;
+    }
+    WlDmabufSlot *s = &r->dmabuf_slot;
+    if (s->wl_buf && s->w == r->buf_w && s->h == r->buf_h && s->fourcc == r->dmabuf_fourcc) {
+        return true;
+    }
+    destroy_dmabuf_buffers(r);
+    if (!ensure_gbm_device(r)) return false;
+
+    s->fd = -1;
+    struct gbm_bo *bo = NULL;
+    if (r->dmabuf_has_linear) {
+        uint64_t lin = DRM_FORMAT_MOD_LINEAR;
+        bo = gbm_bo_create_with_modifiers(r->gbm_dev, r->buf_w, r->buf_h,
+                                          r->dmabuf_fourcc, &lin, 1u);
+    }
+    if (!bo && r->dmabuf_n_mods > 0u) {
+        bo = gbm_bo_create_with_modifiers(r->gbm_dev, r->buf_w, r->buf_h,
+                                          r->dmabuf_fourcc, r->dmabuf_mods, r->dmabuf_n_mods);
+    }
+    if (!bo) {
+        bo = gbm_bo_create(r->gbm_dev, r->buf_w, r->buf_h, r->dmabuf_fourcc,
+                           GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
+    }
+    if (!bo) return false;
+
+    int fd = gbm_bo_get_fd(bo);
+    if (fd < 0) {
+        gbm_bo_destroy(bo);
+        return false;
+    }
+    uint32_t stride = gbm_bo_get_stride(bo);
+    uint32_t offset = gbm_bo_get_offset(bo, 0);
+    uint64_t mod    = gbm_bo_get_modifier(bo);
+    if (mod == DRM_FORMAT_MOD_INVALID) mod = DRM_FORMAT_MOD_LINEAR;
+
+    struct zwp_linux_buffer_params_v1 *params =
+        zwp_linux_dmabuf_v1_create_params(r->dmabuf_mgr);
+    if (!params) {
+        close(fd);
+        gbm_bo_destroy(bo);
+        return false;
+    }
+    zwp_linux_buffer_params_v1_add(params, fd, 0u, offset, stride,
+                                   (uint32_t)(mod >> 32), (uint32_t)(mod & 0xffffffffu));
+    struct wl_buffer *wbuf = zwp_linux_buffer_params_v1_create_immed(
+        params, (int32_t)r->buf_w, (int32_t)r->buf_h, r->dmabuf_fourcc, 0u);
+    zwp_linux_buffer_params_v1_destroy(params);
+    if (!wbuf) {
+        close(fd);
+        gbm_bo_destroy(bo);
+        return false;
+    }
+    s->bo       = bo;
+    s->wl_buf   = wbuf;
+    s->fd       = fd;
+    s->fourcc   = r->dmabuf_fourcc;
+    s->modifier = mod;
+    s->offset   = offset;
+    s->stride   = stride;
+    s->w        = r->buf_w;
+    s->h        = r->buf_h;
+
+    if (!r->dmabuf_logged) {
+        r->dmabuf_logged = true;
+        fprintf(stderr, "rosie-capture: native Wayland zero-copy GPU DMA-BUF active (%ux%u, fourcc=0x%08x, mod=0x%llx)\n",
+                (unsigned)r->buf_w, (unsigned)r->buf_h, (unsigned)r->dmabuf_fourcc,
+                (unsigned long long)s->modifier);
+    }
+    return true;
+}
+#endif
+
 static void close_session(RosieCuRetina *r) {
     if (r->session) {
         ext_image_copy_capture_session_v1_destroy(r->session);
@@ -358,6 +629,13 @@ static void close_session(RosieCuRetina *r) {
     r->buf_w = 0u;
     r->buf_h = 0u;
     r->shm_format = 0u;
+    r->bound_output_reg_name = 0u;
+#ifdef ROSIE_HAS_WL_DMABUF
+    r->dmabuf_fourcc = 0u;
+    r->dmabuf_n_mods = 0u;
+    r->dmabuf_has_linear = false;
+    r->has_dmabuf_dev = false;
+#endif
 }
 
 /* ---------------- Backend Methods ---------------- */
@@ -366,6 +644,10 @@ static RosieCuRetina *wl_retina_create(void) {
     RosieCuRetina *r = (RosieCuRetina *)calloc(1u, sizeof(*r));
     if (!r) return NULL;
     r->shm_fd = -1;
+#ifdef ROSIE_HAS_WL_DMABUF
+    r->drm_fd = -1;
+    r->dmabuf_slot.fd = -1;
+#endif
 
     r->display = wl_display_connect(NULL);
     if (!r->display) {
@@ -379,6 +661,13 @@ static RosieCuRetina *wl_retina_create(void) {
 
     if (!r->shm || !r->copy_mgr || !r->out_src_mgr) {
         /* Compositor lacks ext-image-copy-capture-v1 */
+        for (size_t i = 0; i < r->n_outputs; i++) {
+            if (r->outputs[i].handle) wl_output_destroy(r->outputs[i].handle);
+        }
+#ifdef ROSIE_HAS_WL_DMABUF
+        if (r->dmabuf_mgr) zwp_linux_dmabuf_v1_destroy(r->dmabuf_mgr);
+#endif
+        if (r->shm) wl_shm_destroy(r->shm);
         if (r->registry) wl_registry_destroy(r->registry);
         wl_display_disconnect(r->display);
         free(r);
@@ -393,21 +682,55 @@ static void wl_retina_destroy(RosieCuRetina *r) {
     if (!r) return;
     close_session(r);
     destroy_shm_buffer(r);
+#ifdef ROSIE_HAS_WL_DMABUF
+    destroy_dmabuf_buffers(r);
+    if (r->gbm_dev) { gbm_device_destroy(r->gbm_dev); r->gbm_dev = NULL; }
+    if (r->drm_fd >= 0) { close(r->drm_fd); r->drm_fd = -1; }
+    if (r->dmabuf_mgr) zwp_linux_dmabuf_v1_destroy(r->dmabuf_mgr);
+#endif
     free(r->rgba_cache);
     free(r->prev_tiles);
     rosie_cu_vk_destroy(r->vk);
     for (size_t i = 0; i < r->n_windows; i++) {
         if (r->windows[i].handle) ext_foreign_toplevel_handle_v1_destroy(r->windows[i].handle);
     }
+    for (size_t i = 0; i < r->n_outputs; i++) {
+        if (r->outputs[i].active && r->outputs[i].handle) wl_output_destroy(r->outputs[i].handle);
+    }
     if (r->copy_mgr)      ext_image_copy_capture_manager_v1_destroy(r->copy_mgr);
     if (r->out_src_mgr)   ext_output_image_capture_source_manager_v1_destroy(r->out_src_mgr);
     if (r->tl_src_mgr)    ext_foreign_toplevel_image_capture_source_manager_v1_destroy(r->tl_src_mgr);
     if (r->toplevel_list) ext_foreign_toplevel_list_v1_destroy(r->toplevel_list);
-    if (r->primary_output) wl_output_destroy(r->primary_output);
     if (r->shm)           wl_shm_destroy(r->shm);
     if (r->registry)      wl_registry_destroy(r->registry);
     if (r->display)       wl_display_disconnect(r->display);
     free(r);
+}
+
+static const WlOutputEntry *pick_target_output(const RosieCuRetina *r) {
+    if (!r) return NULL;
+    /* 1. Exact match for preferred output (e.g. Rosie's headless virtual output "HEADLESS-2") */
+    if (r->preferred_output[0]) {
+        for (size_t i = 0; i < r->n_outputs; i++) {
+            if (r->outputs[i].active && r->outputs[i].handle &&
+                strcmp(r->outputs[i].name, r->preferred_output) == 0) {
+                return &r->outputs[i];
+            }
+        }
+    }
+    /* 2. Prefer any active non-FALLBACK output (physical monitor or headless virtual display) */
+    for (size_t i = 0; i < r->n_outputs; i++) {
+        if (r->outputs[i].active && r->outputs[i].handle &&
+            strcmp(r->outputs[i].name, "FALLBACK") != 0 &&
+            strncmp(r->outputs[i].name, "FALLBACK-", 9) != 0) {
+            return &r->outputs[i];
+        }
+    }
+    /* 3. Last resort: any active output */
+    for (size_t i = 0; i < r->n_outputs; i++) {
+        if (r->outputs[i].active && r->outputs[i].handle) return &r->outputs[i];
+    }
+    return NULL;
 }
 
 static size_t wl_retina_list_windows(RosieCuRetina *r, RosieCuWindowInfo *out, size_t max_out) {
@@ -429,11 +752,18 @@ static size_t wl_retina_list_windows(RosieCuRetina *r, RosieCuWindowInfo *out, s
 static bool wl_retina_bind_target(RosieCuRetina *r, uint64_t win_id) {
     if (!r || !r->copy_mgr) return false;
     close_session(r);
+    /* Pull any newly announced outputs (e.g. freshly created HEADLESS-N virtual display) */
+    wl_display_roundtrip(r->display);
+    wl_display_roundtrip(r->display);
 
     if (win_id == 0u) {
-        if (!r->primary_output || !r->out_src_mgr) return false;
+        const WlOutputEntry *out = pick_target_output(r);
+        if (!out || !out->handle || !r->out_src_mgr) return false;
         r->source = ext_output_image_capture_source_manager_v1_create_source(
-            r->out_src_mgr, r->primary_output);
+            r->out_src_mgr, out->handle);
+        r->bound_output_reg_name = out->reg_name;
+        r->bound_origin_x        = out->x;
+        r->bound_origin_y        = out->y;
     } else {
         if (!r->tl_src_mgr) return false;
         struct ext_foreign_toplevel_handle_v1 *h = NULL;
@@ -446,11 +776,13 @@ static bool wl_retina_bind_target(RosieCuRetina *r, uint64_t win_id) {
         if (!h) return false;
         r->source = ext_foreign_toplevel_image_capture_source_manager_v1_create_source(
             r->tl_src_mgr, h);
+        r->bound_origin_x = 0;
+        r->bound_origin_y = 0;
     }
     if (!r->source) return false;
 
-    /* options = 0 (without painting cursor into capture so cursor flicker doesn't pollute tiles) */
-    r->session = ext_image_copy_capture_manager_v1_create_session(r->copy_mgr, r->source, 0u);
+    uint32_t opts = r->paint_cursors ? EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS : 0u;
+    r->session = ext_image_copy_capture_manager_v1_create_session(r->copy_mgr, r->source, opts);
     if (!r->session) {
         close_session(r);
         return false;
@@ -465,6 +797,12 @@ static bool wl_retina_bind_target(RosieCuRetina *r, uint64_t win_id) {
     }
     r->bound_win_id = win_id;
     r->frame_seq = 0u;
+#ifdef ROSIE_HAS_WL_DMABUF
+    /* For live streaming, prefer DMA-BUF without forcing an unused 15MB SHM allocation right away */
+    if (r->dmabuf_mgr && r->dmabuf_fourcc != 0u && ensure_dmabuf_buffers(r)) {
+        return true;
+    }
+#endif
     return ensure_shm_buffer(r);
 }
 
@@ -742,15 +1080,120 @@ static bool wl_retina_acquire_rgba_fast(RosieCuRetina *r, uint32_t timeout_ms,
     return false;
 }
 
+static bool wl_retina_acquire_gpu_frame(RosieCuRetina *r, uint32_t timeout_ms,
+                                        RosieGpuFrame *frame_out,
+                                        int32_t *origin_x_out, int32_t *origin_y_out) {
+#ifdef ROSIE_HAS_WL_DMABUF
+    if (!r || !r->session || r->session_stopped || !frame_out) return false;
+    memset(frame_out, 0, sizeof(*frame_out));
+    frame_out->dmabuf_fd = -1;
+    if (!ensure_dmabuf_buffers(r)) return false;
+
+    WlDmabufSlot *slot = &r->dmabuf_slot;
+
+    r->frame_done     = false;
+    r->frame_ok       = false;
+    r->frame_n_damage = 0u;
+    r->frame_pts_us   = 0u;
+
+    struct ext_image_copy_capture_frame_v1 *frame =
+        ext_image_copy_capture_session_v1_create_frame(r->session);
+    if (!frame) return false;
+    ext_image_copy_capture_frame_v1_add_listener(frame, &k_frame_listener, r);
+    ext_image_copy_capture_frame_v1_attach_buffer(frame, slot->wl_buf);
+    if (r->frame_seq == 0u) {
+        ext_image_copy_capture_frame_v1_damage_buffer(frame, 0, 0, (int32_t)r->buf_w, (int32_t)r->buf_h);
+    }
+    ext_image_copy_capture_frame_v1_capture(frame);
+    wl_display_flush(r->display);
+
+    uint64_t deadline_us = rosie_cu_monotonic_us() + (uint64_t)timeout_ms * 1000ULL;
+    int wl_fd = wl_display_get_fd(r->display);
+    while (!r->frame_done && !r->session_stopped) {
+        while (wl_display_prepare_read(r->display) != 0) {
+            if (wl_display_dispatch_pending(r->display) < 0) break;
+        }
+        wl_display_flush(r->display);
+        if (r->frame_done || r->session_stopped) {
+            wl_display_cancel_read(r->display);
+            break;
+        }
+        uint64_t now = rosie_cu_monotonic_us();
+        if (now >= deadline_us) {
+            wl_display_cancel_read(r->display);
+            break;
+        }
+        int rem_ms = (int)((deadline_us - now) / 1000ULL);
+        if (rem_ms < 1) rem_ms = 1;
+        struct pollfd pfd = { .fd = wl_fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, rem_ms);
+        if (pr > 0) {
+            wl_display_read_events(r->display);
+            wl_display_dispatch_pending(r->display);
+        } else {
+            wl_display_cancel_read(r->display);
+            if (pr == 0) break;
+        }
+    }
+    ext_image_copy_capture_frame_v1_destroy(frame);
+
+    if (r->frame_ok) {
+        r->frame_seq++;
+    } else if (r->session_stopped || r->frame_seq == 0u) {
+        return false;
+    }
+    if (slot->fd < 0) return false;
+
+    int dup_fd = fcntl(slot->fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) return false;
+
+    frame_out->kind          = ROSIE_GPU_FRAME_DMABUF;
+    frame_out->width         = (int32_t)slot->w;
+    frame_out->height        = (int32_t)slot->h;
+    frame_out->frame_seq     = r->frame_seq;
+    frame_out->dmabuf_fd     = dup_fd;
+    frame_out->drm_fourcc    = slot->fourcc;
+    frame_out->drm_modifier  = slot->modifier;
+    frame_out->dmabuf_offset = slot->offset;
+    frame_out->dmabuf_stride = slot->stride;
+    frame_out->release       = release_wl_dmabuf_frame;
+    if (origin_x_out) *origin_x_out = r->bound_origin_x;
+    if (origin_y_out) *origin_y_out = r->bound_origin_y;
+    return true;
+#else
+    (void)r; (void)timeout_ms; (void)frame_out; (void)origin_x_out; (void)origin_y_out;
+    return false;
+#endif
+}
+
+static void wl_retina_set_preferred_output(RosieCuRetina *r, const char *output_name) {
+    if (!r) return;
+    const char *want = (output_name && *output_name) ? output_name : "";
+    if (strcmp(r->preferred_output, want) == 0) return;
+    rosie_strlcpy(r->preferred_output, want, sizeof(r->preferred_output));
+    /* Force immediate rebind on next frame so capture switches cleanly to the target output */
+    r->session_stopped = true;
+}
+
+static void wl_retina_set_paint_cursors(RosieCuRetina *r, bool paint) {
+    if (!r) return;
+    if (r->paint_cursors == paint) return;
+    r->paint_cursors   = paint;
+    r->session_stopped = true;
+}
+
 static const RosieCuRetinaBackend k_wl_retina_backend = {
-    .name = "wayland-ext-copy-capture",
-    .create = wl_retina_create,
-    .destroy = wl_retina_destroy,
-    .list_windows = wl_retina_list_windows,
-    .bind_target = wl_retina_bind_target,
-    .acquire_tiles = wl_retina_acquire_tiles,
-    .read_roi_rgba = wl_retina_read_roi_rgba,
-    .acquire_rgba_fast = wl_retina_acquire_rgba_fast,
+    .name                 = "wayland-ext-copy-capture",
+    .create               = wl_retina_create,
+    .destroy              = wl_retina_destroy,
+    .list_windows         = wl_retina_list_windows,
+    .bind_target          = wl_retina_bind_target,
+    .acquire_tiles        = wl_retina_acquire_tiles,
+    .read_roi_rgba        = wl_retina_read_roi_rgba,
+    .acquire_rgba_fast    = wl_retina_acquire_rgba_fast,
+    .acquire_gpu_frame    = wl_retina_acquire_gpu_frame,
+    .set_preferred_output = wl_retina_set_preferred_output,
+    .set_paint_cursors    = wl_retina_set_paint_cursors,
 };
 
 const RosieCuRetinaBackend *rosie_cu_retina_backend(void) {

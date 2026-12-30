@@ -8,6 +8,8 @@
 #ifndef ROSIE_CORE_CU_RETINA_H
 #define ROSIE_CORE_CU_RETINA_H
 
+#include "core/rosie_video_enc.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -135,6 +137,16 @@ typedef struct {
     bool (*acquire_rgba_fast)(RosieCuRetina *r, uint32_t timeout_ms,
                               const uint8_t **rgba_out, int32_t *w_out, int32_t *h_out,
                               int32_t *stride_out, bool *changed_out);
+
+    /* Optional zero-copy GPU DMA-BUF capture via `ext-image-copy-capture-v1` + `zwp_linux_dmabuf_v1`.
+     * Zero XDG Portal popups, zero CPU copies; caller releases `*frame_out` via rosie_gpu_frame_release(). */
+    bool (*acquire_gpu_frame)(RosieCuRetina *r, uint32_t timeout_ms,
+                              RosieGpuFrame *frame_out,
+                              int32_t *origin_x_out, int32_t *origin_y_out);
+
+    /* Optional output selection & cursor painting controls for headless virtual display streaming. */
+    void (*set_preferred_output)(RosieCuRetina *r, const char *output_name);
+    void (*set_paint_cursors)(RosieCuRetina *r, bool paint);
 } RosieCuRetinaBackend;
 
 const RosieCuRetinaBackend *rosie_cu_retina_backend(void);

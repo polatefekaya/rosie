@@ -13,6 +13,7 @@
 #include "core/rosie_server.h"
 #include "core/rosie_tls.h"
 #include "core/rosie_udp_media.h"
+#include "core/rosie_vdisplay.h"
 #include "core/rosie_video_enc.h"
 #include "core/rosie_vwp.h"
 #include "core/rosie_ws.h"
@@ -1484,9 +1485,168 @@ static void test_slice9_hw_aead_and_cauchy_rs_fec(void) {
     free(blk);
 }
 
+typedef struct {
+    RosieDisplayState state;
+    int32_t           phys_w;
+    int32_t           phys_h;
+    int               ensure_calls;
+    int               set_mode_calls;
+    int               release_calls;
+    int32_t           last_w;
+    int32_t           last_h;
+    int32_t           last_hz;
+} MockVdCtx;
+
+static RosieDisplayState mock_vd_probe(void *ctx, int32_t *pw, int32_t *ph) {
+    MockVdCtx *m = (MockVdCtx *)ctx;
+    if (pw) *pw = m->phys_w;
+    if (ph) *ph = m->phys_h;
+    return m->state;
+}
+static bool mock_vd_ensure(void *ctx, int32_t w, int32_t h, int32_t hz, RosieVirtualDisplayInfo *out) {
+    MockVdCtx *m = (MockVdCtx *)ctx;
+    m->ensure_calls++;
+    m->last_w = w; m->last_h = h; m->last_hz = hz;
+    m->state = ROSIE_DISPLAY_VIRTUAL;
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        rosie_strlcpy(out->output_name, "HEADLESS-2", sizeof(out->output_name));
+        out->width = w; out->height = h; out->refresh_hz = hz; out->is_virtual = true;
+    }
+    return true;
+}
+static bool mock_vd_set_mode(void *ctx, int32_t w, int32_t h, int32_t hz, RosieVirtualDisplayInfo *out) {
+    MockVdCtx *m = (MockVdCtx *)ctx;
+    m->set_mode_calls++;
+    m->last_w = w; m->last_h = h; m->last_hz = hz;
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        rosie_strlcpy(out->output_name, "HEADLESS-2", sizeof(out->output_name));
+        out->width = w; out->height = h; out->refresh_hz = hz; out->is_virtual = true;
+    }
+    return true;
+}
+static void mock_vd_release(void *ctx) {
+    MockVdCtx *m = (MockVdCtx *)ctx;
+    m->release_calls++;
+    if (m->state == ROSIE_DISPLAY_VIRTUAL) m->state = ROSIE_DISPLAY_HEADLESS;
+}
+
+static void test_virtual_display_core(void) {
+    /* 1. Deterministic mode selection & clamping */
+    int32_t w = 0, h = 0, hz = 0;
+    rosie_vdisplay_select_mode(0u, true, 120u, 0, 0, &w, &h, &hz);
+    ASSERT_EQ_INT(w, 2560); ASSERT_EQ_INT(h, 1440); ASSERT_EQ_INT(hz, 120);
+
+    rosie_vdisplay_select_mode(0u, true, 60u, 3440, 1440, &w, &h, &hz);
+    ASSERT_EQ_INT(w, 3440); ASSERT_EQ_INT(h, 1440); ASSERT_EQ_INT(hz, 60);
+
+    rosie_vdisplay_select_mode(1920u, false, 15u, 2560, 1440, &w, &h, &hz);
+    ASSERT_EQ_INT(w, 1920); ASSERT_EQ_INT(h, 1080); ASSERT_EQ_INT(hz, 30);
+
+    rosie_vdisplay_select_mode(3840u, false, 240u, 0, 0, &w, &h, &hz);
+    ASSERT_EQ_INT(w, 3840); ASSERT_EQ_INT(h, 2160); ASSERT_EQ_INT(hz, 144);
+
+    rosie_vdisplay_select_mode(999u, false, 0u, 0, 0, &w, &h, &hz);
+    ASSERT_TRUE((w & 1) == 0 && (h & 1) == 0);
+    ASSERT_EQ_INT(hz, 60);
+
+    /* 2. Hyprland JSON classifier: FALLBACK-only headless, DPMS-off physical, awake physical, virtual */
+    RosieMonitorProbeResult pr;
+    const char *hypr_fallback =
+        "[{\"id\":0,\"name\":\"FALLBACK\",\"width\":1920,\"height\":1080,\"dpmsStatus\":true,"
+        "\"disabled\":false,\"hardwareDetails\":{\"backend\":\"headless\"}}]";
+    ASSERT_TRUE(rosie_vdisplay_parse_hypr_monitors_json(hypr_fallback, NULL, &pr));
+    ASSERT_EQ_INT((int)pr.state, (int)ROSIE_DISPLAY_HEADLESS);
+    ASSERT_TRUE(pr.has_fallback);
+
+    const char *hypr_dpms_off =
+        "[{\"id\":1,\"name\":\"DP-1\",\"width\":2560,\"height\":1440,\"dpmsStatus\":false,\"disabled\":false}]";
+    ASSERT_TRUE(rosie_vdisplay_parse_hypr_monitors_json(hypr_dpms_off, NULL, &pr));
+    ASSERT_EQ_INT((int)pr.state, (int)ROSIE_DISPLAY_HEADLESS);
+    ASSERT_EQ_INT(pr.phys_w, 2560);
+    ASSERT_EQ_INT(pr.phys_h, 1440);
+
+    const char *hypr_awake =
+        "[{\"id\":1,\"name\":\"DP-1\",\"width\":2560,\"height\":1440,\"dpmsStatus\":true,\"disabled\":false}]";
+    ASSERT_TRUE(rosie_vdisplay_parse_hypr_monitors_json(hypr_awake, NULL, &pr));
+    ASSERT_EQ_INT((int)pr.state, (int)ROSIE_DISPLAY_AWAKE);
+    ASSERT_TRUE(strcmp(pr.awake_physical, "DP-1") == 0);
+
+    const char *hypr_virt =
+        "[{\"id\":1,\"name\":\"DP-1\",\"width\":2560,\"height\":1440,\"dpmsStatus\":false,\"disabled\":false},"
+        "{\"id\":2,\"name\":\"HEADLESS-2\",\"width\":2560,\"height\":1440,\"dpmsStatus\":true,\"disabled\":false,"
+        "\"hardwareDetails\":{\"backend\":\"headless\"}}]";
+    ASSERT_TRUE(rosie_vdisplay_parse_hypr_monitors_json(hypr_virt, "HEADLESS-2", &pr));
+    ASSERT_EQ_INT((int)pr.state, (int)ROSIE_DISPLAY_VIRTUAL);
+    ASSERT_TRUE(strcmp(pr.existing_headless, "HEADLESS-2") == 0);
+
+    /* 3. Sway JSON classifier */
+    const char *sway_headless =
+        "[{\"name\":\"DP-1\",\"active\":true,\"dpms\":false,\"current_mode\":{\"width\":2560,\"height\":1440}}]";
+    ASSERT_TRUE(rosie_vdisplay_parse_sway_outputs_json(sway_headless, NULL, &pr));
+    ASSERT_EQ_INT((int)pr.state, (int)ROSIE_DISPLAY_HEADLESS);
+    ASSERT_EQ_INT(pr.phys_w, 2560);
+
+    /* 4. Refcounted VirtualDisplayManager lifecycle (awake -> headless -> multi-viewer -> resize -> wake) */
+    MockVdCtx m = { .state = ROSIE_DISPLAY_AWAKE, .phys_w = 2560, .phys_h = 1440 };
+    RosieVirtualDisplayBackend be = {
+        .name            = "mock-vd",
+        .probe_state     = mock_vd_probe,
+        .ensure_virtual  = mock_vd_ensure,
+        .set_mode        = mock_vd_set_mode,
+        .release_virtual = mock_vd_release,
+        .ctx             = &m,
+    };
+    RosieVirtualDisplayManager mgr;
+    rosie_vdisplay_mgr_init(&mgr, &be);
+
+    RosieVirtualDisplayInfo info;
+    /* Awake physical monitor -> NEVER creates a virtual display, remembers 2560x1440 */
+    ASSERT_TRUE(!rosie_vdisplay_mgr_acquire(&mgr, true, 0u, true, 120u, &info));
+    ASSERT_EQ_INT(m.ensure_calls, 0);
+    ASSERT_TRUE(rosie_vdisplay_mgr_active_output(&mgr) == NULL);
+    rosie_vdisplay_mgr_release(&mgr);
+
+    /* Monitor goes to sleep -> acquire creates 2560x1440@120Hz HEADLESS-2 */
+    m.state = ROSIE_DISPLAY_HEADLESS;
+    ASSERT_TRUE(rosie_vdisplay_mgr_acquire(&mgr, true, 0u, true, 120u, &info));
+    ASSERT_EQ_INT(m.ensure_calls, 1);
+    ASSERT_EQ_INT(m.last_w, 2560); ASSERT_EQ_INT(m.last_h, 1440); ASSERT_EQ_INT(m.last_hz, 120);
+    ASSERT_TRUE(strcmp(rosie_vdisplay_mgr_active_output(&mgr), "HEADLESS-2") == 0);
+
+    /* Second viewer joins at same mode -> idempotent, 0 extra creates or mode switches */
+    ASSERT_TRUE(rosie_vdisplay_mgr_acquire(&mgr, true, 0u, true, 120u, &info));
+    ASSERT_EQ_INT(m.ensure_calls, 1);
+    ASSERT_EQ_INT(m.set_mode_calls, 0);
+
+    /* Live settings change -> 1920x1080@60Hz via set_mode */
+    ASSERT_TRUE(rosie_vdisplay_mgr_acquire(&mgr, false, 1920u, false, 60u, &info));
+    ASSERT_EQ_INT(m.set_mode_calls, 1);
+    ASSERT_EQ_INT(m.last_w, 1920); ASSERT_EQ_INT(m.last_h, 1080); ASSERT_EQ_INT(m.last_hz, 60);
+
+    /* First viewer disconnects -> stays alive; second disconnects -> cleanly released! */
+    rosie_vdisplay_mgr_release(&mgr);
+    ASSERT_EQ_INT(m.release_calls, 0);
+    rosie_vdisplay_mgr_release(&mgr);
+    ASSERT_EQ_INT(m.release_calls, 1);
+    ASSERT_TRUE(rosie_vdisplay_mgr_active_output(&mgr) == NULL);
+
+    /* If physical monitor wakes up while virtual display is active -> auto-releases virtual display! */
+    ASSERT_TRUE(rosie_vdisplay_mgr_acquire(&mgr, true, 0u, true, 60u, &info));
+    ASSERT_EQ_INT(m.ensure_calls, 2);
+    m.state = ROSIE_DISPLAY_AWAKE;
+    ASSERT_TRUE(!rosie_vdisplay_mgr_acquire(&mgr, false, 0u, true, 60u, &info));
+    ASSERT_EQ_INT(m.release_calls, 2);
+    ASSERT_TRUE(rosie_vdisplay_mgr_active_output(&mgr) == NULL);
+
+    rosie_vdisplay_mgr_clear(&mgr);
+}
+
 int main(void) {
     printf("=== Rosie Slice 4/5/6/7/8/9 Screen Codec, DMA-BUF Zero-Copy, Cauchy RS-FEC, HW-AEAD, VWP1.5 & TLS 1.3 Suite ===\n");
     test_universal_keymap();
+    test_virtual_display_core();
     test_jpeg_codec_and_downscaler();
     test_vwp13_wire_and_fuzz();
     test_vwp14_frames_and_negotiation();

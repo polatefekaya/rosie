@@ -68,6 +68,9 @@ typedef struct {
     /* Optional event-driven push notification (e.g. PipeWire on_pw_process -> wake encoder
      * the exact microsecond a new compositor frame lands, 0.00% CPU when static!). */
     void (*set_frame_notify)(void *ctx, void (*cb)(void *ud), void *ud);
+    /* Optional target output hint (e.g. "HEADLESS-2" when Rosie's virtual display is active;
+     * NULL/"" restores automatic primary output selection). */
+    void (*set_target_output)(void *ctx, const char *output_name);
     bool (*list_windows)(void *ctx, VwpScreenWindowsMsg *out);
     void *ctx;
 } RosieScreenCaptureBackend;
