@@ -777,9 +777,7 @@ MINGW_CXX := x86_64-w64-mingw32-g++
 WIN_ORT_INC := $(if $(wildcard build/win32-onnx/onnxruntime-win-x64-*/include),-isystem $(firstword $(wildcard build/win32-onnx/onnxruntime-win-x64-*/include)),$(if $(wildcard /usr/include/onnxruntime),-isystem /usr/include/onnxruntime,))
 WIN_SRCS := $(CORE_SRCS) \
             src/audio/sound_none.c \
-            src/audio/loopback_none.c \
             src/screen/screen_none.c \
-            src/video/video_none.c \
             src/win32/win_audio.c \
             src/win32/win_media.c \
             src/win32/win_hotkeys.c \
@@ -818,8 +816,10 @@ win32-check: $(TP_WIN_LIB)
 	$(MINGW_CC) $(WIN_CFLAGS) tests/test_screen_stream.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c src/video/video_none.c $(TP_WIN_LIB) -o build/win32/rosie_screen_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_gpu.cpp -o build/win32/win_gpu.o
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_uia.cpp -o build/win32/win_uia.o
-	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o build/win32/win_uia.o $(TP_WIN_LIB) -o build/win32/rosie.exe $(WIN_LIBS)
-	@echo "Cross-compiled Windows GPU+UIA binaries cleanly: build/win32/rosie.exe & build/win32/rosie_core_tests.exe"
+	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_video_mf.cpp -o build/win32/win_video_mf.o
+	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_loopback.cpp -o build/win32/win_loopback.o
+	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o build/win32/win_uia.o build/win32/win_video_mf.o build/win32/win_loopback.o $(TP_WIN_LIB) -o build/win32/rosie.exe $(WIN_LIBS)
+	@echo "Cross-compiled Windows GPU+UIA+MF+WASAPI binaries cleanly: build/win32/rosie.exe & build/win32/rosie_core_tests.exe"
 
 .PHONY: live-e2e-test
 live-e2e-test:

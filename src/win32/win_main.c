@@ -26,6 +26,7 @@
 #include "core/rosie_prompt.h"
 #include "core/rosie_remote.h"
 #include "core/rosie_runtime.h"
+#include "core/rosie_loopback.h"
 #include "core/rosie_server.h"
 #include "core/rosie_speaker.h"
 #include "core/rosie_tls.h"
@@ -211,6 +212,28 @@ static void win_srv_deliver_to_desktop(const char *text, bool auto_submit, void 
     }
 }
 
+static RosieLoopbackStream *g_win_desk_audio = NULL;
+
+static void on_win_desktop_audio_samples(const float *samples, size_t n_samples, void *ud) {
+    (void)ud;
+    if (!g_app.net_server || !samples || n_samples == 0u) return;
+    rosie_server_push_desktop_audio(g_app.net_server, samples, n_samples, ROSIE_LOOPBACK_SAMPLE_RATE);
+}
+
+static void win_srv_desktop_audio_toggle(bool enable, void *ud) {
+    (void)ud;
+    const RosieLoopbackBackend *lb = rosie_loopback_backend();
+    if (!lb) return;
+    if (enable) {
+        if (!g_win_desk_audio && lb->start) {
+            g_win_desk_audio = lb->start(on_win_desktop_audio_samples, &g_app);
+        }
+    } else if (g_win_desk_audio) {
+        if (lb->stop) lb->stop(g_win_desk_audio);
+        g_win_desk_audio = NULL;
+    }
+}
+
 static bool win_srv_clipboard_set(const char *utf8_text, void *ud) {
     (void)ud;
     if (!utf8_text) return false;
@@ -316,6 +339,7 @@ static void sync_network_server(void) {
         .deliver_to_desktop  = win_srv_deliver_to_desktop,
         .screen_capture      = g_app.win_agent ? rosie_win_agent_screen_capture_backend(g_app.win_agent) : NULL,
         .remote_input        = win_srv_remote_input,
+        .desktop_audio_toggle = win_srv_desktop_audio_toggle,
         .clipboard_set       = win_srv_clipboard_set,
         .clipboard_get       = win_srv_clipboard_get,
         .userdata            = &g_app,

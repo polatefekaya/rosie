@@ -248,6 +248,8 @@ if(WIN32)
     set(ROSIE_WIN_SRCS
         src/win32/win_gpu.cpp
         src/win32/win_uia.cpp
+        src/win32/win_video_mf.cpp
+        src/win32/win_loopback.cpp
         src/win32/win_audio.c
         src/win32/win_media.c
         src/win32/win_hotkeys.c
@@ -263,9 +265,7 @@ if(WIN32)
         src/win32/win_settings.c
         src/win32/win_main.c
         src/audio/sound_none.c
-        src/audio/loopback_none.c
         src/screen/screen_none.c
-    src/video/video_none.c
     )
 
     add_executable(rosie WIN32 ${ROSIE_WIN_SRCS})
