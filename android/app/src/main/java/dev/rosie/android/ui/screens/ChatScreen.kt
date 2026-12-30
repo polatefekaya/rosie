@@ -510,6 +510,7 @@ fun ChatScreen(
                             onDismiss = { showToolsMenu = false },
                             incognito = isIncognito,
                             thinkingLabel = thinkingOverrideLabel(state.activeChatThinkingCode),
+                            onOpenLiveDesktop = { controller.openWorkspace(RosieRoute.DesktopControl(DesktopTab.LIVE_SCREEN)) },
                             onAttachVaultNote = { controller.openWorkspace(RosieRoute.Vault) },
                             onDictateToDesktop = { controller.openWorkspace(RosieRoute.DesktopControl(DesktopTab.LAPEL_MIC)) },
                             onRunWorkflow = { controller.openWorkspace(RosieRoute.Workflows) },
@@ -622,6 +623,11 @@ private fun ChatEmptyHero(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 QuietSuggestionRow(
+                    icon = RosieIconId.DESKTOP,
+                    text = "View & control my live desktop",
+                    onClick = { controller.openWorkspace(RosieRoute.DesktopControl(DesktopTab.LIVE_SCREEN)) },
+                )
+                QuietSuggestionRow(
                     icon = RosieIconId.MEETINGS,
                     text = "Start a live desktop meeting & summary",
                     onClick = { controller.openWorkspace(RosieRoute.Meetings(MeetingTab.LIVE)) },
@@ -630,11 +636,6 @@ private fun ChatEmptyHero(
                     icon = RosieIconId.VAULT,
                     text = "Summarize my latest Drop-Vault notes",
                     onClick = { onSuggestionClick("Summarize my latest Drop-Vault notes") },
-                )
-                QuietSuggestionRow(
-                    icon = RosieIconId.MIC,
-                    text = "Dictate directly to my desktop",
-                    onClick = { controller.openWorkspace(RosieRoute.DesktopControl(DesktopTab.LAPEL_MIC)) },
                 )
             }
         }

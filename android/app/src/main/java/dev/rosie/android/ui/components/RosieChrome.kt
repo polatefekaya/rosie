@@ -84,10 +84,11 @@ private fun Modifier.tactilePress(
     interactionSource: MutableInteractionSource,
     pressedScale: Float = 0.96f,
 ): Modifier = composed {
+    val reduceMotion = LocalRosieReduceMotion.current
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed) pressedScale else 1f,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = 620f),
+        targetValue = if (pressed && !reduceMotion) pressedScale else 1f,
+        animationSpec = if (reduceMotion) tween(40) else spring(dampingRatio = 0.72f, stiffness = 620f),
         label = "pressScale",
     )
     this.graphicsLayer {
@@ -450,10 +451,11 @@ fun RosieSegmentedPill(
 ) {
     val c = LocalRosieColors.current
     val pal = LocalRosiePalette.current
+    val reduceMotion = LocalRosieReduceMotion.current
     val safeIndex = selectedIndex.coerceIn(0, (labels.size - 1).coerceAtLeast(0))
     val animatedIndex by animateFloatAsState(
         targetValue = safeIndex.toFloat(),
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 480f),
+        animationSpec = if (reduceMotion) tween(90) else spring(dampingRatio = 0.78f, stiffness = 480f),
         label = "segSlide",
     )
 
@@ -463,7 +465,7 @@ fun RosieSegmentedPill(
         cornerRadius = 999.dp,
         baseColor = c.container,
         tintStrength = 0.055f,
-        animateFlow = true,
+        animateFlow = !reduceMotion,
         modifier = modifier.height(40.dp),
     ) {
         if (fillWidth && labels.isNotEmpty()) {
@@ -481,7 +483,7 @@ fun RosieSegmentedPill(
                     cornerRadius = 999.dp,
                     baseColor = c.elevated,
                     tintStrength = 0.14f,
-                    animateFlow = true,
+                    animateFlow = !reduceMotion,
                     modifier = Modifier
                         .offset(x = segWidth * animatedIndex)
                         .width(segWidth)
@@ -649,6 +651,7 @@ fun RosiePrimaryButton(
 ) {
     val c = LocalRosieColors.current
     val pal = LocalRosiePalette.current
+    val reduceMotion = LocalRosieReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val useFlow = enabled && containerColor == c.accent
 
@@ -670,7 +673,7 @@ fun RosiePrimaryButton(
                 paletteName = pal.name,
                 customRevision = pal.customRevision,
                 cornerRadius = 999.dp,
-                animateFlow = true,
+                animateFlow = !reduceMotion,
                 modifier = Modifier.matchParentSize(),
             ) {}
         } else {

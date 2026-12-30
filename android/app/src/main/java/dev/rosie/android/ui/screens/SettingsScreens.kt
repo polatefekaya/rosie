@@ -244,6 +244,31 @@ fun ServerSettingsScreen(
                 .padding(horizontal = RosieDimens.Gutter, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
+            if (state.connected) {
+                RosieGroupedSection(title = "Active capabilities") {
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(
+                        modifier = Modifier.padding(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        RosieBadge(text = "TLS 1.3 · PQ-E2EE", tint = c.sage, background = c.sage.copy(alpha = 0.14f))
+                        if (state.supportsLiveScreen) {
+                            RosieBadge(text = "Live Screen VWP1.3", tint = c.accent, background = c.accentSoft)
+                        }
+                        if (state.supportsRemoteInput) {
+                            RosieBadge(text = "Remote Input", tint = c.accent, background = c.accentSoft)
+                        }
+                        if (state.hello?.hasCap(VwpProtocol.CAP_AGENT) == true) {
+                            RosieBadge(text = "Desktop Agent")
+                        }
+                        if (state.hello?.hasCap(VwpProtocol.CAP_TTS) == true) {
+                            RosieBadge(text = "Neural TTS")
+                        }
+                    }
+                }
+            }
+
             RosieGroupedSection(title = "Quick pair") {
                 RosieSettingsRow(
                     title = "Scan desktop QR code",

@@ -40,13 +40,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import dev.rosie.android.core.DesktopTab
 import dev.rosie.android.core.RosieIconId
 import dev.rosie.android.core.RosieRoute
@@ -101,13 +102,14 @@ fun DesktopControlScreen(
     onRequestMicAndRun: (() -> Unit) -> Unit,
 ) {
     val c = LocalRosieColors.current
-    val lifecycleOwner = LocalLifecycleOwner.current
+    val lifecycleOwner = LocalContext.current as? LifecycleOwner
 
     var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
     var agentPipEnabled by rememberSaveable { mutableStateOf(false) }
     var appInForeground by remember { mutableStateOf(true) }
 
     DisposableEffect(lifecycleOwner) {
+        if (lifecycleOwner == null) return@DisposableEffect onDispose {}
         val obs = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> appInForeground = true

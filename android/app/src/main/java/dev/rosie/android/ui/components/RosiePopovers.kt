@@ -349,6 +349,7 @@ fun ComposerToolsPopover(
     onDismiss: () -> Unit,
     incognito: Boolean,
     thinkingLabel: String,
+    onOpenLiveDesktop: () -> Unit,
     onAttachVaultNote: () -> Unit,
     onDictateToDesktop: () -> Unit,
     onRunWorkflow: () -> Unit,
@@ -368,6 +369,15 @@ fun ComposerToolsPopover(
         pivot = TransformOrigin(0.08f, 1f),
     ) {
         RosiePopoverItem(
+            title = "Live desktop screen",
+            subtitle = "View & control monitor",
+            leadingIcon = RosieIconId.DESKTOP,
+            onClick = {
+                onDismiss()
+                onOpenLiveDesktop()
+            },
+        )
+        RosiePopoverItem(
             title = "Attach Drop-Vault note",
             leadingIcon = RosieIconId.VAULT,
             onClick = {
@@ -378,7 +388,7 @@ fun ComposerToolsPopover(
         RosiePopoverItem(
             title = "Dictate to desktop",
             subtitle = "Wireless lapel mic",
-            leadingIcon = RosieIconId.DESKTOP,
+            leadingIcon = RosieIconId.MIC,
             onClick = {
                 onDismiss()
                 onDictateToDesktop()
