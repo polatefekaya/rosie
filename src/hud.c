@@ -119,6 +119,8 @@ typedef struct {
     bool              wake_running;
     void             *asr_daemon; /* non-NULL when ASR_BACKEND=builtin runs in-process */
     RosieServer      *net_server;
+    GMutex            srv_audio_mu;
+    RosieLoopbackStream *srv_audio_loopback;
     char              srv_bind_active[64];
     int               srv_port_active;
     char              srv_token_active[128];
@@ -823,6 +825,87 @@ static bool hud_srv_vault_blob(
     return rosie_linux_agent_vault_blob(h->agent, req, resp_out);
 }
 
+static bool hud_srv_clipboard_set(const char *utf8_text, void *userdata) {
+    (void)userdata;
+    if (!utf8_text) return false;
+    const char *wl_argv[]  = { "wl-copy", "--", utf8_text, NULL };
+    const char *x11_argv[] = { "xclip", "-selection", "clipboard", NULL };
+    if (!vox_compositor_is_x11()) {
+        GError *err = NULL;
+        gint st = 0;
+        gboolean ok = g_spawn_sync(NULL, (char **)wl_argv, NULL,
+                                   G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                                   NULL, NULL, NULL, NULL, &st, &err);
+        if (err) g_error_free(err);
+        return ok == TRUE && st == 0;
+    }
+    int in_fd = -1;
+    GError *err = NULL;
+    GPid pid = 0;
+    if (!g_spawn_async_with_pipes(NULL, (char **)x11_argv, NULL,
+                                  G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                                  NULL, NULL, &pid, &in_fd, NULL, NULL, &err)) {
+        if (err) g_error_free(err);
+        return false;
+    }
+    if (in_fd >= 0) {
+        size_t len = strlen(utf8_text);
+        if (len > 0u) (void)write(in_fd, utf8_text, len);
+        close(in_fd);
+    }
+    g_spawn_close_pid(pid);
+    return true;
+}
+
+static bool hud_srv_clipboard_get(char *out_buf, size_t out_cap, void *userdata) {
+    (void)userdata;
+    if (!out_buf || out_cap == 0u) return false;
+    out_buf[0] = '\0';
+    const char *wl_argv[]  = { "wl-paste", "--no-newline", NULL };
+    const char *x11_argv[] = { "xclip", "-o", "-selection", "clipboard", NULL };
+    const char **argv = vox_compositor_is_x11() ? x11_argv : wl_argv;
+    gchar *std_out = NULL;
+    gint st = 0;
+    GError *err = NULL;
+    gboolean ok = g_spawn_sync(NULL, (char **)argv, NULL,
+                               G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
+                               NULL, NULL, &std_out, NULL, &st, &err);
+    if (err) g_error_free(err);
+    if (ok == TRUE && st == 0 && std_out) {
+        rosie_strlcpy(out_buf, std_out, out_cap);
+        g_free(std_out);
+        return true;
+    }
+    g_free(std_out);
+    return false;
+}
+
+static void on_srv_loopback_pcm(const float *samples, size_t n_samples, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || atomic_load_explicit(&h->shutting_down, memory_order_acquire)) return;
+    RosieServer *srv = h->net_server;
+    if (srv) rosie_server_push_desktop_audio(srv, samples, n_samples, ROSIE_LOOPBACK_SAMPLE_RATE);
+}
+
+static void hud_srv_desktop_audio_toggle(bool enable, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h) return;
+    const RosieLoopbackBackend *lb = rosie_loopback_backend();
+    if (!lb) return;
+    g_mutex_lock(&h->srv_audio_mu);
+    if (enable && !h->srv_audio_loopback && lb->start &&
+        !atomic_load_explicit(&h->shutting_down, memory_order_acquire)) {
+        h->srv_audio_loopback = lb->start(on_srv_loopback_pcm, h);
+    } else if (!enable && h->srv_audio_loopback && lb->stop) {
+        RosieLoopbackStream *old = h->srv_audio_loopback;
+        h->srv_audio_loopback = NULL;
+        g_mutex_unlock(&h->srv_audio_mu);
+        lb->stop(old);
+        return;
+    }
+    g_mutex_unlock(&h->srv_audio_mu);
+}
+
 static bool hud_srv_remote_input(
     const VwpRemoteInputMsg *in,
     int32_t                  src_x,
@@ -1102,10 +1185,13 @@ static void hud_sync_network_server(HudApp *h) {
         .chat_op_stream     = hud_srv_chat_op_stream,
         .vault_query        = hud_srv_vault_query,
         .vault_blob         = hud_srv_vault_blob,
-        .screen_capture     = h->agent ? rosie_linux_agent_screen_capture_backend(h->agent) : NULL,
-        .remote_input       = hud_srv_remote_input,
-        .pq_pairing_pin     = pq_pin,
-        .userdata           = h,
+        .screen_capture       = h->agent ? rosie_linux_agent_screen_capture_backend(h->agent) : NULL,
+        .remote_input         = hud_srv_remote_input,
+        .clipboard_set        = hud_srv_clipboard_set,
+        .clipboard_get        = hud_srv_clipboard_get,
+        .desktop_audio_toggle = hud_srv_desktop_audio_toggle,
+        .pq_pairing_pin       = pq_pin,
+        .userdata             = h,
     };
     h->net_server = rosie_server_start(bind_addr, port, tok, &hooks);
     if (h->net_server) {
@@ -4200,6 +4286,7 @@ int vox_hud_run(const VoxHudOptions *opts) {
         rosie_server_stop(h.net_server);
         h.net_server = NULL;
     }
+    hud_srv_desktop_audio_toggle(false, &h);
     if (h.agent) {
         rosie_linux_agent_stop(h.agent);
         rosie_linux_agent_cancel_chat(h.agent);

@@ -211,6 +211,47 @@ static void win_srv_deliver_to_desktop(const char *text, bool auto_submit, void 
     }
 }
 
+static bool win_srv_clipboard_set(const char *utf8_text, void *ud) {
+    (void)ud;
+    if (!utf8_text) return false;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8_text, -1, NULL, 0);
+    if (wlen <= 0) return false;
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, (size_t)wlen * sizeof(wchar_t));
+    if (!hmem) return false;
+    wchar_t *dst = (wchar_t *)GlobalLock(hmem);
+    if (!dst) { GlobalFree(hmem); return false; }
+    MultiByteToWideChar(CP_UTF8, 0, utf8_text, -1, dst, wlen);
+    GlobalUnlock(hmem);
+    if (!OpenClipboard(NULL)) { GlobalFree(hmem); return false; }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
+        CloseClipboard();
+        GlobalFree(hmem);
+        return false;
+    }
+    CloseClipboard();
+    return true;
+}
+
+static bool win_srv_clipboard_get(char *out_buf, size_t out_cap, void *ud) {
+    (void)ud;
+    if (!out_buf || out_cap == 0u) return false;
+    out_buf[0] = '\0';
+    if (!OpenClipboard(NULL)) return false;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    bool ok = false;
+    if (h) {
+        const wchar_t *src = (const wchar_t *)GlobalLock(h);
+        if (src) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, out_buf, (int)out_cap, NULL, NULL);
+            if (n > 0) ok = true;
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+
 static bool win_srv_remote_input(
     const VwpRemoteInputMsg *in,
     int32_t src_x, int32_t src_y, int32_t src_w, int32_t src_h,
@@ -275,6 +316,8 @@ static void sync_network_server(void) {
         .deliver_to_desktop  = win_srv_deliver_to_desktop,
         .screen_capture      = g_app.win_agent ? rosie_win_agent_screen_capture_backend(g_app.win_agent) : NULL,
         .remote_input        = win_srv_remote_input,
+        .clipboard_set       = win_srv_clipboard_set,
+        .clipboard_get       = win_srv_clipboard_get,
         .userdata            = &g_app,
         .pq_pairing_pin      = pq_pin[0] ? pq_pin : NULL,
     };

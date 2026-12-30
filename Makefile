@@ -261,6 +261,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_kg_extract.c \
              src/core/rosie_jpeg.c \
              src/core/rosie_video_enc.c \
+             src/core/rosie_udp_media.c \
              src/core/rosie_screen_stream.c \
              src/core/rosie_iot.c \
              src/core/rosie_action_bus.c \

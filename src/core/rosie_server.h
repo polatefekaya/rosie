@@ -162,6 +162,15 @@ typedef struct {
         void                    *userdata
     );
 
+    /* Optional (Slice 5): bidirectional clipboard sync (`VWP_MSG_CLIPBOARD`, owner-only). */
+    bool (*clipboard_set)(const char *utf8_text, void *userdata);
+    bool (*clipboard_get)(char *out_buf, size_t out_cap, void *userdata);
+
+    /* Optional (Slice 5): on-demand desktop system audio capture toggle (called ONLY on 0<->1 viewer
+     * transition so idle CPU is strictly 0%!). When active, platform pushes 16 kHz mono F32 audio via
+     * `rosie_server_push_desktop_audio()`. */
+    void (*desktop_audio_toggle)(bool enable, void *userdata);
+
     /* Optional override for server cert directory (NULL -> default ~/.local/share/rosie/server). */
     const char *cert_dir_override;
 
@@ -212,6 +221,10 @@ bool rosie_server_send_approval_req(RosieServer *srv, const VwpApprovalReqMsg *r
 
 /* Broadcast live host agent snapshot to all authenticated remote clients (Milestone 16). */
 void rosie_server_broadcast_agent_snap(RosieServer *srv, const VwpAgentSnapMsg *snap);
+
+/* Push captured desktop system audio (16 kHz mono F32) to viewers with desktop audio enabled.
+ * Fast-path no-op (single atomic load) when nobody is listening! */
+void rosie_server_push_desktop_audio(RosieServer *srv, const float *pcm, size_t n_samples, int sample_rate);
 
 /* Broadcast live host chat snapshot to all authenticated remote clients (Milestone 16.5). */
 void rosie_server_broadcast_chat_snap(RosieServer *srv, const VwpChatSnapMsg *snap);
