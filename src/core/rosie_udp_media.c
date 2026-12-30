@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -243,6 +244,46 @@ int rosie_udp_recvfrom(RosieSocket fd, uint8_t *buf, size_t cap, RosieUdpAddr *f
     return (int)n;
 }
 
+uint32_t rosie_udp_video_packet_count(uint32_t data_len) {
+    if (data_len == 0u) return 0u;
+    uint32_t nfrags = (data_len + ROSIE_UDP_VIDEO_MAX_CHUNK - 1u) / ROSIE_UDP_VIDEO_MAX_CHUNK;
+    if (nfrags == 0u || nfrags > 255u) return 0u;
+    return (nfrags >= 2u) ? (nfrags + 1u) : nfrags;
+}
+
+uint32_t rosie_udp_compute_xor_fec(const uint8_t *data,
+                                   uint32_t       data_len,
+                                   uint8_t       *parity_out,
+                                   uint16_t      *parity_len_out,
+                                   uint16_t      *last_chunk_len_out) {
+    if (!data || data_len == 0u || !parity_out || !parity_len_out || !last_chunk_len_out) return 0u;
+    uint32_t nfrags = (data_len + ROSIE_UDP_VIDEO_MAX_CHUNK - 1u) / ROSIE_UDP_VIDEO_MAX_CHUNK;
+    if (nfrags < 2u || nfrags > 255u) return 0u;
+    memset(parity_out, 0, ROSIE_UDP_VIDEO_MAX_CHUNK);
+    uint16_t last_len = 0u;
+    for (uint32_t idx = 0u; idx < nfrags; idx++) {
+        size_t off   = (size_t)idx * ROSIE_UDP_VIDEO_MAX_CHUNK;
+        size_t rem   = (size_t)data_len - off;
+        size_t chunk = rem > ROSIE_UDP_VIDEO_MAX_CHUNK ? ROSIE_UDP_VIDEO_MAX_CHUNK : rem;
+        for (size_t b = 0u; b < chunk; b++) {
+            parity_out[b] ^= data[off + b];
+        }
+        if (idx + 1u == nfrags) last_len = (uint16_t)chunk;
+    }
+    *parity_len_out     = (uint16_t)ROSIE_UDP_VIDEO_MAX_CHUNK;
+    *last_chunk_len_out = last_len;
+    return nfrags;
+}
+
+static void udp_micro_pace(void) {
+#ifdef _WIN32
+    SwitchToThread();
+#else
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 45000L }; /* 45 us yield prevents Wi-Fi/WireGuard burst tail-drops */
+    (void)nanosleep(&ts, NULL);
+#endif
+}
+
 uint32_t rosie_udp_send_video_frame(RosieSocket              fd,
                                     const RosieUdpAddr      *peer,
                                     const uint8_t            key[ROSIE_AES256_KEY_BYTES],
@@ -254,7 +295,7 @@ uint32_t rosie_udp_send_video_frame(RosieSocket              fd,
         return 0u;
     }
     uint32_t frag_cnt = (f->data_len + ROSIE_UDP_VIDEO_MAX_CHUNK - 1u) / ROSIE_UDP_VIDEO_MAX_CHUNK;
-    if (frag_cnt == 0u || frag_cnt > 256u) return 0u;
+    if (frag_cnt == 0u || frag_cnt > 255u) return 0u;
 
     uint8_t pt[ROSIE_UDP_MAX_PAYLOAD];
     uint8_t pkt[ROSIE_UDP_MAX_PACKET];
@@ -289,6 +330,42 @@ uint32_t rosie_udp_send_video_frame(RosieSocket              fd,
                                      pkt, sizeof(pkt));
         if (plen == 0u || !rosie_udp_sendto(fd, peer, pkt, plen)) break;
         sent++;
+        if ((sent & 7u) == 0u) udp_micro_pace();
+    }
+
+    /* Emit 1-packet XOR FEC parity for multi-fragment frames so any single dropped UDP packet
+     * is reconstructed in 0 ms on the receiver without waiting for an IDR_NACK RTT! */
+    if (sent == frag_cnt && frag_cnt >= 2u) {
+        uint16_t parity_len = 0u, last_chunk_len = 0u;
+        if (rosie_udp_compute_xor_fec(f->data, f->data_len,
+                                      pt + ROSIE_UDP_VIDEO_FEC_HDR,
+                                      &parity_len, &last_chunk_len) == frag_cnt) {
+            wr_u32(pt + 0,  f->frame_seq);
+            wr_u16(pt + 4,  (uint16_t)frag_cnt);
+            wr_u16(pt + 6,  (uint16_t)frag_cnt);
+            pt[8] = f->flags;
+            pt[9] = f->codec;
+            wr_u16(pt + 10, f->src_w);
+            wr_u16(pt + 12, f->src_h);
+            wr_u16(pt + 14, f->stream_w);
+            wr_u16(pt + 16, f->stream_h);
+            wr_u16(pt + 18, f->rect_x);
+            wr_u16(pt + 20, f->rect_y);
+            wr_u16(pt + 22, f->rect_w);
+            wr_u16(pt + 24, f->rect_h);
+            wr_u16(pt + 26, f->cursor_x);
+            wr_u16(pt + 28, f->cursor_y);
+            wr_u32(pt + 30, f->encode_us);
+            wr_u16(pt + 34, last_chunk_len);
+
+            uint64_t nseq = ++(*tx_seq_io);
+            size_t plen = rosie_udp_seal(key, ROSIE_UDP_DIR_S2C, ROSIE_UDP_PKT_VIDEO_FEC,
+                                         session_id, nseq, pt, ROSIE_UDP_VIDEO_FEC_HDR + parity_len,
+                                         pkt, sizeof(pkt));
+            if (plen > 0u && rosie_udp_sendto(fd, peer, pkt, plen)) {
+                sent++;
+            }
+        }
     }
     return sent;
 }

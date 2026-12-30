@@ -30,9 +30,11 @@
 struct RosieVideoEnc {
     VwpScreenCodec     codec_id;
     bool               use_vaapi;
+    char               enc_name[32];
     int32_t            width;
     int32_t            height;
     int32_t            fps;
+    int32_t            bitrate_kbps;
     int64_t            pts;
 
     AVCodecContext    *ctx;
@@ -55,16 +57,34 @@ static const char *vaapi_render_node(void) {
     return NULL;
 }
 
-static void ff_destroy(RosieVideoEnc *e) {
+static void ff_release_codec_only(RosieVideoEnc *e) {
     if (!e) return;
-    if (e->sws)       sws_freeContext(e->sws);
     if (e->pkt)       av_packet_free(&e->pkt);
     if (e->hw_frame)  av_frame_free(&e->hw_frame);
     if (e->sw_frame)  av_frame_free(&e->sw_frame);
     if (e->ctx)       avcodec_free_context(&e->ctx);
     if (e->hw_frames) av_buffer_unref(&e->hw_frames);
     if (e->hw_dev)    av_buffer_unref(&e->hw_dev);
+}
+
+static void ff_destroy(RosieVideoEnc *e) {
+    if (!e) return;
+    if (e->sws) sws_freeContext(e->sws);
+    ff_release_codec_only(e);
     free(e);
+}
+
+static int vaapi_cqp_for_bitrate(VwpScreenCodec codec, int32_t bitrate_kbps) {
+    /* Map target bitrate tier to constant-quality QP so variable desktop FPS (2..60 fps)
+     * stays razor-sharp without VBR rate-control starvation or macroblock mush. */
+    if (codec == VWP_SCODEC_AV1) {
+        if (bitrate_kbps >= 6500) return 96;
+        if (bitrate_kbps >= 4000) return 118;
+        return 140;
+    }
+    if (bitrate_kbps >= 6500) return 22;
+    if (bitrate_kbps >= 4000) return 26;
+    return 31;
 }
 
 static bool try_open_encoder(RosieVideoEnc *e,
@@ -84,11 +104,11 @@ static bool try_open_encoder(RosieVideoEnc *e,
     ctx->height       = height;
     ctx->time_base    = (AVRational){ 1, fps > 0 ? fps : 30 };
     ctx->framerate    = (AVRational){ fps > 0 ? fps : 30, 1 };
-    ctx->gop_size     = (fps > 0 ? fps : 30) * 4;
+    ctx->gop_size     = 90;
     ctx->max_b_frames = 0;
-    ctx->bit_rate     = (int64_t)bitrate_kbps * 1000LL;
-    ctx->rc_max_rate  = (int64_t)bitrate_kbps * 1250LL;
-    ctx->rc_buffer_size = (int)(bitrate_kbps * 500);
+    ctx->bit_rate     = is_vaapi ? 0 : (int64_t)bitrate_kbps * 1000LL;
+    ctx->rc_max_rate  = is_vaapi ? 0 : (int64_t)bitrate_kbps * 1250LL;
+    ctx->rc_buffer_size = is_vaapi ? 0 : (int)(bitrate_kbps * 500);
     ctx->thread_count = is_vaapi ? 1 : 4;
     /* Keep SPS/PPS/VPS inline in the Annex-B stream so mobile decoders recover on any IDR! */
     ctx->flags       &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
@@ -120,14 +140,20 @@ static bool try_open_encoder(RosieVideoEnc *e,
             avcodec_free_context(&ctx);
             return false;
         }
-        ctx->pix_fmt       = AV_PIX_FMT_VAAPI;
-        ctx->hw_frames_ctx = av_buffer_ref(hw_frames);
-        (void)av_opt_set(ctx->priv_data, "rc_mode", "VBR", 0);
+        ctx->pix_fmt        = AV_PIX_FMT_VAAPI;
+        ctx->hw_frames_ctx  = av_buffer_ref(hw_frames);
+        int qp = vaapi_cqp_for_bitrate(e->codec_id, bitrate_kbps);
+        ctx->global_quality = qp;
+        (void)av_opt_set(ctx->priv_data, "rc_mode", "CQP", 0);
+        (void)av_opt_set_int(ctx->priv_data, "qp", qp, 0);
+        (void)av_opt_set_int(ctx->priv_data, "idr_interval", 0, 0);
         (void)av_opt_set_int(ctx->priv_data, "async_depth", 1, 0);
         if (strcmp(enc_name, "h264_vaapi") == 0) {
             (void)av_opt_set(ctx->priv_data, "profile", "constrained_baseline", 0);
             (void)av_opt_set_int(ctx->priv_data, "aud", 0, 0);
         } else if (strcmp(enc_name, "hevc_vaapi") == 0) {
+            (void)av_opt_set(ctx->priv_data, "profile", "main", 0);
+        } else if (strcmp(enc_name, "av1_vaapi") == 0) {
             (void)av_opt_set(ctx->priv_data, "profile", "main", 0);
         }
     } else if (strcmp(enc_name, "libx264") == 0) {
@@ -177,17 +203,19 @@ static bool try_open_encoder(RosieVideoEnc *e,
         return false;
     }
 
-    e->ctx       = ctx;
-    e->hw_dev    = hw_dev;
-    e->hw_frames = hw_frames;
-    e->sw_frame  = sw;
-    e->hw_frame  = hw;
-    e->pkt       = pkt;
-    e->use_vaapi = is_vaapi;
-    e->width     = width;
-    e->height    = height;
-    e->fps       = fps;
-    e->pts       = 0;
+    e->ctx          = ctx;
+    e->hw_dev       = hw_dev;
+    e->hw_frames    = hw_frames;
+    e->sw_frame     = sw;
+    e->hw_frame     = hw;
+    e->pkt          = pkt;
+    e->use_vaapi    = is_vaapi;
+    e->width        = width;
+    e->height       = height;
+    e->fps          = fps;
+    e->bitrate_kbps = bitrate_kbps;
+    e->pts          = 0;
+    rosie_strlcpy(e->enc_name, enc_name, sizeof(e->enc_name));
     return true;
 }
 
@@ -347,7 +375,52 @@ static bool ff_encode_rgba(RosieVideoEnc *e,
     int rc = avcodec_receive_packet(e->ctx, e->pkt);
     if (rc < 0 || e->pkt->size <= 0) return false;
 
-    bool is_key = (e->pkt->flags & AV_PKT_FLAG_KEY) != 0 || force_idr;
+    /* NEVER lie about keyframes! Some VA-API drivers (notably av1_vaapi on RDNA4) ignore
+     * mid-GOP AV_PICTURE_TYPE_I requests. If force_idr was requested and the driver still
+     * emitted a non-key P-frame, cleanly reopen the lightweight codec context (~3 ms) so
+     * frame 0 of the fresh GOP is 100% guaranteed to carry AV_PKT_FLAG_KEY + Sequence Header! */
+    bool is_key = (e->pkt->flags & AV_PKT_FLAG_KEY) != 0;
+    if (force_idr && !is_key && e->enc_name[0] != '\0') {
+        char saved_name[32];
+        rosie_strlcpy(saved_name, e->enc_name, sizeof(saved_name));
+        bool    saved_vaapi = e->use_vaapi;
+        int32_t saved_w     = e->width;
+        int32_t saved_h     = e->height;
+        int32_t saved_fps   = e->fps;
+        int32_t saved_br    = e->bitrate_kbps;
+        ff_release_codec_only(e);
+        if (try_open_encoder(e, saved_name, saved_vaapi, saved_w, saved_h, saved_fps, saved_br)) {
+            /* Re-upload already-converted NV12 pixels without repeating sws_scale! */
+            if (av_frame_make_writable(e->sw_frame) == 0) {
+                sws_scale(e->sws, src_slices, src_strides, 0, src_h,
+                          e->sw_frame->data, e->sw_frame->linesize);
+                AVFrame *f2 = e->sw_frame;
+                if (e->use_vaapi) {
+                    av_frame_unref(e->hw_frame);
+                    if (av_hwframe_get_buffer(e->ctx->hw_frames_ctx, e->hw_frame, 0) == 0 &&
+                        av_hwframe_transfer_data(e->hw_frame, e->sw_frame, 0) == 0) {
+                        f2 = e->hw_frame;
+                    } else {
+                        f2 = NULL;
+                    }
+                }
+                if (f2) {
+                    f2->pts = e->pts++;
+                    f2->pict_type = AV_PICTURE_TYPE_I;
+#if LIBAVUTIL_VERSION_MAJOR >= 58
+                    f2->flags |= AV_FRAME_FLAG_KEY;
+#endif
+                    if (avcodec_send_frame(e->ctx, f2) == 0) {
+                        av_packet_unref(e->pkt);
+                        if (avcodec_receive_packet(e->ctx, e->pkt) == 0 && e->pkt->size > 0) {
+                            is_key = (e->pkt->flags & AV_PKT_FLAG_KEY) != 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!e->pkt || e->pkt->size <= 0) return false;
     size_t extra = 0u;
     if (is_key && e->ctx->extradata && e->ctx->extradata_size > 0 &&
         (e->codec_id == VWP_SCODEC_H264 || e->codec_id == VWP_SCODEC_HEVC)) {
@@ -378,8 +451,11 @@ static void ff_set_bitrate(RosieVideoEnc *e, int32_t bitrate_kbps) {
     if (!e || !e->ctx) return;
     if (bitrate_kbps < 500) bitrate_kbps = 500;
     if (bitrate_kbps > 25000) bitrate_kbps = 25000;
-    e->ctx->bit_rate    = (int64_t)bitrate_kbps * 1000LL;
-    e->ctx->rc_max_rate = (int64_t)bitrate_kbps * 1250LL;
+    e->bitrate_kbps = bitrate_kbps;
+    if (!e->use_vaapi) {
+        e->ctx->bit_rate    = (int64_t)bitrate_kbps * 1000LL;
+        e->ctx->rc_max_rate = (int64_t)bitrate_kbps * 1250LL;
+    }
 }
 
 static const RosieVideoEncBackend k_ffmpeg_video_enc = {

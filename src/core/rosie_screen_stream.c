@@ -149,6 +149,10 @@ void rosie_screen_stream_configure(RosieScreenStream *st,
     st->auto_quality = auto_quality;
 }
 
+void rosie_screen_stream_set_udp(RosieScreenStream *st, bool udp_mode) {
+    if (st) st->udp_mode = udp_mode;
+}
+
 void rosie_screen_stream_request_keyframe(RosieScreenStream *st) {
     if (st) st->force_keyframe = true;
 }
@@ -160,6 +164,12 @@ bool rosie_screen_stream_can_send(RosieScreenStream *st, uint64_t now_us) {
     if (st->last_sent_us > 0u && now_us >= st->last_sent_us &&
         (now_us - st->last_sent_us) < min_interval_us) {
         return false;
+    }
+
+    /* Over unreliable AEAD-UDP, never stall for 500 ms if a single ACK packet drops!
+     * ACKs still drive EWMA RTT telemetry and instant IDR NACK recovery. */
+    if (st->udp_mode) {
+        return true;
     }
 
     uint32_t in_flight = (st->last_sent_seq >= st->last_acked_seq)

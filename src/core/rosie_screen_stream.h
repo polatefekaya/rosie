@@ -88,6 +88,7 @@ typedef struct {
     uint8_t  active_quality; /* live EWMA-adapted quality */
     bool     auto_quality;
     bool     force_keyframe;
+    bool     udp_mode; /* true when streaming over AEAD-UDP: never stall 500ms on a dropped ACK! */
 
     /* Last scaled frame state for 32x32 tile delta diffing */
     uint8_t  *scaled_rgba;
@@ -135,6 +136,7 @@ void rosie_screen_stream_request_keyframe(RosieScreenStream *st);
 /* Switch active video codec (`VWP_SCODEC_JPEG`, `H264`, `HEVC`, or `AV1`).
  * Destroys any prior hardware encoder immediately and forces a fresh IDR keyframe. */
 void rosie_screen_stream_set_codec(RosieScreenStream *st, VwpScreenCodec codec);
+void rosie_screen_stream_set_udp(RosieScreenStream *st, bool udp_mode);
 
 /* Credit & FPS pacing check: returns true iff sliding window has open credit AND min frame interval passed. */
 bool rosie_screen_stream_can_send(RosieScreenStream *st, uint64_t now_us);

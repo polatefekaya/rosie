@@ -739,13 +739,25 @@ static void test_hw_video_encoders(void) {
         ASSERT_EQ_INT(p2.codec, (int)c);
         ASSERT_TRUE(p2.data != NULL && p2.data_len > 16u);
 
-        printf("  [HW-BENCH] %s (%s) | 720p IDR: %u B in %u us | P-frame: %u B in %u us\n",
+        printf("  [HW-BENCH] %s (%s) | 720p IDR: %u B in %u us | P-frame: %u B in %u us",
                rosie_video_codec_name(c), st.video_impl[0] ? st.video_impl : "?",
                (unsigned)kf.data_len, (unsigned)kf.encode_us,
                (unsigned)p2.data_len, (unsigned)p2.encode_us);
 
+        /* Paranoid Mid-GOP Forced-IDR Contract: requesting a keyframe mid-GOP (even on a static frame!)
+         * MUST emit a genuine IDR keyframe (`VWP_SFRAME_FLAG_KEYFRAME`) so packet-loss recovery is < 30 ms! */
+        rosie_screen_stream_request_keyframe(&st);
+        VwpScreenFrameMsg kf2;
+        RosieScreenFrameResult r_idr = rosie_screen_stream_process(
+            &st, rgba, sw, sh, sw * 4, 0, 0, true, 5200u, 5100u, t0 + 99000ULL, &kf2);
+        ASSERT_EQ_INT(r_idr, ROSIE_SFRAME_KEYFRAME);
+        ASSERT_TRUE((kf2.flags & VWP_SFRAME_FLAG_KEYFRAME) != 0u);
+        ASSERT_TRUE(kf2.data != NULL && kf2.data_len > 64u);
+        printf(" | Forced-IDR: %u B in %u us\n", (unsigned)kf2.data_len, (unsigned)kf2.encode_us);
+
         vwp_screen_frame_clear(&kf);
         vwp_screen_frame_clear(&p2);
+        vwp_screen_frame_clear(&kf2);
         rosie_screen_stream_clear(&st);
     }
     free(rgba);
@@ -814,6 +826,46 @@ static void test_udp_aead_crypto_replay_and_frag(void) {
     rosie_sock_close(rx_fd);
     rosie_sock_close(tx_fd);
     (void)fake_f;
+
+    /* XOR FEC single-drop recovery test across every fragment position (including uneven last chunk!) */
+    uint8_t orig[3500];
+    for (size_t i = 0; i < sizeof(orig); i++) orig[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+    ASSERT_EQ_INT(rosie_udp_video_packet_count(sizeof(orig)), 5); /* 4 data frags + 1 XOR FEC */
+    ASSERT_EQ_INT(rosie_udp_video_packet_count(500u), 1);         /* 1 data frag -> no FEC needed */
+
+    uint8_t parity[ROSIE_UDP_VIDEO_MAX_CHUNK];
+    uint16_t plen_fec = 0u, last_len = 0u;
+    uint32_t nfrags = rosie_udp_compute_xor_fec(orig, sizeof(orig), parity, &plen_fec, &last_len);
+    ASSERT_EQ_INT(nfrags, 4);
+    ASSERT_EQ_INT(plen_fec, ROSIE_UDP_VIDEO_MAX_CHUNK);
+    ASSERT_EQ_INT(last_len, 3500 - 3 * ROSIE_UDP_VIDEO_MAX_CHUNK);
+
+    for (uint32_t drop = 0u; drop < nfrags; drop++) {
+        uint8_t rec[ROSIE_UDP_VIDEO_MAX_CHUNK];
+        memcpy(rec, parity, ROSIE_UDP_VIDEO_MAX_CHUNK);
+        for (uint32_t idx = 0u; idx < nfrags; idx++) {
+            if (idx == drop) continue;
+            size_t off = (size_t)idx * ROSIE_UDP_VIDEO_MAX_CHUNK;
+            size_t rem = sizeof(orig) - off;
+            size_t clen = rem > ROSIE_UDP_VIDEO_MAX_CHUNK ? ROSIE_UDP_VIDEO_MAX_CHUNK : rem;
+            for (size_t b = 0u; b < clen; b++) rec[b] ^= orig[off + b];
+        }
+        size_t drop_off = (size_t)drop * ROSIE_UDP_VIDEO_MAX_CHUNK;
+        size_t drop_len = (drop + 1u == nfrags) ? (size_t)last_len : (size_t)ROSIE_UDP_VIDEO_MAX_CHUNK;
+        ASSERT_TRUE(memcmp(rec, orig + drop_off, drop_len) == 0);
+    }
+
+    /* UDP pacing mode MUST never stall for 500 ms when ACKs drop */
+    RosieScreenStream ust;
+    rosie_screen_stream_init(&ust, NULL);
+    rosie_screen_stream_configure(&ust, 1280u, 30u, 72u, true);
+    ust.last_sent_seq  = 10u;
+    ust.last_acked_seq = 0u; /* 10 unacked frames */
+    ust.last_sent_us   = 1000000ULL;
+    ASSERT_TRUE(!rosie_screen_stream_can_send(&ust, 1040000ULL)); /* TCP mode stalls */
+    rosie_screen_stream_set_udp(&ust, true);
+    ASSERT_TRUE(rosie_screen_stream_can_send(&ust, 1040000ULL));  /* UDP mode paces smoothly at 30 fps! */
+    rosie_screen_stream_clear(&ust);
 }
 
 int main(void) {
