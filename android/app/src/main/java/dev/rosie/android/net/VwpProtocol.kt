@@ -110,6 +110,7 @@ object VwpProtocol {
     const val SCTRL_FLAG_AUTO_QUALITY: Int = 1 shl 0
     const val SCTRL_FLAG_WANT_AUDIO: Int = 1 shl 1
     const val SCTRL_FLAG_WANT_UDP: Int = 1 shl 2
+    const val SCTRL_FLAG_NATIVE_RES: Int = 1 shl 3
 
     // Screen frame flags & codecs (mirrors VwpScreenCodec)
     const val SFRAME_FLAG_KEYFRAME: Int = 1 shl 0
@@ -467,11 +468,13 @@ object VwpProtocol {
 
     data class ScreenCtrlMsg(
         val op: Int,
-        val targetFps: Int = 24,
-        val quality: Int = 72,
-        val flags: Int = 1,
-        val maxDim: Int = 1280,
+        val targetFps: Int = 60,
+        val quality: Int = 80,
+        val flags: Int = SCTRL_FLAG_AUTO_QUALITY,
+        val maxDim: Int = 0,
         val winId: Long = 0L,
+        val minBitrateKbps: Int = 0,
+        val maxBitrateKbps: Int = 0,
     )
 
     data class ScreenFrameMsg(
@@ -899,13 +902,18 @@ object VwpProtocol {
     }
 
     fun encodeScreenCtrl(seq: Int, m: ScreenCtrlMsg): ByteArray {
-        val bb = alloc(MSG_SCREEN_CTRL, 0, seq, 14)
+        val hasBitrate = m.minBitrateKbps > 0 || m.maxBitrateKbps > 0
+        val bb = alloc(MSG_SCREEN_CTRL, 0, seq, if (hasBitrate) 22 else 14)
         bb.put(m.op.toByte())
         bb.put(m.targetFps.toByte())
         bb.put(m.quality.toByte())
         bb.put(m.flags.toByte())
         bb.putShort(m.maxDim.toShort())
         bb.putLong(m.winId)
+        if (hasBitrate) {
+            bb.putInt(m.minBitrateKbps.coerceAtLeast(0))
+            bb.putInt(m.maxBitrateKbps.coerceAtLeast(0))
+        }
         return bb.array()
     }
 
@@ -1387,7 +1395,9 @@ object VwpProtocol {
         val flags = bb.get().toInt() and 0xFF
         val maxDim = bb.short.toInt() and 0xFFFF
         val winId = bb.long
-        return ScreenCtrlMsg(op, fps, qual, flags, maxDim, winId)
+        val minBr = if (bb.remaining() >= 8) bb.int else 0
+        val maxBr = if (bb.remaining() >= 4) bb.int else 0
+        return ScreenCtrlMsg(op, fps, qual, flags, maxDim, winId, minBr, maxBr)
     }
 
     fun decodeScreenFrame(frame: ByteArray): ScreenFrameMsg? {

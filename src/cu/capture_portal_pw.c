@@ -475,22 +475,24 @@ RosiePortalPwCapture *rosie_portal_pw_capture_create(void) {
         g_variant_builder_add(&opt2, "{sv}", "restore_token", g_variant_new_string(saved_tok));
     }
     GVariant *res2 = NULL;
+    /* NOTE: xdg-desktop-portal-hyprland prompts the user during SelectSources (while GNOME/KDE
+     * prompt during Start), so BOTH steps need the full interactive consent timeout! */
+    guint interactive_timeout = had_tok ? 8000u : 60000u;
     if (!portal_call_request(bus, "SelectSources", g_variant_new("(oa{sv})", session_handle, &opt2),
-                             tok_sel, 4000u, &res2)) {
+                             tok_sel, interactive_timeout, &res2)) {
         g_free(session_handle);
         g_object_unref(bus);
         return NULL;
     }
     g_variant_unref(res2);
 
-    /* Step 3: Start (interactive once; silent thereafter via restore_token!) */
+    /* Step 3: Start (interactive once on GNOME/KDE; silent thereafter via restore_token!) */
     GVariantBuilder opt3;
     g_variant_builder_init(&opt3, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&opt3, "{sv}", "handle_token", g_variant_new_string(tok_start));
     GVariant *res3 = NULL;
-    guint start_timeout = had_tok ? 8000u : 25000u;
     if (!portal_call_request(bus, "Start", g_variant_new("(osa{sv})", session_handle, "", &opt3),
-                             tok_start, start_timeout, &res3)) {
+                             tok_start, interactive_timeout, &res3)) {
         g_free(session_handle);
         g_object_unref(bus);
         return NULL;

@@ -922,6 +922,39 @@ static void test_precision_pacing_and_udp_reopen(void) {
     uint64_t rem2 = rosie_screen_stream_next_wait_us(&st, 1017000ULL);
     ASSERT_EQ_INT(rem2, 0);
 
+    /* VWP1.5 fine-grained ScreenCtrl round-trip: Native resolution + 120 fps + 4..24 Mbps range! */
+    VwpBuf cb;
+    vwp_buf_init(&cb, 64u);
+    VwpScreenCtrlMsg sc_in = {
+        .op               = VWP_SCTRL_CONFIG,
+        .target_fps       = 120u,
+        .quality          = 88u,
+        .flags            = (uint8_t)(VWP_SCTRL_FLAG_AUTO_QUALITY | VWP_SCTRL_FLAG_NATIVE_RES),
+        .max_dim          = 0u,
+        .win_id           = 0u,
+        .min_bitrate_kbps = 4000u,
+        .max_bitrate_kbps = 24000u,
+    };
+    ASSERT_TRUE(vwp_encode_screen_ctrl(&cb, 42u, &sc_in));
+    VwpScreenCtrlMsg sc_out;
+    ASSERT_TRUE(vwp_decode_screen_ctrl(cb.data + VWP_HDR_SIZE, cb.len - VWP_HDR_SIZE, &sc_out));
+    ASSERT_EQ_INT(sc_out.target_fps, 120);
+    ASSERT_EQ_INT(sc_out.min_bitrate_kbps, 4000);
+    ASSERT_EQ_INT(sc_out.max_bitrate_kbps, 24000);
+    ASSERT_TRUE((sc_out.flags & VWP_SCTRL_FLAG_NATIVE_RES) != 0u);
+    vwp_buf_clear(&cb);
+
+    /* Native resolution preserves 3840x2160 without downscaling when max_dim=0! */
+    int32_t nw = 0, nh = 0;
+    rosie_screen_calc_dims(3840, 2160, 0u, &nw, &nh);
+    ASSERT_EQ_INT(nw, 3840);
+    ASSERT_EQ_INT(nh, 2160);
+    rosie_screen_stream_configure_ext(&st, 0u, true, 120u, 88u, true, 4000u, 24000u);
+    ASSERT_TRUE(st.native_res);
+    ASSERT_EQ_INT(st.target_fps, 120);
+    ASSERT_EQ_INT(st.min_bitrate_kbps, 4000);
+    ASSERT_EQ_INT(st.max_bitrate_kbps, 24000);
+
     /* Zero-copy GPU descriptor with ROSIE_GPU_FRAME_NONE fails gracefully (allows CPU fallback) */
     RosieGpuFrame empty_gpu;
     memset(&empty_gpu, 0, sizeof(empty_gpu));

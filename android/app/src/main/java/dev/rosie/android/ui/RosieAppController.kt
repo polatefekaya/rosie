@@ -8,6 +8,8 @@ import androidx.compose.runtime.setValue
 import dev.rosie.android.core.AgentStepEntry
 import dev.rosie.android.core.ComposerMode
 import dev.rosie.android.core.DesktopTab
+import dev.rosie.android.core.LiveStreamConfig
+import dev.rosie.android.core.RemotePointerMode
 import dev.rosie.android.core.RosieNavStack
 import dev.rosie.android.core.RosieRoute
 import dev.rosie.android.core.ScreenCodecChoice
@@ -88,6 +90,8 @@ data class RosieUiState(
     val activeScreenWinId: Long = 0L,
     val isScreenStreaming: Boolean = false,
     val screenPreset: ScreenPreset = ScreenPreset.AUTO,
+    val liveStreamConfig: LiveStreamConfig = LiveStreamConfig(),
+    val pointerMode: RemotePointerMode = RemotePointerMode.TRACKPAD,
     val screenCodecChoice: ScreenCodecChoice = ScreenCodecChoice.AUTO,
     val negotiatedScreenCodec: Int = VwpProtocol.SCODEC_JPEG,
     val isUdpMediaActive: Boolean = false,
@@ -340,6 +344,8 @@ class RosieAppController(val hub: RosieSessionHub) {
         activeScreenWinId = hub.activeScreenWinId,
         isScreenStreaming = hub.isScreenStreaming,
         screenPreset = hub.screenPreset,
+        liveStreamConfig = hub.liveStreamConfig,
+        pointerMode = hub.pointerMode,
         screenCodecChoice = hub.screenCodecChoice,
         negotiatedScreenCodec = hub.negotiatedScreenCodec,
         isUdpMediaActive = hub.isUdpMediaActive,

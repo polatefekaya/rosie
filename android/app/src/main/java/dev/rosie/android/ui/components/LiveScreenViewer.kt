@@ -6,6 +6,7 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.TextureView
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -68,6 +69,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -80,12 +82,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.rosie.android.core.LiveOverlayMachine
 import dev.rosie.android.core.LiveOverlayStage
+import dev.rosie.android.core.LiveStreamConfig
 import dev.rosie.android.core.NormPoint
 import dev.rosie.android.core.RemoteInputMath
 import dev.rosie.android.core.RemotePointerMode
 import dev.rosie.android.core.RosieIconId
 import dev.rosie.android.core.ScreenCodecChoice
-import dev.rosie.android.core.ScreenPreset
+import dev.rosie.android.core.StreamResCap
 import dev.rosie.android.data.HardwareVideoDecoder
 import dev.rosie.android.data.HwVideoTelemetry
 import dev.rosie.android.data.ScreenFrameSnap
@@ -137,6 +140,7 @@ fun LiveScreenWorkspace(
     state: RosieUiState,
     controller: RosieAppController,
     isScreenActive: Boolean,
+    onBack: () -> Unit = {},
     onRequestMicAndRun: (() -> Unit) -> Unit,
     topBar: @Composable () -> Unit = {},
     modifier: Modifier = Modifier,
@@ -145,10 +149,10 @@ fun LiveScreenWorkspace(
     val haptic = LocalHapticFeedback.current
     val reduceMotion = LocalRosieReduceMotion.current
 
-    var pointerMode by remember { mutableStateOf(RemotePointerMode.DIRECT) }
+    val pointerMode = state.pointerMode
     var overlayStage by remember { mutableStateOf(LiveOverlayStage.HIDDEN) }
     var showWindowPicker by remember { mutableStateOf(false) }
-    var showCodecPicker by remember { mutableStateOf(false) }
+    var showStreamSettings by remember { mutableStateOf(false) }
     var showKeyboardBar by remember { mutableStateOf(false) }
     var keyboardDraft by remember { mutableStateOf("") }
     var showGestureHint by remember { mutableStateOf(true) }
@@ -161,10 +165,17 @@ fun LiveScreenWorkspace(
     var rippleSeq by remember { mutableLongStateOf(0L) }
     var hasLiveVideo by remember { mutableStateOf(false) }
 
-    // Brief non-intrusive 3-finger hint once when first entering live video
+    // System Back safety net: reveals Controls pill cleanly even if tablet OS intercepts 3-finger touch!
+    BackHandler(enabled = !showWindowPicker && !showStreamSettings) {
+        val (nextStage, shouldExit) = LiveOverlayMachine.onSystemBack(overlayStage)
+        overlayStage = nextStage
+        if (shouldExit) onBack()
+    }
+
+    // Brief non-intrusive hint once when first entering live video
     LaunchedEffect(hasLiveVideo) {
         if (hasLiveVideo && showGestureHint) {
-            delay(3200L)
+            delay(3600L)
             showGestureHint = false
         }
     }
@@ -183,9 +194,11 @@ fun LiveScreenWorkspace(
             if (sx != null && sy != null && sx in 0..10000 && sy in 0..10000) {
                 virtualCursor = NormPoint(sx, sy)
             }
-            pointerMode = RemotePointerMode.TRACKPAD
+            controller.hub.setPointerMode(RemotePointerMode.TRACKPAD)
+            controller.showToast("Mouse Move mode")
         } else {
-            pointerMode = RemotePointerMode.DIRECT
+            controller.hub.setPointerMode(RemotePointerMode.DIRECT)
+            controller.showToast("Tap Anywhere mode")
         }
     }
 
@@ -273,8 +286,7 @@ fun LiveScreenWorkspace(
                     overlayStage = LiveOverlayMachine.onThreeFingerTap(overlayStage)
                 },
                 onRequestKeyframe = {
-                    controller.hub.requestScreenKeyframe()
-                    controller.showToast("Refreshed frame")
+                    showStreamSettings = true
                 },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -295,7 +307,7 @@ fun LiveScreenWorkspace(
                 color = Color(0xB80E1017),
             ) {
                 Text(
-                    text = "3-finger tap for controls · 2-finger tap to right-click",
+                    text = "3-finger tap or Back for controls · 2-finger tap to right-click",
                     style = RosieType.Caption,
                     color = c.inkPrimary.copy(alpha = 0.88f),
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
@@ -501,7 +513,7 @@ fun LiveScreenWorkspace(
                     )
                 }
 
-                // Row 1: Mode + Codec + Audio + Clipboard + Keyboard + Windows + Presets + Dictate
+                // Row 1: Pointer Mode + Fine-Grained Stream Settings + Audio + Clipboard + Keyboard + Windows + Dictate
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -510,19 +522,18 @@ fun LiveScreenWorkspace(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     RosieChip(
-                        text = if (pointerMode == RemotePointerMode.DIRECT) "Direct Touch" else "Trackpad",
-                        icon = if (pointerMode == RemotePointerMode.DIRECT) RosieIconId.CURSOR else RosieIconId.TRACKPAD,
+                        text = if (pointerMode == RemotePointerMode.TRACKPAD) "Mouse Move" else "Tap Anywhere",
+                        icon = if (pointerMode == RemotePointerMode.TRACKPAD) RosieIconId.TRACKPAD else RosieIconId.CURSOR,
                         selected = pointerMode == RemotePointerMode.TRACKPAD,
                         onClick = togglePointerMode,
                     )
+                    val sc = state.liveStreamConfig
+                    val codecTag = VwpProtocol.screenCodecName(state.negotiatedScreenCodec)
                     RosieChip(
-                        text = if (state.screenCodecChoice == ScreenCodecChoice.AUTO) {
-                            "Auto (${VwpProtocol.screenCodecName(state.negotiatedScreenCodec)})"
-                        } else {
-                            state.screenCodecChoice.label
-                        },
-                        selected = state.negotiatedScreenCodec != VwpProtocol.SCODEC_JPEG,
-                        onClick = { showCodecPicker = true },
+                        text = "${sc.resCap.label} · ${sc.targetFps}fps · $codecTag",
+                        icon = RosieIconId.SLIDERS,
+                        selected = true,
+                        onClick = { showStreamSettings = true },
                     )
                     if (state.supportsDesktopAudio) {
                         RosieChip(
@@ -561,13 +572,15 @@ fun LiveScreenWorkspace(
                             showWindowPicker = true
                         },
                     )
-                    ScreenPreset.entries.forEach { preset ->
-                        RosieChip(
-                            text = preset.label,
-                            selected = state.screenPreset == preset,
-                            onClick = { controller.hub.updateScreenPreset(preset) },
-                        )
-                    }
+                    RosieChip(
+                        text = "Refresh IDR",
+                        icon = RosieIconId.REFRESH,
+                        selected = false,
+                        onClick = {
+                            controller.hub.requestScreenKeyframe()
+                            controller.showToast("Refreshed frame")
+                        },
+                    )
                     RosieChip(
                         text = "Dictate",
                         icon = RosieIconId.MIC,
@@ -648,16 +661,18 @@ fun LiveScreenWorkspace(
         )
     }
 
-    // Hardware Video Codec Picker Modal
-    if (showCodecPicker) {
-        CodecPickerDialog(
-            selected = state.screenCodecChoice,
+    // Fine-Grained Live Stream Settings Modal (Resolution, FPS, Codec, Min/Max Mbps)
+    if (showStreamSettings) {
+        LiveStreamSettingsDialog(
+            currentConfig = state.liveStreamConfig,
+            currentCodec = state.screenCodecChoice,
             negotiatedCodec = state.negotiatedScreenCodec,
             hello = state.hello,
-            onDismiss = { showCodecPicker = false },
-            onSelect = { choice ->
-                controller.hub.setScreenCodecChoice(choice)
-                showCodecPicker = false
+            onDismiss = { showStreamSettings = false },
+            onApply = { cfg, codec ->
+                controller.hub.updateLiveStreamConfig(cfg, codec)
+                showStreamSettings = false
+                controller.showToast("${cfg.resCap.label} · ${cfg.targetFps}fps · ${"%.0f".format(cfg.maxBitrateMbps)} Mbps")
             },
         )
     }
@@ -846,7 +861,7 @@ private fun LiveScreenCanvas(
     } else {
         Modifier.pointerInput(Unit) {
             awaitEachGesture {
-                val firstDown = awaitFirstDown(requireUnconsumed = false)
+                val firstDown = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                 if (!latestState.hasVideo || latestState.streamW <= 0 || latestState.streamH <= 0) {
                     return@awaitEachGesture
                 }
@@ -856,8 +871,15 @@ private fun LiveScreenCanvas(
 
                 val downPos = firstDown.position
                 val downTimeMs = SystemClock.uptimeMillis()
+                val seenPointerIds = LinkedHashSet<PointerId>(4)
+                seenPointerIds.add(firstDown.id)
+
+                // Detect double-tap-and-drag (tap -> lift -> tap+slide within 280ms holds left mouse button)
+                val isDoubleTapDragStart = (downTimeMs - latestState.lastTapMs) < 280L &&
+                    latestState.lastTapPt != null
+
                 var movedDist = 0f
-                var maxFingers = 1
+                var didSlide = false
                 var multiTouch = false
                 var multiMovedDist = 0f
                 var didZoomOrScroll = false
@@ -873,9 +895,12 @@ private fun LiveScreenCanvas(
                 var scrollAccumY = 0f
 
                 while (true) {
-                    val event = awaitPointerEvent(PointerEventPass.Main)
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    for (ch in event.changes) {
+                        if (ch.pressed) seenPointerIds.add(ch.id)
+                    }
                     val pressed = event.changes.filter { it.pressed }
-                    if (pressed.size > maxFingers) maxFingers = pressed.size
+                    val distinctFingers = seenPointerIds.size
 
                     if (pressed.isEmpty()) {
                         trackpadGliding = false
@@ -884,46 +909,49 @@ private fun LiveScreenCanvas(
                             val endPt = lastDragNorm ?: dragStartNorm
                             if (endPt != null) onPointerUp(endPt, 1)
                             liveDragging = false
-                        } else if (maxFingers >= 3 && multiMovedDist < 42f && durMs < 460L) {
-                            // Deliberate 3-finger tap -> Option A Controls Trigger Reveal!
+                        } else if (distinctFingers >= 3 && multiMovedDist < 68f && durMs < 560L) {
+                            // Reliable staggered-aware 3-finger tap -> Option A Controls Trigger Reveal!
+                            latestState.lastTapMs = 0L
+                            latestState.lastTapPt = null
                             onThreeFingerTap()
-                        } else if (maxFingers == 2 && !didZoomOrScroll && multiMovedDist < 26f && durMs < 320L) {
-                            // Crisp 2-finger tap -> Right Click!
+                        } else if (distinctFingers == 2 && !didZoomOrScroll && multiMovedDist < 26f && durMs < 340L) {
+                            // Strict 2-finger tap (NEVER when 3rd finger appeared!) -> Right Click!
+                            latestState.lastTapMs = 0L
+                            latestState.lastTapPt = null
                             val targetPt = if (latestState.mode == RemotePointerMode.TRACKPAD) {
                                 latestState.cursor
                             } else {
                                 dragStartNorm
                             }
                             if (targetPt != null) onRightClick(targetPt)
-                        } else if (!multiTouch && !longPressFired) {
+                        } else if (distinctFingers == 1 && !multiTouch && !longPressFired && !didSlide && movedDist < 16f) {
+                            // Clean stationary tap ONLY — sliding/gliding NEVER emits a click on lift!
                             val now = SystemClock.uptimeMillis()
-                            if (movedDist < 18f) {
-                                val targetPt = if (latestState.mode == RemotePointerMode.TRACKPAD) {
-                                    latestState.cursor
+                            val targetPt = if (latestState.mode == RemotePointerMode.TRACKPAD) {
+                                latestState.cursor
+                            } else {
+                                dragStartNorm
+                            }
+                            if (targetPt != null) {
+                                val isDouble = (now - latestState.lastTapMs) < 310L &&
+                                    latestState.lastTapPt != null &&
+                                    abs(targetPt.x - latestState.lastTapPt!!.x) < 420 &&
+                                    abs(targetPt.y - latestState.lastTapPt!!.y) < 420
+                                if (isDouble) {
+                                    latestState.lastTapMs = 0L
+                                    latestState.lastTapPt = null
+                                    onDoubleClick(targetPt)
                                 } else {
-                                    dragStartNorm
-                                }
-                                if (targetPt != null) {
-                                    val isDouble = (now - latestState.lastTapMs) < 310L &&
-                                        latestState.lastTapPt != null &&
-                                        abs(targetPt.x - latestState.lastTapPt!!.x) < 420 &&
-                                        abs(targetPt.y - latestState.lastTapPt!!.y) < 420
-                                    if (isDouble) {
-                                        latestState.lastTapMs = 0L
-                                        latestState.lastTapPt = null
-                                        onDoubleClick(targetPt)
-                                    } else {
-                                        latestState.lastTapMs = now
-                                        latestState.lastTapPt = targetPt
-                                        onClick(targetPt)
-                                    }
+                                    latestState.lastTapMs = now
+                                    latestState.lastTapPt = targetPt
+                                    onClick(targetPt)
                                 }
                             }
                         }
                         break
                     }
 
-                    if (pressed.size >= 3) {
+                    if (distinctFingers >= 3 || pressed.size >= 3) {
                         if (liveDragging) {
                             val endPt = lastDragNorm ?: dragStartNorm
                             if (endPt != null) onPointerUp(endPt, 1)
@@ -956,7 +984,6 @@ private fun LiveScreenCanvas(
                             )
                             onZoomPanChanged(nextZoom, cpx, cpy)
                         } else if (multiMovedDist > 14f) {
-                            // 2-finger parallel drag -> smooth remote mouse wheel scroll
                             scrollAccumX += pan.x
                             scrollAccumY += pan.y
                             val stepPx = 28f
@@ -975,16 +1002,16 @@ private fun LiveScreenCanvas(
                             }
                         }
                         event.changes.forEach { it.consume() }
-                    } else if (!multiTouch) {
+                    } else if (!multiTouch && distinctFingers == 1) {
                         val cur = pressed.first().position
                         val dx = cur.x - prevPos.x
                         val dy = cur.y - prevPos.y
                         movedDist += hypot(dx.toDouble(), dy.toDouble()).toFloat()
                         prevPos = cur
 
-                        // Long press -> Right Click (when stationary for >= 420ms)
+                        // Long press -> Right Click (when stationary for >= 450ms)
                         val heldMs = SystemClock.uptimeMillis() - downTimeMs
-                        if (!longPressFired && !liveDragging && movedDist < 16f && heldMs >= 420L) {
+                        if (!longPressFired && !liveDragging && !didSlide && movedDist < 14f && heldMs >= 450L) {
                             longPressFired = true
                             val pt = if (latestState.mode == RemotePointerMode.TRACKPAD) {
                                 latestState.cursor
@@ -995,14 +1022,22 @@ private fun LiveScreenCanvas(
                         }
 
                         if (movedDist >= 10f && !longPressFired) {
+                            didSlide = true
                             if (latestState.mode == RemotePointerMode.TRACKPAD) {
+                                // Mouse Move Mode: swipe moves cursor freely (zero click on lift!);
+                                // double-tap-and-slide holds left button for clean drag & drop!
                                 trackpadGliding = true
                                 val nextCur = RemoteInputMath.trackpadStep(
                                     latestState.cursor.x, latestState.cursor.y, dx, dy, vw, vh,
                                 )
                                 latestState.cursor = nextCur
+                                if (isDoubleTapDragStart && !liveDragging) {
+                                    liveDragging = true
+                                    onPointerDown(latestState.cursor, 1)
+                                }
+                                lastDragNorm = nextCur
                                 val now = SystemClock.uptimeMillis()
-                                if (now - latestState.lastMoveSentMs >= 12L) {
+                                if (now - latestState.lastMoveSentMs >= 10L) {
                                     latestState.lastMoveSentMs = now
                                     onMove(nextCur)
                                 }
@@ -1013,20 +1048,22 @@ private fun LiveScreenCanvas(
                                     vw, vh, latestState.streamW, latestState.streamH, latestState.zoom,
                                 )
                                 onZoomPanChanged(latestState.zoom, cpx, cpy)
-                            } else if (dragStartNorm != null) {
+                            } else {
+                                // Tap Anywhere Mode: sliding moves cursor cleanly WITHOUT clicking on lift;
+                                // double-tap-and-slide drags with left button held!
                                 val curNorm = RemoteInputMath.viewToNorm(
                                     cur.x, cur.y, vw, vh, latestState.streamW, latestState.streamH,
                                     latestState.zoom, latestState.panX, latestState.panY,
                                     clampToEdges = true,
                                 )
                                 if (curNorm != null) {
-                                    if (!liveDragging) {
+                                    if (isDoubleTapDragStart && !liveDragging && dragStartNorm != null) {
                                         liveDragging = true
                                         onPointerDown(dragStartNorm, 1)
                                     }
                                     lastDragNorm = curNorm
                                     val now = SystemClock.uptimeMillis()
-                                    if (now - latestState.lastMoveSentMs >= 12L) {
+                                    if (now - latestState.lastMoveSentMs >= 10L) {
                                         latestState.lastMoveSentMs = now
                                         onMove(curNorm)
                                     }
@@ -1275,6 +1312,141 @@ private fun LiveScreenCanvas(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun LiveStreamSettingsDialog(
+    currentConfig: LiveStreamConfig,
+    currentCodec: ScreenCodecChoice,
+    negotiatedCodec: Int,
+    hello: VwpProtocol.HelloMsg?,
+    onDismiss: () -> Unit,
+    onApply: (LiveStreamConfig, ScreenCodecChoice) -> Unit,
+) {
+    val c = LocalRosieColors.current
+    var resCap by remember(currentConfig) { mutableStateOf(currentConfig.resCap) }
+    var targetFps by remember(currentConfig) { mutableIntStateOf(currentConfig.targetFps) }
+    var autoBitrate by remember(currentConfig) { mutableStateOf(currentConfig.autoBitrate) }
+    var minMbps by remember(currentConfig) { mutableFloatStateOf(currentConfig.minBitrateMbps) }
+    var maxMbps by remember(currentConfig) { mutableFloatStateOf(currentConfig.maxBitrateMbps) }
+    var codecChoice by remember(currentCodec) { mutableStateOf(currentCodec) }
+
+    val fpsChoices = listOf(30, 60, 90, 120)
+    val fpsIdx = fpsChoices.indexOfFirst { it == targetFps }.coerceAtLeast(1)
+    val resChoices = StreamResCap.entries
+    val codecChoices = ScreenCodecChoice.entries.filter { ch ->
+        when (ch) {
+            ScreenCodecChoice.AUTO, ScreenCodecChoice.JPEG -> true
+            ScreenCodecChoice.AV1 -> hello?.hasExtCap(VwpProtocol.EXT_CAP_AV1) != false
+            ScreenCodecChoice.HEVC -> hello?.hasExtCap(VwpProtocol.EXT_CAP_HEVC) != false
+            ScreenCodecChoice.H264 -> hello?.hasExtCap(VwpProtocol.EXT_CAP_H264) != false
+        }
+    }
+    val codecIdx = codecChoices.indexOf(codecChoice).coerceAtLeast(0)
+
+    RosieModalDialog(
+        title = "Live Stream Tuning",
+        subtitle = "Active codec: ${VwpProtocol.screenCodecName(negotiatedCodec)} · Applies live immediately",
+        onDismiss = onDismiss,
+        footer = {
+            RosieSecondaryButton(text = "Cancel", onClick = onDismiss)
+            RosiePrimaryButton(
+                text = "Apply",
+                onClick = {
+                    val cfg = LiveStreamConfig(
+                        resCap = resCap,
+                        targetFps = targetFps,
+                        autoBitrate = autoBitrate,
+                        minBitrateMbps = minMbps,
+                        maxBitrateMbps = maxMbps,
+                    ).normalized()
+                    onApply(cfg, codecChoice)
+                },
+            )
+        },
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(text = "Resolution", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                RosieSegmentedPill(
+                    labels = resChoices.map { it.label },
+                    selectedIndex = resChoices.indexOf(resCap).coerceAtLeast(0),
+                    onSelect = { idx -> resCap = resChoices[idx] },
+                    fillWidth = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(text = "Frame Rate (FPS)", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                RosieSegmentedPill(
+                    labels = fpsChoices.map { "$it" },
+                    selectedIndex = fpsIdx,
+                    onSelect = { idx -> targetFps = fpsChoices[idx] },
+                    fillWidth = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(text = "Hardware Codec", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                RosieSegmentedPill(
+                    labels = codecChoices.map { it.label },
+                    selectedIndex = codecIdx,
+                    onSelect = { idx -> codecChoice = codecChoices[idx] },
+                    fillWidth = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "Adaptive Bitrate Range", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                    Text(
+                        text = if (autoBitrate) "Adapts smoothly between min and max Mbps on latency" else "Locks fixed target quality at max Mbps",
+                        style = RosieType.Caption,
+                        color = c.inkSecondary,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                RosieSwitch(
+                    checked = autoBitrate,
+                    onCheckedChange = { autoBitrate = it },
+                )
+            }
+
+            if (autoBitrate) {
+                RosieContinuousSlider(
+                    label = "Minimum Bitrate",
+                    valueText = "${"%.1f".format(minMbps)} Mbps",
+                    value = minMbps.coerceAtMost(maxMbps),
+                    range = 0.5f..25.0f,
+                    onValueChange = { v ->
+                        val stepped = (v * 2f).roundToInt() / 2f
+                        minMbps = stepped.coerceIn(0.5f, maxMbps)
+                    },
+                    hapticTicks = 24,
+                )
+            }
+
+            RosieContinuousSlider(
+                label = if (autoBitrate) "Maximum Bitrate" else "Target Bitrate",
+                valueText = "${"%.1f".format(maxMbps)} Mbps",
+                value = maxMbps,
+                range = 1.0f..40.0f,
+                onValueChange = { v ->
+                    val stepped = (v * 2f).roundToInt() / 2f
+                    maxMbps = stepped.coerceIn(1.0f, 40.0f)
+                    if (minMbps > maxMbps) minMbps = maxMbps
+                },
+                hapticTicks = 39,
+            )
         }
     }
 }

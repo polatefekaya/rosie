@@ -146,6 +146,7 @@ typedef enum {
 #define VWP_SCTRL_FLAG_AUTO_QUALITY (1u << 0)
 #define VWP_SCTRL_FLAG_WANT_AUDIO   (1u << 1)
 #define VWP_SCTRL_FLAG_WANT_UDP     (1u << 2)
+#define VWP_SCTRL_FLAG_NATIVE_RES   (1u << 3)
 
 #define VWP_SFRAME_FLAG_KEYFRAME     (1u << 0)
 #define VWP_SFRAME_FLAG_DELTA        (1u << 1)
@@ -515,12 +516,14 @@ typedef struct {
 /* ---------- Slice 4 (VWP1.3): Low-Latency Screen Stream & Direct Remote Input ---------- */
 
 typedef struct {
-    uint8_t  op;            /* VwpScreenCtrlOp */
-    uint8_t  target_fps;    /* 1..60 (0 = server default) */
-    uint8_t  quality;       /* 10..95 (0 = auto) */
-    uint8_t  flags;         /* bit0: auto_quality, bit1: include_cursor */
-    uint16_t max_dim;       /* max stream edge in px (e.g. 960, 1280, 1440; 0 = default 1280) */
-    uint64_t win_id;        /* 0 = full primary display, >0 = specific toplevel window */
+    uint8_t  op;               /* VwpScreenCtrlOp */
+    uint8_t  target_fps;       /* 1..120 (0 = server default) */
+    uint8_t  quality;          /* 10..95 (0 = auto) */
+    uint8_t  flags;            /* bit0: auto_quality, bit1: include_cursor, bit2: native_res */
+    uint16_t max_dim;          /* max stream edge in px (e.g. 1280, 1920, 2560, 3840; 0 + bit2 = native) */
+    uint64_t win_id;           /* 0 = full primary display, >0 = specific toplevel window */
+    uint32_t min_bitrate_kbps; /* VWP1.5 optional: adaptive floor (0 = server default) */
+    uint32_t max_bitrate_kbps; /* VWP1.5 optional: adaptive ceiling / fixed target (0 = server default) */
 } VwpScreenCtrlMsg;
 
 typedef struct {

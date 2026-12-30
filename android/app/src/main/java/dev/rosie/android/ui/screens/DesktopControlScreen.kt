@@ -167,6 +167,7 @@ fun DesktopControlScreen(
                 state = state,
                 controller = controller,
                 isScreenActive = isScreenActive && appInForeground,
+                onBack = onBack,
                 onRequestMicAndRun = onRequestMicAndRun,
                 topBar = { topBarContent(true) },
                 modifier = Modifier.fillMaxSize(),

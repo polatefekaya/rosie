@@ -45,7 +45,8 @@ void rosie_screen_calc_dims(int32_t src_w, int32_t src_h, uint16_t max_dim,
         *out_h = 0;
         return;
     }
-    int32_t limit = (max_dim >= 320u && max_dim <= 2560u) ? (int32_t)max_dim : (int32_t)ROSIE_SSTREAM_DEFAULT_DIM;
+    int32_t limit = (max_dim == 0u) ? 4096 :
+                    ((max_dim >= 320u && max_dim <= 4096u) ? (int32_t)max_dim : (int32_t)ROSIE_SSTREAM_DEFAULT_DIM);
     int32_t dw = src_w;
     int32_t dh = src_h;
     if (src_w > limit || src_h > limit) {
@@ -99,11 +100,14 @@ void rosie_screen_stream_init(RosieScreenStream *st, const RosieScreenEncoder *e
     memset(st, 0, sizeof(*st));
     st->encoder            = encoder_opt ? encoder_opt : rosie_screen_encoder_fast();
     st->active_codec       = VWP_SCODEC_JPEG;
-    st->video_bitrate_kbps = 4500;
+    st->video_bitrate_kbps = 10000;
+    st->min_bitrate_kbps   = 2500;
+    st->max_bitrate_kbps   = 14000;
     st->max_dim            = ROSIE_SSTREAM_DEFAULT_DIM;
     st->target_fps         = ROSIE_SSTREAM_DEFAULT_FPS;
     st->target_quality     = ROSIE_SSTREAM_DEFAULT_QUAL;
     st->active_quality     = ROSIE_SSTREAM_DEFAULT_QUAL;
+    st->native_res         = false;
     st->auto_quality       = true;
     st->force_keyframe     = true;
     st->next_seq           = 1u;
@@ -130,24 +134,58 @@ void rosie_screen_stream_set_codec(RosieScreenStream *st, VwpScreenCodec codec) 
     }
 }
 
+void rosie_screen_stream_configure_ext(RosieScreenStream *st,
+                                       uint16_t           max_dim,
+                                       bool               native_res,
+                                       uint8_t            target_fps,
+                                       uint8_t            quality,
+                                       bool               auto_quality,
+                                       uint32_t           min_bitrate_kbps,
+                                       uint32_t           max_bitrate_kbps) {
+    if (!st) return;
+    uint16_t eff_dim = native_res ? 0u : max_dim;
+    if (native_res || (eff_dim >= 320u && eff_dim <= 4096u)) {
+        if (eff_dim != st->max_dim || native_res != st->native_res) {
+            st->max_dim        = eff_dim;
+            st->native_res     = native_res;
+            st->force_keyframe = true;
+        }
+    }
+    if (target_fps >= 5u && target_fps <= 120u) {
+        st->target_fps = target_fps;
+    }
+    if (quality >= 25u && quality <= 95u) {
+        st->target_quality = quality;
+        st->active_quality = quality;
+    }
+    st->auto_quality = auto_quality;
+
+    if (max_bitrate_kbps > 0u || min_bitrate_kbps > 0u) {
+        int32_t lo = (int32_t)(min_bitrate_kbps > 0u ? min_bitrate_kbps : 1500u);
+        int32_t hi = (int32_t)(max_bitrate_kbps > 0u ? max_bitrate_kbps : 14000u);
+        if (lo < 500)   lo = 500;
+        if (hi > 50000) hi = 50000;
+        if (hi < lo)    hi = lo;
+        st->min_bitrate_kbps = lo;
+        st->max_bitrate_kbps = hi;
+        int32_t next_br = auto_quality ? hi : hi;
+        if (next_br < lo) next_br = lo;
+        if (next_br != st->video_bitrate_kbps) {
+            st->video_bitrate_kbps = next_br;
+            if (st->video_enc) {
+                const RosieVideoEncBackend *vbe = rosie_video_enc_backend();
+                if (vbe && vbe->set_bitrate) vbe->set_bitrate(st->video_enc, next_br);
+            }
+        }
+    }
+}
+
 void rosie_screen_stream_configure(RosieScreenStream *st,
                                    uint16_t           max_dim,
                                    uint8_t            target_fps,
                                    uint8_t            quality,
                                    bool               auto_quality) {
-    if (!st) return;
-    if (max_dim >= 320u && max_dim <= 2560u && max_dim != st->max_dim) {
-        st->max_dim = max_dim;
-        st->force_keyframe = true;
-    }
-    if (target_fps >= 5u && target_fps <= 60u) {
-        st->target_fps = target_fps;
-    }
-    if (quality >= 25u && quality <= 92u) {
-        st->target_quality = quality;
-        st->active_quality = quality;
-    }
-    st->auto_quality = auto_quality;
+    rosie_screen_stream_configure_ext(st, max_dim, false, target_fps, quality, auto_quality, 0u, 0u);
 }
 
 void rosie_screen_stream_set_udp(RosieScreenStream *st, bool udp_mode) {
@@ -233,13 +271,15 @@ void rosie_screen_stream_on_ack(RosieScreenStream *st, const VwpScreenAckMsg *ac
                 st->active_quality = next_q > st->target_quality ? st->target_quality : next_q;
             }
             if (st->video_enc) {
+                int32_t lo = st->min_bitrate_kbps >= 500 ? st->min_bitrate_kbps : 1500;
+                int32_t hi = st->max_bitrate_kbps >= lo  ? st->max_bitrate_kbps : 14000;
                 int32_t next_br = st->video_bitrate_kbps;
-                if (st->stats.ewma_rtt_us > 60000.0 && next_br > 1500) {
-                    next_br -= 400;
-                    if (next_br < 1500) next_br = 1500;
-                } else if (st->stats.ewma_rtt_us < 28000.0 && next_br < 8000) {
-                    next_br += 250;
-                    if (next_br > 8000) next_br = 8000;
+                if (st->stats.ewma_rtt_us > 60000.0 && next_br > lo) {
+                    next_br -= 600;
+                    if (next_br < lo) next_br = lo;
+                } else if (st->stats.ewma_rtt_us < 28000.0 && next_br < hi) {
+                    next_br += 500;
+                    if (next_br > hi) next_br = hi;
                 }
                 if (next_br != st->video_bitrate_kbps) {
                     st->video_bitrate_kbps = next_br;
@@ -290,8 +330,8 @@ RosieScreenFrameResult rosie_screen_stream_process_gpu(RosieScreenStream   *st,
     if (!st->video_enc || st->video_enc_w != dw || st->video_enc_h != dh ||
         st->video_enc_codec != st->active_codec) {
         destroy_video_enc(st);
-        int32_t br = st->target_quality >= 80u ? 10000 :
-                     (st->target_quality <= 62u ? 3500 : 6500);
+        int32_t br = st->video_bitrate_kbps >= 500 ? st->video_bitrate_kbps :
+                     (st->target_quality >= 80u ? 14000 : (st->target_quality <= 62u ? 4000 : 10000));
         st->video_bitrate_kbps = br;
         st->video_enc = vbe->create(st->active_codec, dw, dh,
                                     (int32_t)(st->target_fps ? st->target_fps : 60u),
@@ -394,8 +434,8 @@ RosieScreenFrameResult rosie_screen_stream_process(RosieScreenStream *st,
             st->video_enc_codec != st->active_codec) {
             destroy_video_enc(st);
             if (vbe && vbe->create) {
-                int32_t br = st->target_quality >= 80u ? 10000 :
-                             (st->target_quality <= 62u ? 3500 : 6500);
+                int32_t br = st->video_bitrate_kbps >= 500 ? st->video_bitrate_kbps :
+                             (st->target_quality >= 80u ? 14000 : (st->target_quality <= 62u ? 4000 : 10000));
                 st->video_bitrate_kbps = br;
                 st->video_enc = vbe->create(st->active_codec, dw, dh,
                                             (int32_t)(st->target_fps ? st->target_fps : 60u),

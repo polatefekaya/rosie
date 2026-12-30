@@ -592,5 +592,38 @@ class RosieScreenStreamTest {
         // 3-finger tap while TRIGGER_PILL or FULL_PANEL cleanly hides back to pure full-screen
         assertEquals(LiveOverlayStage.HIDDEN, LiveOverlayMachine.onThreeFingerTap(LiveOverlayStage.TRIGGER_PILL))
         assertEquals(LiveOverlayStage.HIDDEN, LiveOverlayMachine.onThreeFingerTap(LiveOverlayStage.FULL_PANEL))
+
+        // System Back safety net: HIDDEN -> TRIGGER_PILL (consume), FULL_PANEL -> HIDDEN (consume), TRIGGER_PILL -> exit
+        assertEquals(LiveOverlayStage.TRIGGER_PILL to false, LiveOverlayMachine.onSystemBack(LiveOverlayStage.HIDDEN))
+        assertEquals(LiveOverlayStage.HIDDEN to false, LiveOverlayMachine.onSystemBack(LiveOverlayStage.FULL_PANEL))
+        assertEquals(LiveOverlayStage.HIDDEN to true, LiveOverlayMachine.onSystemBack(LiveOverlayStage.TRIGGER_PILL))
+
+        // Fine-grained LiveStreamConfig defaults to Native @ 60 fps and encodes VWP1.5 min/max kbps cleanly
+        val defCfg = LiveStreamConfig()
+        assertEquals(StreamResCap.NATIVE, defCfg.resCap)
+        assertEquals(60, defCfg.targetFps)
+        val clamped = LiveStreamConfig(StreamResCap.QHD, 120, true, minBitrateMbps = 20f, maxBitrateMbps = 10f).normalized()
+        assertEquals(10f, clamped.minBitrateMbps, 0.01f)
+        assertEquals(10000, clamped.maxBitrateKbps)
+
+        val ctrlWire = VwpProtocol.encodeScreenCtrl(
+            seq = 7,
+            m = VwpProtocol.ScreenCtrlMsg(
+                op = VwpProtocol.SCTRL_CONFIG,
+                targetFps = 120,
+                quality = 88,
+                flags = VwpProtocol.SCTRL_FLAG_AUTO_QUALITY or VwpProtocol.SCTRL_FLAG_NATIVE_RES,
+                maxDim = 0,
+                winId = 0L,
+                minBitrateKbps = 4000,
+                maxBitrateKbps = 24000,
+            ),
+        )
+        val decCtrl = VwpProtocol.decodeScreenCtrl(ctrlWire)
+        assertNotNull(decCtrl)
+        assertEquals(120, decCtrl!!.targetFps)
+        assertEquals(4000, decCtrl.minBitrateKbps)
+        assertEquals(24000, decCtrl.maxBitrateKbps)
+        assertTrue((decCtrl.flags and VwpProtocol.SCTRL_FLAG_NATIVE_RES) != 0)
     }
 }

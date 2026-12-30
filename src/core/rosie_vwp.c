@@ -733,13 +733,17 @@ void vwp_screen_frame_clear(VwpScreenFrameMsg *m) {
 
 bool vwp_encode_screen_ctrl(VwpBuf *out, uint32_t seq, const VwpScreenCtrlMsg *m) {
     if (!m) return false;
-    return put_header(out, VWP_MSG_SCREEN_CTRL, 0, seq) &&
-           put_u8(out, m->op) &&
-           put_u8(out, m->target_fps) &&
-           put_u8(out, m->quality) &&
-           put_u8(out, m->flags) &&
-           put_u16(out, m->max_dim) &&
-           put_u64(out, m->win_id);
+    bool ok = put_header(out, VWP_MSG_SCREEN_CTRL, 0, seq) &&
+              put_u8(out, m->op) &&
+              put_u8(out, m->target_fps) &&
+              put_u8(out, m->quality) &&
+              put_u8(out, m->flags) &&
+              put_u16(out, m->max_dim) &&
+              put_u64(out, m->win_id);
+    if (ok && (m->min_bitrate_kbps > 0u || m->max_bitrate_kbps > 0u)) {
+        ok = put_u32(out, m->min_bitrate_kbps) && put_u32(out, m->max_bitrate_kbps);
+    }
+    return ok;
 }
 
 bool vwp_encode_screen_frame(VwpBuf *out, uint32_t seq, const VwpScreenFrameMsg *m) {
@@ -1346,12 +1350,19 @@ bool vwp_decode_screen_ctrl(const uint8_t *payload, size_t len, VwpScreenCtrlMsg
     if (!out || (!payload && len > 0u)) return false;
     memset(out, 0, sizeof(*out));
     VwpReader r = { .p = payload, .pos = 0, .len = len };
-    return get_u8(&r, &out->op) &&
-           get_u8(&r, &out->target_fps) &&
-           get_u8(&r, &out->quality) &&
-           get_u8(&r, &out->flags) &&
-           get_u16(&r, &out->max_dim) &&
-           get_u64(&r, &out->win_id);
+    if (!get_u8(&r, &out->op) ||
+        !get_u8(&r, &out->target_fps) ||
+        !get_u8(&r, &out->quality) ||
+        !get_u8(&r, &out->flags) ||
+        !get_u16(&r, &out->max_dim) ||
+        !get_u64(&r, &out->win_id)) {
+        return false;
+    }
+    if (r.len - r.pos >= 8u) {
+        (void)get_u32(&r, &out->min_bitrate_kbps);
+        (void)get_u32(&r, &out->max_bitrate_kbps);
+    }
+    return true;
 }
 
 bool vwp_decode_screen_frame(const uint8_t *payload, size_t len, VwpScreenFrameMsg *out) {

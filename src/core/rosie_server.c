@@ -2666,8 +2666,11 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                     cli->screen_initialized = true;
                 }
                 if (sc.op == (uint8_t)VWP_SCTRL_START || sc.op == (uint8_t)VWP_SCTRL_CONFIG) {
-                    rosie_screen_stream_configure(&cli->screen_stream, sc.max_dim, sc.target_fps,
-                                                  sc.quality, (sc.flags & 1u) != 0u || sc.quality == 0u);
+                    bool native_res = (sc.flags & VWP_SCTRL_FLAG_NATIVE_RES) != 0u;
+                    bool auto_q     = (sc.flags & VWP_SCTRL_FLAG_AUTO_QUALITY) != 0u || sc.quality == 0u;
+                    rosie_screen_stream_configure_ext(&cli->screen_stream, sc.max_dim, native_res,
+                                                      sc.target_fps, sc.quality, auto_q,
+                                                      sc.min_bitrate_kbps, sc.max_bitrate_kbps);
                     if (sc.op == (uint8_t)VWP_SCTRL_START) {
                         cli->screen_win_id = sc.win_id;
                         rosie_screen_stream_request_keyframe(&cli->screen_stream);
@@ -2675,9 +2678,12 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                             cli->screen_active = true;
                             atomic_fetch_add(&srv->screen_subs, 1);
                             if (!srv->hooks.transcribe_audio) {
-                                fprintf(stderr, "rosie: live screen stream started (%s, win=%llu, %upx @ %ufps)\n",
+                                fprintf(stderr, "rosie: live screen stream started (%s, win=%llu, %s @ %ufps, %u..%u kbps)\n",
                                         cli->peer_ip, (unsigned long long)sc.win_id,
-                                        (unsigned)sc.max_dim, (unsigned)sc.target_fps);
+                                        native_res ? "native" : (sc.max_dim ? "scaled" : "default"),
+                                        (unsigned)sc.target_fps,
+                                        (unsigned)cli->screen_stream.min_bitrate_kbps,
+                                        (unsigned)cli->screen_stream.max_bitrate_kbps);
                                 fflush(stderr);
                             }
                         }

@@ -113,15 +113,21 @@ static void ff_destroy(RosieVideoEnc *e) {
 }
 
 static int vaapi_cqp_for_bitrate(VwpScreenCodec codec, int32_t bitrate_kbps) {
-    /* Crisp desktop text & smooth 60fps video CQP tuning for AMD VCN / Intel VA-API. */
+    /* Fine-grained 0.5..50 Mbps bitrate-to-CQP curve for crisp native/4K 60-120fps streaming! */
     if (codec == VWP_SCODEC_AV1) {
-        if (bitrate_kbps >= 9000) return 72;
-        if (bitrate_kbps >= 5500) return 86;
-        return 104;
+        if (bitrate_kbps >= 24000) return 48;
+        if (bitrate_kbps >= 16000) return 58;
+        if (bitrate_kbps >= 10000) return 70;
+        if (bitrate_kbps >= 6000)  return 82;
+        if (bitrate_kbps >= 3000)  return 96;
+        return 112;
     }
-    if (bitrate_kbps >= 9000) return 20;
-    if (bitrate_kbps >= 5500) return 23;
-    return 27;
+    if (bitrate_kbps >= 24000) return 15;
+    if (bitrate_kbps >= 16000) return 18;
+    if (bitrate_kbps >= 10000) return 20;
+    if (bitrate_kbps >= 6000)  return 23;
+    if (bitrate_kbps >= 3000)  return 26;
+    return 30;
 }
 
 static bool try_open_encoder(RosieVideoEnc *e,
@@ -302,9 +308,9 @@ static RosieVideoEnc *ff_create(VwpScreenCodec codec,
     width  &= ~1;
     height &= ~1;
     if (fps < 5) fps = 24;
-    if (fps > 60) fps = 60;
+    if (fps > 120) fps = 120;
     if (bitrate_kbps < 500) bitrate_kbps = 3500;
-    if (bitrate_kbps > 25000) bitrate_kbps = 25000;
+    if (bitrate_kbps > 50000) bitrate_kbps = 50000;
 
     size_t n_cand = 0u;
     const EncCandidate *cands = candidates_for(codec, &n_cand);
@@ -487,9 +493,20 @@ static bool ff_encode_rgba(RosieVideoEnc *e,
 static void ff_set_bitrate(RosieVideoEnc *e, int32_t bitrate_kbps) {
     if (!e || !e->ctx) return;
     if (bitrate_kbps < 500) bitrate_kbps = 500;
-    if (bitrate_kbps > 25000) bitrate_kbps = 25000;
+    if (bitrate_kbps > 50000) bitrate_kbps = 50000;
+    int old_qp = vaapi_cqp_for_bitrate(e->codec_id, e->bitrate_kbps);
+    int new_qp = vaapi_cqp_for_bitrate(e->codec_id, bitrate_kbps);
     e->bitrate_kbps = bitrate_kbps;
-    if (!e->use_vaapi) {
+    if (e->use_vaapi) {
+        /* Live CQP update when user drags bitrate slider or adaptive RTT crosses a tier! */
+        if (old_qp != new_qp && e->enc_name[0] != '\0') {
+            char saved_name[32];
+            rosie_strlcpy(saved_name, e->enc_name, sizeof(saved_name));
+            int32_t sw = e->width, sh = e->height, sfps = e->fps;
+            ff_release_codec_only(e);
+            (void)try_open_encoder(e, saved_name, true, sw, sh, sfps, bitrate_kbps);
+        }
+    } else {
         e->ctx->bit_rate    = (int64_t)bitrate_kbps * 1000LL;
         e->ctx->rc_max_rate = (int64_t)bitrate_kbps * 1250LL;
     }

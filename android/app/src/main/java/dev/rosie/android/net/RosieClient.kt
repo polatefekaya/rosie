@@ -544,11 +544,13 @@ class RosieClient(
 
     fun sendScreenCtrl(
         op: Int,
-        targetFps: Int = 24,
-        quality: Int = 72,
-        flags: Int = 1,
-        maxDim: Int = 1280,
+        targetFps: Int = 60,
+        quality: Int = 80,
+        flags: Int = VwpProtocol.SCTRL_FLAG_AUTO_QUALITY,
+        maxDim: Int = 0,
         winId: Long = 0L,
+        minBitrateKbps: Int = 0,
+        maxBitrateKbps: Int = 0,
     ): Boolean {
         val frame = VwpProtocol.encodeScreenCtrl(
             seqGen.incrementAndGet(),
@@ -559,6 +561,8 @@ class RosieClient(
                 flags = flags,
                 maxDim = maxDim,
                 winId = winId,
+                minBitrateKbps = minBitrateKbps,
+                maxBitrateKbps = maxBitrateKbps,
             ),
         )
         return sendRaw(frame)

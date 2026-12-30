@@ -89,14 +89,17 @@ typedef struct {
     int32_t                   video_enc_h;
     VwpScreenCodec            video_enc_codec;
     int32_t                   video_bitrate_kbps;
+    int32_t                   min_bitrate_kbps;
+    int32_t                   max_bitrate_kbps;
     uint64_t                  last_video_hash;
     uint64_t                  last_gpu_seq;
     char                      video_impl[32];
 
-    uint16_t max_dim;        /* target longest edge in px (640..1920) */
-    uint8_t  target_fps;     /* requested ceiling FPS (5..60) */
-    uint8_t  target_quality; /* requested ceiling JPEG quality (35..90) */
+    uint16_t max_dim;        /* target longest edge in px (0 = native up to 3840) */
+    uint8_t  target_fps;     /* requested ceiling FPS (5..120) */
+    uint8_t  target_quality; /* requested ceiling JPEG quality (35..92) */
     uint8_t  active_quality; /* live EWMA-adapted quality */
+    bool     native_res;     /* true -> preserve full source resolution without downscaling */
     bool     auto_quality;
     bool     force_keyframe;
     bool     udp_mode; /* true when streaming over AEAD-UDP: never stall 500ms on a dropped ACK! */
@@ -140,6 +143,16 @@ void rosie_screen_stream_configure(RosieScreenStream *st,
                                    uint8_t            target_fps,
                                    uint8_t            quality,
                                    bool               auto_quality);
+
+/* Fine-grained stream tuning: optional native resolution + explicit [min, max] kbps bitrate bounds. */
+void rosie_screen_stream_configure_ext(RosieScreenStream *st,
+                                       uint16_t           max_dim,
+                                       bool               native_res,
+                                       uint8_t            target_fps,
+                                       uint8_t            quality,
+                                       bool               auto_quality,
+                                       uint32_t           min_bitrate_kbps,
+                                       uint32_t           max_bitrate_kbps);
 
 /* Request immediate keyframe on next encode (e.g. client reconnect / window switch). */
 void rosie_screen_stream_request_keyframe(RosieScreenStream *st);

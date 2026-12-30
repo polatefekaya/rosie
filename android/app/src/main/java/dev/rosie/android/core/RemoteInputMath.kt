@@ -8,6 +8,42 @@ import kotlin.math.roundToInt
  * Pure-Kotlin portable remote-desktop math, stream presets, and agent activity log
  * (ZERO Android imports — translates 1:1 to iOS SwiftUI!).
  */
+enum class StreamResCap(val label: String, val maxDim: Int) {
+    NATIVE("Native", 0),
+    QHD("1440p", 2560),
+    FHD("1080p", 1920),
+    HD("720p", 1280),
+}
+
+/**
+ * Portable fine-grained Live Desktop stream settings (persisted on Android & 1:1 portable to iOS).
+ * Defaults to **Native resolution @ 60 fps, 3–14 Mbps auto-adaptive** so you never lose sharpness!
+ */
+data class LiveStreamConfig(
+    val resCap: StreamResCap = StreamResCap.NATIVE,
+    val targetFps: Int = 60,
+    val autoBitrate: Boolean = true,
+    val minBitrateMbps: Float = 3.0f,
+    val maxBitrateMbps: Float = 14.0f,
+) {
+    fun normalized(): LiveStreamConfig {
+        val fps = targetFps.coerceIn(15, 120)
+        val maxMb = maxBitrateMbps.coerceIn(1.0f, 40.0f)
+        val minMb = if (autoBitrate) minBitrateMbps.coerceIn(0.5f, maxMb) else maxMb
+        return copy(targetFps = fps, minBitrateMbps = minMb, maxBitrateMbps = maxMb)
+    }
+
+    val minBitrateKbps: Int get() = (normalized().minBitrateMbps * 1000f).roundToInt().coerceIn(500, 40000)
+    val maxBitrateKbps: Int get() = (normalized().maxBitrateMbps * 1000f).roundToInt().coerceIn(1000, 40000)
+    val jpegQuality: Int
+        get() = when {
+            maxBitrateMbps >= 18f -> 88
+            maxBitrateMbps >= 10f -> 80
+            maxBitrateMbps >= 5f -> 72
+            else -> 60
+        }
+}
+
 enum class ScreenPreset(
     val label: String,
     val maxDim: Int,
@@ -23,8 +59,8 @@ enum class ScreenPreset(
 /**
  * Portable two-step immersive overlay state machine for full-screen Live Desktop (Option A):
  *  - `HIDDEN`       : 100% pure edge-to-edge desktop; zero chrome, zero accidental taps.
- *  - `TRIGGER_PILL` : Revealed ONLY by a deliberate 3-finger tap; shows top nav bar + floating
- *                     "Controls" button so a single tap expands the full shadowed deck.
+ *  - `TRIGGER_PILL` : Revealed by a deliberate 3-finger tap OR System Back gesture; shows top nav
+ *                     bar + floating "Controls" button so a single tap expands the full shadowed deck.
  *  - `FULL_PANEL`   : Full shadowed scrim overlay displaying all tool rows & shortcut keys cleanly.
  */
 enum class LiveOverlayStage {
@@ -45,6 +81,18 @@ object LiveOverlayMachine {
     }
 
     fun onDismissScrim(): LiveOverlayStage = LiveOverlayStage.HIDDEN
+
+    /**
+     * System Back gesture safety net on full-screen Live Desktop:
+     *  - `HIDDEN` -> reveals `TRIGGER_PILL` (returns `Pair(TRIGGER_PILL, false)` = consume Back)
+     *  - `FULL_PANEL` -> collapses to `HIDDEN` (consume Back)
+     *  - `TRIGGER_PILL` -> allows navigating back out of Desktop Control (`true`)
+     */
+    fun onSystemBack(current: LiveOverlayStage): Pair<LiveOverlayStage, Boolean> = when (current) {
+        LiveOverlayStage.HIDDEN -> LiveOverlayStage.TRIGGER_PILL to false
+        LiveOverlayStage.FULL_PANEL -> LiveOverlayStage.HIDDEN to false
+        LiveOverlayStage.TRIGGER_PILL -> LiveOverlayStage.HIDDEN to true
+    }
 }
 
 enum class ScreenCodecChoice(

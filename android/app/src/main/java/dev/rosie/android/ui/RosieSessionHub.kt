@@ -8,9 +8,12 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import dev.rosie.android.core.AgentStepEntry
+import dev.rosie.android.core.LiveStreamConfig
 import dev.rosie.android.core.RemoteInputMath
+import dev.rosie.android.core.RemotePointerMode
 import dev.rosie.android.core.ScreenCodecChoice
 import dev.rosie.android.core.ScreenPreset
+import dev.rosie.android.core.StreamResCap
 import dev.rosie.android.data.ChatSessionStore
 import dev.rosie.android.data.CompanionSyncParser
 import dev.rosie.android.data.DbStatsSnap
@@ -184,7 +187,11 @@ class RosieSessionHub(context: Context) {
         private set
     var screenPreset: ScreenPreset = ScreenPreset.AUTO
         private set
-    var screenCodecChoice: ScreenCodecChoice = ScreenCodecChoice.AUTO
+    var liveStreamConfig: LiveStreamConfig = loadSavedStreamConfig()
+        private set
+    var screenCodecChoice: ScreenCodecChoice = loadSavedCodecChoice()
+        private set
+    var pointerMode: RemotePointerMode = loadSavedPointerMode()
         private set
     var negotiatedScreenCodec: Int = VwpProtocol.SCODEC_JPEG
         private set
@@ -1326,6 +1333,54 @@ class RosieSessionHub(context: Context) {
         )
     }
 
+    private fun streamPrefs() = appContext.getSharedPreferences("rosie_stream_prefs", Context.MODE_PRIVATE)
+
+    private fun loadSavedStreamConfig(): LiveStreamConfig {
+        val p = streamPrefs()
+        val resName = p.getString("res_cap", StreamResCap.NATIVE.name)
+        val resCap = StreamResCap.entries.firstOrNull { it.name == resName } ?: StreamResCap.NATIVE
+        val fps = p.getInt("target_fps", 60).coerceIn(15, 120)
+        val autoBr = p.getBoolean("auto_bitrate", true)
+        val minMb = p.getFloat("min_mbps", 3.0f)
+        val maxMb = p.getFloat("max_mbps", 14.0f)
+        return LiveStreamConfig(resCap, fps, autoBr, minMb, maxMb).normalized()
+    }
+
+    private fun loadSavedCodecChoice(): ScreenCodecChoice {
+        val name = streamPrefs().getString("codec_choice", ScreenCodecChoice.AUTO.name)
+        return ScreenCodecChoice.entries.firstOrNull { it.name == name } ?: ScreenCodecChoice.AUTO
+    }
+
+    private fun loadSavedPointerMode(): RemotePointerMode {
+        val name = streamPrefs().getString("pointer_mode", RemotePointerMode.TRACKPAD.name)
+        return RemotePointerMode.entries.firstOrNull { it.name == name } ?: RemotePointerMode.TRACKPAD
+    }
+
+    private fun saveStreamSettings(cfg: LiveStreamConfig, codec: ScreenCodecChoice) {
+        val norm = cfg.normalized()
+        streamPrefs().edit()
+            .putString("res_cap", norm.resCap.name)
+            .putInt("target_fps", norm.targetFps)
+            .putBoolean("auto_bitrate", norm.autoBitrate)
+            .putFloat("min_mbps", norm.minBitrateMbps)
+            .putFloat("max_mbps", norm.maxBitrateMbps)
+            .putString("codec_choice", codec.name)
+            .apply()
+    }
+
+    fun setPointerMode(mode: RemotePointerMode) {
+        pointerMode = mode
+        streamPrefs().edit().putString("pointer_mode", mode.name).apply()
+        for (o in observers) o.onScreenStreamChanged()
+    }
+
+    private fun streamCtrlFlags(sc: LiveStreamConfig): Int {
+        var f = 0
+        if (sc.autoBitrate) f = f or VwpProtocol.SCTRL_FLAG_AUTO_QUALITY
+        if (sc.resCap == StreamResCap.NATIVE) f = f or VwpProtocol.SCTRL_FLAG_NATIVE_RES
+        return f
+    }
+
     fun startScreenStream(preset: ScreenPreset = screenPreset, winId: Long = activeScreenWinId): Boolean {
         screenPreset = preset
         activeScreenWinId = winId
@@ -1340,15 +1395,18 @@ class RosieSessionHub(context: Context) {
         screenCompositor.setActive(true)
         hwVideoDecoder.setActive(true)
         isScreenStreaming = true
+        val sc = liveStreamConfig.normalized()
         // Negotiate hardware codec (AV1/HEVC/H.264/JPEG) + AEAD-UDP + Audio BEFORE starting stream!
         sendMediaSetupLocked()
         val ok = client.sendScreenCtrl(
             op = VwpProtocol.SCTRL_START,
-            targetFps = preset.targetFps,
-            quality = preset.quality,
-            flags = if (preset.autoQuality) VwpProtocol.SCTRL_FLAG_AUTO_QUALITY else 0,
-            maxDim = preset.maxDim,
+            targetFps = sc.targetFps,
+            quality = sc.jpegQuality,
+            flags = streamCtrlFlags(sc),
+            maxDim = sc.resCap.maxDim,
             winId = winId,
+            minBitrateKbps = sc.minBitrateKbps,
+            maxBitrateKbps = sc.maxBitrateKbps,
         )
         if (ok) {
             client.sendScreenCtrl(op = VwpProtocol.SCTRL_LIST_WINDOWS)
@@ -1378,9 +1436,29 @@ class RosieSessionHub(context: Context) {
     }
 
     fun setScreenCodecChoice(choice: ScreenCodecChoice) {
-        screenCodecChoice = choice
+        updateLiveStreamConfig(liveStreamConfig, choice)
+    }
+
+    fun updateLiveStreamConfig(nextCfg: LiveStreamConfig, nextCodec: ScreenCodecChoice = screenCodecChoice) {
+        val norm = nextCfg.normalized()
+        val codecChanged = nextCodec != screenCodecChoice
+        liveStreamConfig = norm
+        screenCodecChoice = nextCodec
+        saveStreamSettings(norm, nextCodec)
         if (connected && isScreenStreaming) {
-            sendMediaSetupLocked()
+            if (codecChanged) {
+                sendMediaSetupLocked()
+            }
+            client.sendScreenCtrl(
+                op = VwpProtocol.SCTRL_CONFIG,
+                targetFps = norm.targetFps,
+                quality = norm.jpegQuality,
+                flags = streamCtrlFlags(norm),
+                maxDim = norm.resCap.maxDim,
+                winId = activeScreenWinId,
+                minBitrateKbps = norm.minBitrateKbps,
+                maxBitrateKbps = norm.maxBitrateKbps,
+            )
             client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
         }
         for (o in observers) o.onScreenStreamChanged()
@@ -1427,18 +1505,12 @@ class RosieSessionHub(context: Context) {
 
     fun updateScreenPreset(preset: ScreenPreset) {
         screenPreset = preset
-        if (connected && isScreenStreaming) {
-            client.sendScreenCtrl(
-                op = VwpProtocol.SCTRL_CONFIG,
-                targetFps = preset.targetFps,
-                quality = preset.quality,
-                flags = if (preset.autoQuality) 1 else 0,
-                maxDim = preset.maxDim,
-                winId = activeScreenWinId,
-            )
-            client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
+        val nextCfg = when (preset) {
+            ScreenPreset.AUTO -> LiveStreamConfig(StreamResCap.NATIVE, 60, true, 3.0f, 14.0f)
+            ScreenPreset.ULTRA_LOW -> LiveStreamConfig(StreamResCap.HD, 60, true, 1.5f, 5.0f)
+            ScreenPreset.SHARP -> LiveStreamConfig(StreamResCap.NATIVE, 60, false, 18.0f, 24.0f)
         }
-        for (o in observers) o.onScreenStreamChanged()
+        updateLiveStreamConfig(nextCfg, screenCodecChoice)
     }
 
     fun selectScreenWindow(winId: Long) {
