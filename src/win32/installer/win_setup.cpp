@@ -176,6 +176,7 @@ enum HitId {
     HIT_PREV,
     HIT_NEXT,
     HIT_INSTALL,
+    HIT_REPLAY_DEMO,
     HIT_COPY_LINK,
     HIT_COPY_SECRET,
     HIT_COPY_HOSTKEY,
@@ -204,6 +205,7 @@ struct SetupApp {
     IDWriteTextFormat        *fmt_label;
     IDWriteTextFormat        *fmt_body;
     IDWriteTextFormat        *fmt_small;
+    IDWriteTextFormat        *fmt_nav_active;
     IDWriteTextFormat        *fmt_caption;
     IDWriteTextFormat        *fmt_mono;
 
@@ -1033,7 +1035,7 @@ static void launch_mascot_parabola_to(SetupApp *a, double tx, double ty, double 
 
 static void transition_to_page(SetupApp *a, SetupPage next) {
     if (a->page == next) return;
-    double dir = ((int)next > (int)a->page) ? 18.0 : -18.0;
+    double dir = ((int)next > (int)a->page) ? 10.0 : -10.0;
     a->page = next;
     rosie_spring_reset(&a->sp_page_alpha, 0.0);
     rosie_spring_reset(&a->sp_page_x, dir);
@@ -1375,14 +1377,14 @@ static ID2D1Bitmap *sdf_get_bitmap(SetupApp *a, int w_px, int h_px, int rad_px, 
     float by = fmaxf(0.0f, hh - rad - 0.5f);
 
     float br = 0.0f, bg = 0.0f, bb = 0.0f;
-    bool has_sheen = false, has_underglow = false, has_left_glow = false, strong_glow = false, is_bar_grad = false;
+    bool has_sheen = false, has_underglow = false, is_nav_glow_only = false, strong_glow = false, is_bar_grad = false;
 
     switch (style) {
     case SDF_GLASS:       rgb_from_hex(COL_PILL, &br, &bg, &bb);       has_sheen = true; break;
     case SDF_GLASS_HOV:   rgb_from_hex(COL_PILL_HOV, &br, &bg, &bb);   has_sheen = true; break;
     case SDF_PRIMARY:     rgb_from_hex(COL_PRIMARY_BG, &br, &bg, &bb); has_sheen = true; has_underglow = true; break;
     case SDF_PRIMARY_HOV: rgb_from_hex(COL_PRIMARY_HV, &br, &bg, &bb); has_sheen = true; has_underglow = true; strong_glow = true; break;
-    case SDF_NAV_ACTIVE:  rgb_from_hex(0x161922u, &br, &bg, &bb);      has_sheen = true; has_left_glow = true; break;
+    case SDF_NAV_ACTIVE:  is_nav_glow_only = true; break;
     case SDF_TRACK:       rgb_from_hex(COL_TRACK, &br, &bg, &bb);      has_sheen = true; break;
     case SDF_GROUP:       rgb_from_hex(COL_SURFACE, &br, &bg, &bb);    has_sheen = true; break;
     case SDF_ROSE_BAR:    rgb_from_hex(COL_ROSE, &br, &bg, &bb);       is_bar_grad = true; break;
@@ -1402,6 +1404,33 @@ static ID2D1Bitmap *sdf_get_bitmap(SetupApp *a, int w_px, int h_px, int rad_px, 
         for (int x = 0; x < w_px; x++) {
             float px = ((float)x + 0.5f) - hw;
             float u  = ((float)x + 0.5f) / (float)w_px;
+
+            if (is_nav_glow_only) {
+                /* Boxless pure left-middle Wild-Rose ambient glow + delicate 2px vertical accent (ZERO card/box!) */
+                float gx = (u - 0.04f) / 0.42f;
+                float gy = (v - 0.50f) / 0.50f;
+                float gd = sqrtf(gx * gx + gy * gy);
+                float a_g = (gd < 1.0f) ? (0.19f * (1.0f - gd) * (1.0f - gd)) : 0.0f;
+
+                /* Soft vertical 2px left-middle accent bar fading smoothly top & bottom */
+                float a_bar = 0.0f;
+                if (x <= 2 && v > 0.20f && v < 0.80f) {
+                    float rv = 1.0f - fabsf((v - 0.50f) / 0.30f);
+                    float rx_cov = (x < 2) ? 1.0f : 0.35f;
+                    a_bar = 0.88f * rv * rv * rx_cov;
+                }
+
+                float a_tot = fminf(1.0f, a_g + a_bar);
+                float cr = r_rose + (r_blush - r_rose) * (a_bar / (a_tot + 1e-4f));
+                float cg = g_rose + (g_blush - g_rose) * (a_bar / (a_tot + 1e-4f));
+                float cb = b_rose + (b_blush - b_rose) * (a_bar / (a_tot + 1e-4f));
+                uint8_t *dst = buf + ((size_t)y * (size_t)w_px + (size_t)x) * 4u;
+                dst[0] = (uint8_t)lrint(clamp01(cb * a_tot) * 255.0);
+                dst[1] = (uint8_t)lrint(clamp01(cg * a_tot) * 255.0);
+                dst[2] = (uint8_t)lrint(clamp01(cr * a_tot) * 255.0);
+                dst[3] = (uint8_t)lrint(clamp01(a_tot) * 255.0);
+                continue;
+            }
 
             /* Exact rounded-box SDF (smooth 1px analytical anti-aliasing on EVERY edge & corner!) */
             float qx = fabsf(px) - bx;
@@ -1427,27 +1456,6 @@ static ID2D1Bitmap *sdf_get_bitmap(SetupApp *a, int w_px, int h_px, int rad_px, 
                 cr += (1.0f - cr) * sh;
                 cg += (1.0f - cg) * sh;
                 cb += (1.0f - cb) * sh;
-            }
-            if (has_left_glow) {
-                /* Quiet, understated left-middle Wild-Rose glow for active sidebar step (breaks bottom-glow repetition!) */
-                float gx = u / 0.34f;
-                float gy = (v - 0.50f) / 0.54f;
-                float gd = sqrtf(gx * gx + gy * gy);
-                if (gd < 1.0f) {
-                    float fall = 1.0f - gd;
-                    float ga = 0.22f * fall * fall;
-                    cr = cr + (r_rose - cr) * ga;
-                    cg = cg + (g_rose - cg) * ga;
-                    cb = cb + (b_rose - cb) * ga;
-                }
-                /* Subtle vertical fading left-middle edge accent (2px wide, fades smoothly top & bottom) */
-                if (x < 2 && v > 0.16f && v < 0.84f) {
-                    float rim_v = 1.0f - fabsf((v - 0.50f) / 0.34f);
-                    float ra = 0.58f * rim_v * rim_v;
-                    cr = cr + (r_blush - cr) * ra;
-                    cg = cg + (g_blush - cg) * ra;
-                    cb = cb + (b_blush - cb) * ra;
-                }
             }
             if (has_underglow) {
                 /* Exact `.rosie-btn-primary::before`: clipped bottom radial rose glow at (50%, 112%) */
@@ -1657,14 +1665,15 @@ static bool d2d_init(SetupApp *a) {
     }
 
     pick_best_font_family(a->dw_fac, a->font_family);
-    a->fmt_brand   = make_fmt(a->dw_fac, a->font_family, 22.0f, DWRITE_FONT_WEIGHT_LIGHT,   DWRITE_TEXT_ALIGNMENT_CENTER,  false);
-    a->fmt_title   = make_fmt(a->dw_fac, a->font_family, 20.0f, DWRITE_FONT_WEIGHT_LIGHT,   DWRITE_TEXT_ALIGNMENT_LEADING, false);
-    a->fmt_label   = make_fmt(a->dw_fac, a->font_family, 13.0f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, false);
-    a->fmt_body    = make_fmt(a->dw_fac, a->font_family, 12.5f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-    a->fmt_small   = make_fmt(a->dw_fac, a->font_family, 12.0f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, false);
-    a->fmt_caption = make_fmt(a->dw_fac, a->font_family, 11.0f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, false);
-    a->fmt_mono    = make_fmt(a->dw_fac, L"Consolas",    11.5f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, false);
-    return a->fmt_brand && a->fmt_title && a->fmt_label && a->fmt_body && a->fmt_small && a->fmt_caption && a->fmt_mono;
+    a->fmt_brand      = make_fmt(a->dw_fac, a->font_family, 22.0f, DWRITE_FONT_WEIGHT_LIGHT,     DWRITE_TEXT_ALIGNMENT_CENTER,  false);
+    a->fmt_title      = make_fmt(a->dw_fac, a->font_family, 20.0f, DWRITE_FONT_WEIGHT_LIGHT,     DWRITE_TEXT_ALIGNMENT_LEADING, false);
+    a->fmt_label      = make_fmt(a->dw_fac, a->font_family, 13.0f, DWRITE_FONT_WEIGHT_REGULAR,   DWRITE_TEXT_ALIGNMENT_LEADING, false);
+    a->fmt_body       = make_fmt(a->dw_fac, a->font_family, 12.5f, DWRITE_FONT_WEIGHT_REGULAR,   DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    a->fmt_small      = make_fmt(a->dw_fac, a->font_family, 12.0f, DWRITE_FONT_WEIGHT_REGULAR,   DWRITE_TEXT_ALIGNMENT_LEADING, false);
+    a->fmt_nav_active = make_fmt(a->dw_fac, a->font_family, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+    a->fmt_caption    = make_fmt(a->dw_fac, a->font_family, 11.0f, DWRITE_FONT_WEIGHT_REGULAR,   DWRITE_TEXT_ALIGNMENT_LEADING, false);
+    a->fmt_mono       = make_fmt(a->dw_fac, L"Consolas",    11.5f, DWRITE_FONT_WEIGHT_REGULAR,   DWRITE_TEXT_ALIGNMENT_LEADING, false);
+    return a->fmt_brand && a->fmt_title && a->fmt_label && a->fmt_body && a->fmt_small && a->fmt_nav_active && a->fmt_caption && a->fmt_mono;
 }
 
 static D2D1_COLOR_F hex_col(uint32_t hex, float alpha = 1.0f) {
@@ -2323,8 +2332,11 @@ static void render_setup(SetupApp *a) {
     }
 
     if (a->demo_mode) {
-        draw_text(a, "Preview mode", snap_rect(a, 18.0f, 16.0f, 140.0f, 34.0f),
-                  a->fmt_caption, hex_col(COL_SUBTLE, 0.85f));
+        D2D1_RECT_F rep_rc = snap_rect(a, 16.0f, 14.0f, 152.0f, 34.0f);
+        if (a->page != PAGE_INSTALLING) add_hit(a, rep_rc, HIT_REPLAY_DEMO);
+        draw_text(a, a->hover_id == HIT_REPLAY_DEMO ? "Preview · Replay" : "Preview mode",
+                  rep_rc, a->fmt_caption,
+                  hex_col(a->hover_id == HIT_REPLAY_DEMO ? COL_BLUSH : COL_SUBTLE, 0.88f));
     }
 
     const float ui_rev   = (float)clamp01(a->sp_ui_reveal.value);
@@ -2364,19 +2376,20 @@ static void render_setup(SetupApp *a) {
             float nav_y0   = 254.0f + ui_y;
             float nav_step = 36.0f;
 
-            /* Gliding active step with subtle left-middle glow & vertical left rim (not bottom-glow!) */
+            /* Boxless gliding left-middle glow + active highlight typography (ZERO card/box around steps!) */
             float ay = nav_y0 + (float)a->sp_nav.value * nav_step;
-            draw_sdf_rrect(a, snap_rect(a, 24.0f, ay, LEFT_COL_W - 24.0f, ay + 32.0f), 10.0f, SDF_NAV_ACTIVE, setup_a);
+            draw_sdf_rrect(a, snap_rect(a, 28.0f, ay, LEFT_COL_W - 28.0f, ay + 32.0f), 0.0f, SDF_NAV_ACTIVE, setup_a);
 
             for (int i = 0; i < 4; i++) {
                 float sy = nav_y0 + i * nav_step;
-                D2D1_RECT_F srect = snap_rect(a, 24.0f, sy, LEFT_COL_W - 24.0f, sy + 32.0f);
+                D2D1_RECT_F srect = snap_rect(a, 28.0f, sy, LEFT_COL_W - 28.0f, sy + 32.0f);
                 if (setup_a > 0.4f) add_hit(a, srect, HIT_NAV_0 + i);
                 bool act = ((int)a->page == i);
                 bool hov = (a->hover_id == HIT_NAV_0 + i);
-                if (!act && hov) draw_sdf_rrect(a, srect, 10.0f, SDF_GLASS_HOV, setup_a * 0.45f);
-                draw_text(a, kSteps[i], snap_rect(a, 42.0f, sy, LEFT_COL_W - 30.0f, sy + 32.0f),
-                          a->fmt_small, act ? hex_col(COL_INK_STRONG, setup_a) : hex_col(COL_MUTED, setup_a));
+                draw_text(a, kSteps[i], snap_rect(a, 44.0f, sy, LEFT_COL_W - 28.0f, sy + 32.0f),
+                          act ? a->fmt_nav_active : a->fmt_small,
+                          act ? hex_col(COL_INK_STRONG, setup_a)
+                              : (hov ? hex_col(COL_INK, setup_a) : hex_col(COL_SUBTLE, setup_a)));
             }
         }
 
@@ -2625,9 +2638,12 @@ static void render_setup(SetupApp *a) {
 
             if (!a->install_ok) {
                 draw_button(a, snap_rect(a, rx, WIN_DIP_H - 64.0f, rx + 106.0f, WIN_DIP_H - 28.0f), "Previous", HIT_PREV, false, pa);
+            } else if (a->demo_mode) {
+                draw_button(a, snap_rect(a, rx, WIN_DIP_H - 64.0f, rx + 132.0f, WIN_DIP_H - 28.0f), "Replay demo", HIT_REPLAY_DEMO, false, pa);
             }
             draw_button(a, snap_rect(a, rx + rw - 148.0f, WIN_DIP_H - 64.0f, rx + rw, WIN_DIP_H - 28.0f),
-                        a->install_ok ? "Launch Rosie" : "Close", a->install_ok ? HIT_LAUNCH : HIT_CLOSE, true, pa);
+                        a->demo_mode ? "Close" : (a->install_ok ? "Launch Rosie" : "Close"),
+                        a->demo_mode ? HIT_CLOSE : (a->install_ok ? HIT_LAUNCH : HIT_CLOSE), true, pa);
         } else if (a->page == PAGE_UNINSTALL) {
             float y = 185.0f + ui_y;
             draw_text(a, "Remove Rosie from this PC?", snap_rect(a, rx, y, rx + rw, y + 32.0f),
@@ -2867,6 +2883,27 @@ static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             transition_to_page(&g_s, PAGE_INSTALLING);
             g_s.worker = CreateThread(NULL, 0, install_worker_thread, &g_s, 0, NULL);
             break;
+        case HIT_REPLAY_DEMO:
+            if (g_s.demo_mode && g_s.page != PAGE_INSTALLING) {
+                if (g_s.worker) {
+                    WaitForSingleObject(g_s.worker, 2000);
+                    CloseHandle(g_s.worker);
+                    g_s.worker = NULL;
+                }
+                g_s.page = PAGE_OVERVIEW;
+                g_s.install_ok = false;
+                InterlockedExchange(&g_s.progress_pct, 0);
+                InterlockedExchange(&g_s.install_step, 0);
+                rosie_spring_reset(&g_s.sp_ui_reveal, 0.0);
+                rosie_spring_reset(&g_s.sp_ui_y, 10.0);
+                rosie_spring_reset(&g_s.sp_install_fade, 0.0);
+                rosie_spring_reset(&g_s.sp_nav, 0.0);
+                rosie_spring_reset(&g_s.sp_page_alpha, 1.0);
+                rosie_spring_reset(&g_s.sp_page_x, 0.0);
+                rosie_spring_reset(&g_s.sp_progress, 0.0);
+                init_opening_flight(&g_s);
+            }
+            break;
         case HIT_COPY_LINK:
             show_toast(&g_s, setup_copy_utf8(hwnd, g_s.pair_uri) ? "Copied link" : "Clipboard busy");
             break;
@@ -2961,24 +2998,24 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
         return ok ? 0 : 2;
     }
 
-    /* Critically damped UI springs + `TravelingMascot.tsx` opening 3D bowl physics */
+    /* Snappy, critically-damped UI springs (~135-185ms crisp feel; Rosie mascot physics unchanged!) */
     g_s.lang_idx = 0;
-    rosie_spring_init(&g_s.sp_ui_reveal,    0.0,                                 140.0, 24.0);
-    rosie_spring_init(&g_s.sp_ui_y,         12.0,                                140.0, 24.0);
-    rosie_spring_init(&g_s.sp_install_fade, 0.0,                                 150.0, 25.0);
-    rosie_spring_init(&g_s.sp_nav,          0.0,                                 210.0, 29.0);
-    rosie_spring_init(&g_s.sp_preset,       (double)g_s.plan.preset,             210.0, 29.0);
-    rosie_spring_init(&g_s.sp_lang,         0.0,                                 210.0, 29.0);
-    rosie_spring_init(&g_s.sp_dict,         (double)dict_to_idx(g_s.plan.model), 210.0, 29.0);
-    rosie_spring_init(&g_s.sp_tts,          (double)g_s.plan.tts,                210.0, 29.0);
-    rosie_spring_init(&g_s.sp_chat,         (double)g_s.plan.chat_model,         210.0, 29.0);
-    rosie_spring_init(&g_s.sp_vis,          (double)g_s.plan.vision_model,       210.0, 29.0);
-    rosie_spring_init(&g_s.sp_page_alpha,   1.0,                                 180.0, 27.0);
-    rosie_spring_init(&g_s.sp_page_x,       0.0,                                 180.0, 27.0);
-    rosie_spring_init(&g_s.sp_vram_ratio,   target_vram_ratio(&g_s),             140.0, 24.0);
-    rosie_spring_init(&g_s.sp_progress,     0.0,                                 120.0, 22.0);
+    rosie_spring_init(&g_s.sp_ui_reveal,    0.0,                                 420.0, 41.0);
+    rosie_spring_init(&g_s.sp_ui_y,         10.0,                                420.0, 41.0);
+    rosie_spring_init(&g_s.sp_install_fade, 0.0,                                 420.0, 41.0);
+    rosie_spring_init(&g_s.sp_nav,          0.0,                                 620.0, 50.0);
+    rosie_spring_init(&g_s.sp_preset,       (double)g_s.plan.preset,             620.0, 50.0);
+    rosie_spring_init(&g_s.sp_lang,         0.0,                                 620.0, 50.0);
+    rosie_spring_init(&g_s.sp_dict,         (double)dict_to_idx(g_s.plan.model), 620.0, 50.0);
+    rosie_spring_init(&g_s.sp_tts,          (double)g_s.plan.tts,                620.0, 50.0);
+    rosie_spring_init(&g_s.sp_chat,         (double)g_s.plan.chat_model,         620.0, 50.0);
+    rosie_spring_init(&g_s.sp_vis,          (double)g_s.plan.vision_model,       620.0, 50.0);
+    rosie_spring_init(&g_s.sp_page_alpha,   1.0,                                 560.0, 47.5);
+    rosie_spring_init(&g_s.sp_page_x,       0.0,                                 560.0, 47.5);
+    rosie_spring_init(&g_s.sp_vram_ratio,   target_vram_ratio(&g_s),             380.0, 39.0);
+    rosie_spring_init(&g_s.sp_progress,     0.0,                                 340.0, 37.0);
     for (int i = 0; i < 8; i++) {
-        rosie_spring_init(&g_s.sp_tog[i], get_toggle_state(&g_s, i) ? 1.0 : 0.0, 240.0, 31.0);
+        rosie_spring_init(&g_s.sp_tog[i], get_toggle_state(&g_s, i) ? 1.0 : 0.0, 680.0, 52.0);
     }
     init_opening_flight(&g_s);
     g_s.mouse_x_dip = LEFT_COL_W * 0.5f;
@@ -3082,12 +3119,13 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
         WaitForSingleObject(g_s.worker, 5000);
         CloseHandle(g_s.worker);
     }
-    if (g_s.fmt_brand)    g_s.fmt_brand->Release();
-    if (g_s.fmt_title)    g_s.fmt_title->Release();
-    if (g_s.fmt_label)    g_s.fmt_label->Release();
-    if (g_s.fmt_body)     g_s.fmt_body->Release();
-    if (g_s.fmt_small)    g_s.fmt_small->Release();
-    if (g_s.fmt_caption)  g_s.fmt_caption->Release();
+    if (g_s.fmt_brand)      g_s.fmt_brand->Release();
+    if (g_s.fmt_title)      g_s.fmt_title->Release();
+    if (g_s.fmt_label)      g_s.fmt_label->Release();
+    if (g_s.fmt_body)       g_s.fmt_body->Release();
+    if (g_s.fmt_small)      g_s.fmt_small->Release();
+    if (g_s.fmt_nav_active) g_s.fmt_nav_active->Release();
+    if (g_s.fmt_caption)    g_s.fmt_caption->Release();
     if (g_s.fmt_mono)     g_s.fmt_mono->Release();
     if (g_s.dw_fac)       g_s.dw_fac->Release();
     if (g_s.d2d_fac)      g_s.d2d_fac->Release();
