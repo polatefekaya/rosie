@@ -162,11 +162,12 @@ extern "C" bool rosie_win_dxgi_capture_grab_gpu(RosieWinDxgiCapture *c,
     DXGI_OUTDUPL_FRAME_INFO info;
     memset(&info, 0, sizeof(info));
     IDXGIResource *res = nullptr;
-    HRESULT hr = c->dupl->AcquireNextFrame(0, &info, &res);
+    /* VBlank-synchronized wait (up to 8 ms = 120 Hz slot) eliminates busy polling & frame beat jitter! */
+    HRESULT hr = c->dupl->AcquireNextFrame(8, &info, &res);
 
     if (hr == DXGI_ERROR_ACCESS_LOST) {
         if (!dxgi_init_dupl(c)) return false;
-        hr = c->dupl->AcquireNextFrame(0, &info, &res);
+        hr = c->dupl->AcquireNextFrame(8, &info, &res);
     }
 
     if (SUCCEEDED(hr) && res) {

@@ -1184,4 +1184,82 @@ class RosieScreenStreamTest {
         assertEquals(listOf(10), losses)
         assertEquals(0, nackCount)
     }
+
+    @Test
+    fun `Slice 3 FramePacerCore 120Hz jitter torture, DisplayMode selector, CursorShape wire & MultiSlice flags`() {
+        // 1. Display mode selector: MUST prefer native resolution 120 Hz over 60 Hz & lower-res 144 Hz!
+        val modes = listOf(
+            DisplayModeCandidate(modeId = 1, width = 2560, height = 1600, refreshRate = 60f),
+            DisplayModeCandidate(modeId = 2, width = 2560, height = 1600, refreshRate = 120f),
+            DisplayModeCandidate(modeId = 3, width = 1920, height = 1200, refreshRate = 144f),
+            DisplayModeCandidate(modeId = 4, width = 2560, height = 1600, refreshRate = 90f),
+        )
+        assertEquals(2, FramePacerCore.selectBestDisplayModeId(modes, 2560, 1600, 120f))
+        assertEquals(4, FramePacerCore.selectBestDisplayModeId(modes, 2560, 1600, 90f))
+        assertEquals(1, FramePacerCore.selectBestDisplayModeId(modes, 2560, 1600, 60f))
+        assertEquals(-1, FramePacerCore.selectBestDisplayModeId(emptyList(), 2560, 1600, 120f))
+
+        // 2. FramePacerCore: ULTRA_LOW has 0 ns delay; SMOOTH_VSYNC survives 500-frame jitter burst
+        //    with strict monotonic spacing, zero double-presentations, and <= 2*VSync latency cap!
+        val pacer = FramePacerCore(120f)
+        pacer.setDisplayRefreshHz(Float.NaN) // hostile NaN ignored
+        pacer.setDisplayRefreshHz(-50f)      // hostile negative ignored
+        assertEquals(120f, pacer.refreshHz, 0.01f)
+        val periodNs = pacer.vsyncPeriodNs
+        assertTrue(periodNs in 8_300_000L..8_360_000L)
+
+        var nowNs = 10_000_000_000L
+        assertEquals(nowNs, pacer.computeReleaseTimestampNs(nowNs, FramePacingMode.ULTRA_LOW))
+
+        pacer.reset()
+        pacer.onVsync(nowNs)
+        var prevTs = 0L
+        var rng = 0x52051E33L
+        for (i in 0 until 500) {
+            rng = (rng * 1103515245L + 12345L) and 0x7FFFFFFFL
+            // Adversarial Wi-Fi jitter: bursts arriving 1 ms..15 ms apart!
+            val stepMs = 1L + (rng % 15L)
+            nowNs += stepMs * 1_000_000L
+            val ts = pacer.computeReleaseTimestampNs(nowNs, FramePacingMode.SMOOTH_VSYNC)
+            assertTrue("Presentation timestamp must never be in the past", ts >= nowNs)
+            assertTrue("Latency cap must never exceed 2 VSync periods", ts <= nowNs + periodNs * 2L)
+            assertTrue("Presentation timestamps must remain monotonic", ts >= prevTs)
+            prevTs = ts
+        }
+        assertEquals(500L, pacer.pacedFrames)
+
+        // 3. CursorShapeMsg binary wire round-trip (matches C17 rosie_cursor_plane byte-for-byte!)
+        val rgba = ByteArray(16 * 16 * 4) { idx -> ((idx * 19 + 5) and 0xFF).toByte() }
+        val cur = VwpProtocol.CursorShapeMsg(
+            hash = 0x1122334455667788L,
+            width = 16,
+            height = 16,
+            hotX = 4,
+            hotY = 7,
+            visible = true,
+            rgba = rgba,
+        )
+        val cwire = VwpProtocol.encodeCursorShape(42, cur)!!
+        assertEquals(VwpProtocol.HDR_SIZE + 18 + 16 * 16 * 4, cwire.size)
+        val cdec = VwpProtocol.decodeCursorShape(cwire)!!
+        assertEquals(cur.hash, cdec.hash)
+        assertEquals(16, cdec.width)
+        assertEquals(16, cdec.height)
+        assertEquals(4, cdec.hotX)
+        assertEquals(7, cdec.hotY)
+        assertTrue(cdec.visible)
+        assertTrue(rgba.contentEquals(cdec.rgba))
+
+        // Hostile oversized (>64x64) and truncated cursor frames MUST fail closed
+        assertNull(VwpProtocol.encodeCursorShape(1, cur.copy(width = 65, height = 65, rgba = ByteArray(65 * 65 * 4))))
+        assertNull(VwpProtocol.decodeCursorShape(cwire.copyOf(cwire.size - 1)))
+
+        // 4. Multi-Slice & 4:4:4 flags bit parity with C17 + LiveStreamConfig defaults
+        assertEquals(1 shl 6, VwpProtocol.SCTRL_FLAG_MULTI_SLICE)
+        assertEquals(1 shl 7, VwpProtocol.SCTRL_FLAG_CHROMA_444)
+        val defCfg = LiveStreamConfig()
+        assertTrue(defCfg.multiSliceEncode)
+        assertFalse(defCfg.chroma444)
+        assertEquals(FramePacingMode.ULTRA_LOW, defCfg.framePacingMode)
+    }
 }

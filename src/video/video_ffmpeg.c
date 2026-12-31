@@ -39,6 +39,8 @@ struct RosieVideoEnc {
     VwpScreenCodec     codec_id;
     bool               use_vaapi;
     bool               use_10bit;
+    bool               use_multi_slice;
+    bool               use_chroma_444;
     uint8_t            net_profile;
     char               enc_name[32];
     int32_t            width;
@@ -245,6 +247,10 @@ static bool try_open_encoder(RosieVideoEnc *e,
         ctx->bit_rate       = br_bps;
         ctx->rc_max_rate    = max_bps;
         ctx->rc_buffer_size = (int)vbv_bits;
+        if (e->use_multi_slice) {
+            ctx->slices = 4;
+            (void)av_opt_set_int(ctx->priv_data, "slices", 4, 0);
+        }
         (void)av_opt_set(ctx->priv_data, "rc_mode", "VBR", 0);
         (void)av_opt_set_int(ctx->priv_data, "max_frame_size", max_frame_b, 0);
         (void)av_opt_set_int(ctx->priv_data, "idr_interval", 0, 0);
@@ -261,13 +267,23 @@ static bool try_open_encoder(RosieVideoEnc *e,
             (void)av_opt_set(ctx->priv_data, "profile", "main", 0);
         }
     } else if (strcmp(enc_name, "libx264") == 0) {
-        ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+        ctx->pix_fmt = e->use_chroma_444 ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_YUV420P;
+        if (e->use_multi_slice) {
+            ctx->slices = 4;
+            (void)av_opt_set_int(ctx->priv_data, "slices", 4, 0);
+        }
         (void)av_opt_set(ctx->priv_data, "preset", "ultrafast", 0);
         (void)av_opt_set(ctx->priv_data, "tune", "zerolatency", 0);
-        (void)av_opt_set(ctx->priv_data, "x264-params", "repeat-headers=1:annexb=1:bframes=0", 0);
+        (void)av_opt_set(ctx->priv_data, "x264-params",
+                         e->use_multi_slice ? "repeat-headers=1:annexb=1:bframes=0:slices=4"
+                                            : "repeat-headers=1:annexb=1:bframes=0", 0);
     } else {
         /* NVENC / QSV / AMF */
-        ctx->pix_fmt = AV_PIX_FMT_NV12;
+        ctx->pix_fmt = e->use_chroma_444 ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_NV12;
+        if (e->use_multi_slice) {
+            ctx->slices = 4;
+            (void)av_opt_set_int(ctx->priv_data, "slices", 4, 0);
+        }
         (void)av_opt_set(ctx->priv_data, "preset", "p1", 0);
         (void)av_opt_set(ctx->priv_data, "tune", "ull", 0);
         (void)av_opt_set(ctx->priv_data, "zerolatency", "1", 0);
@@ -313,7 +329,8 @@ static bool try_open_encoder(RosieVideoEnc *e,
 
     sw->format = is_vaapi
                ? (e->use_10bit ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12)
-               : ((ctx->pix_fmt == AV_PIX_FMT_NV12) ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P);
+               : ((ctx->pix_fmt == AV_PIX_FMT_YUV444P) ? AV_PIX_FMT_YUV444P :
+                  ((ctx->pix_fmt == AV_PIX_FMT_NV12)   ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P));
     sw->width  = width;
     sw->height = height;
     if (av_frame_get_buffer(sw, 32) < 0) {
@@ -928,6 +945,56 @@ static void ff_set_net_profile(RosieVideoEnc *e, uint8_t profile_id) {
     }
 }
 
+static bool ff_set_multi_slice(RosieVideoEnc *e, bool enable) {
+    if (!e || !e->ctx) return false;
+    bool target = enable && (e->codec_id == VWP_SCODEC_H264 || e->codec_id == VWP_SCODEC_HEVC);
+    if (e->use_multi_slice == target) return e->use_multi_slice;
+    if (!e->enc_name[0]) return false;
+
+    char saved_name[32];
+    rosie_strlcpy(saved_name, e->enc_name, sizeof(saved_name));
+    int32_t sw = e->width, sh = e->height, sfps = e->fps, sbr = e->bitrate_kbps;
+    bool is_va = e->use_vaapi;
+    bool prev = e->use_multi_slice;
+    e->use_multi_slice = target;
+    ff_release_codec_only(e);
+    if (!try_open_encoder(e, saved_name, is_va, sw, sh, sfps, sbr)) {
+        e->use_multi_slice = prev;
+        (void)try_open_encoder(e, saved_name, is_va, sw, sh, sfps, sbr);
+        return false;
+    }
+    return e->use_multi_slice;
+}
+
+static bool ff_set_chroma_444(RosieVideoEnc *e, bool enable) {
+    if (!e || !e->ctx) return false;
+    /* VA-API hardware surfaces are NV12/P010; 4:4:4 crisp-text works on NVENC/libx264 and
+     * falls back gracefully to NV12 on VA-API (returns false so telemetry stays honest!). */
+    if (e->use_vaapi) {
+        e->use_chroma_444 = false;
+        return false;
+    }
+    if (e->use_chroma_444 == enable) return e->use_chroma_444;
+    if (!e->enc_name[0]) return false;
+
+    char saved_name[32];
+    rosie_strlcpy(saved_name, e->enc_name, sizeof(saved_name));
+    int32_t sw = e->width, sh = e->height, sfps = e->fps, sbr = e->bitrate_kbps;
+    bool prev = e->use_chroma_444;
+    e->use_chroma_444 = enable;
+    if (e->sws) {
+        sws_freeContext(e->sws);
+        e->sws = NULL;
+    }
+    ff_release_codec_only(e);
+    if (!try_open_encoder(e, saved_name, false, sw, sh, sfps, sbr)) {
+        e->use_chroma_444 = prev;
+        (void)try_open_encoder(e, saved_name, false, sw, sh, sfps, sbr);
+        return false;
+    }
+    return e->use_chroma_444;
+}
+
 static const RosieVideoEncBackend k_ffmpeg_video_enc = {
     .name            = "ffmpeg-hw-video",
     .probe_codecs    = ff_probe_codecs,
@@ -941,6 +1008,8 @@ static const RosieVideoEncBackend k_ffmpeg_video_enc = {
     .set_bitrate     = ff_set_bitrate,
     .set_10bit       = ff_set_10bit,
     .set_net_profile = ff_set_net_profile,
+    .set_multi_slice = ff_set_multi_slice,
+    .set_chroma_444  = ff_set_chroma_444,
     .destroy         = ff_destroy,
 };
 

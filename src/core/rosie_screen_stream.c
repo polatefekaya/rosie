@@ -236,6 +236,35 @@ void rosie_screen_stream_set_net_profile(RosieScreenStream *st, uint8_t profile_
     }
 }
 
+void rosie_screen_stream_set_multi_slice(RosieScreenStream *st, bool enable) {
+    if (!st) return;
+    if (st->multi_slice != enable) {
+        st->multi_slice = enable;
+        if (st->video_enc) {
+            const RosieVideoEncBackend *vbe = rosie_video_enc_backend();
+            if (vbe && vbe->set_multi_slice) {
+                (void)vbe->set_multi_slice(st->video_enc, enable);
+            }
+        }
+        st->force_keyframe = true;
+    }
+}
+
+void rosie_screen_stream_set_chroma_444(RosieScreenStream *st, bool enable) {
+    if (!st) return;
+    if (st->chroma_444 != enable) {
+        st->chroma_444 = enable;
+        st->chroma_444_active = false;
+        if (st->video_enc) {
+            const RosieVideoEncBackend *vbe = rosie_video_enc_backend();
+            if (vbe && vbe->set_chroma_444) {
+                st->chroma_444_active = vbe->set_chroma_444(st->video_enc, enable);
+            }
+        }
+        st->force_keyframe = true;
+    }
+}
+
 void rosie_screen_stream_request_keyframe(RosieScreenStream *st) {
     if (st) st->force_keyframe = true;
 }
@@ -418,6 +447,10 @@ RosieScreenFrameResult rosie_screen_stream_process_gpu(RosieScreenStream   *st,
                                     br, st->video_impl, sizeof(st->video_impl));
         if (!st->video_enc) return ROSIE_SFRAME_ERROR;
         if (st->hdr10_p010 && vbe->set_10bit) (void)vbe->set_10bit(st->video_enc, true);
+        if (st->multi_slice && vbe->set_multi_slice) (void)vbe->set_multi_slice(st->video_enc, true);
+        if (st->chroma_444 && vbe->set_chroma_444) {
+            st->chroma_444_active = vbe->set_chroma_444(st->video_enc, true);
+        }
         if (st->net_profile != 0u && vbe->set_net_profile) {
             vbe->set_net_profile(st->video_enc, st->net_profile);
         }
@@ -528,6 +561,10 @@ RosieScreenFrameResult rosie_screen_stream_process(RosieScreenStream *st,
                                             br, st->video_impl, sizeof(st->video_impl));
                 if (st->video_enc) {
                     if (st->hdr10_p010 && vbe->set_10bit) (void)vbe->set_10bit(st->video_enc, true);
+                    if (st->multi_slice && vbe->set_multi_slice) (void)vbe->set_multi_slice(st->video_enc, true);
+                    if (st->chroma_444 && vbe->set_chroma_444) {
+                        st->chroma_444_active = vbe->set_chroma_444(st->video_enc, true);
+                    }
                     if (st->net_profile != 0u && vbe->set_net_profile) {
                         vbe->set_net_profile(st->video_enc, st->net_profile);
                     }

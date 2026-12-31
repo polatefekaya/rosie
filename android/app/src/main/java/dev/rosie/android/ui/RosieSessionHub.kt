@@ -1450,9 +1450,12 @@ class RosieSessionHub(context: Context) {
         val dmodeName = p.getString("display_mode", dev.rosie.android.core.StreamDisplayMode.MIRROR_AUTO.name)
         val displayMode = dev.rosie.android.core.StreamDisplayMode.entries.firstOrNull { it.name == dmodeName }
             ?: dev.rosie.android.core.StreamDisplayMode.MIRROR_AUTO
+        val pacing = dev.rosie.android.core.FramePacingMode.fromName(p.getString("frame_pacing", null))
+        val multiSlice = p.getBoolean("multi_slice_encode", true)
+        val chroma444 = p.getBoolean("chroma_444", false)
         return LiveStreamConfig(
             resCap, fps, autoBr, minMb, maxMb, scaleMode, hdr10, keepAwake, matchAspect,
-            netProfile, displayMode,
+            netProfile, displayMode, pacing, multiSlice, chroma444,
         ).normalized()
     }
 
@@ -1480,6 +1483,9 @@ class RosieSessionHub(context: Context) {
             .putBoolean("match_device_aspect", norm.matchDeviceAspect)
             .putString("net_profile", norm.netProfile.name)
             .putString("display_mode", norm.displayMode.name)
+            .putString("frame_pacing", norm.framePacingMode.name)
+            .putBoolean("multi_slice_encode", norm.multiSliceEncode)
+            .putBoolean("chroma_444", norm.chroma444)
             .putString("codec_choice", codec.name)
             .apply()
     }
@@ -1496,6 +1502,8 @@ class RosieSessionHub(context: Context) {
         if (sc.resCap == StreamResCap.NATIVE) f = f or VwpProtocol.SCTRL_FLAG_NATIVE_RES
         if (sc.hdr10Bit) f = f or VwpProtocol.SCTRL_FLAG_HDR10_P010
         if (sc.matchDeviceAspect) f = f or VwpProtocol.SCTRL_FLAG_MATCH_ASPECT
+        if (sc.multiSliceEncode) f = f or VwpProtocol.SCTRL_FLAG_MULTI_SLICE
+        if (sc.chroma444) f = f or VwpProtocol.SCTRL_FLAG_CHROMA_444
         return f
     }
 
@@ -1561,6 +1569,7 @@ class RosieSessionHub(context: Context) {
         lastVideoFrameRxMs = 0L
         screenCompositor.setActive(true)
         hwVideoDecoder.setTargetFps(sc.targetFps)
+        hwVideoDecoder.setFramePacingMode(sc.framePacingMode)
         hwVideoDecoder.setActive(true)
         isScreenStreaming = true
         // Negotiate hardware codec (AV1/HEVC/H.264/JPEG) + AEAD-UDP + Audio BEFORE starting stream!
@@ -1662,6 +1671,7 @@ class RosieSessionHub(context: Context) {
         screenCodecChoice = nextCodec
         saveStreamSettings(norm, nextCodec)
         hwVideoDecoder.setTargetFps(norm.targetFps)
+        hwVideoDecoder.setFramePacingMode(norm.framePacingMode)
         udpClient?.setNetProfile(norm.netProfile.enableArq, norm.netProfile.graceMs)
         if (connected && isScreenStreaming) {
             if (codecChanged) {

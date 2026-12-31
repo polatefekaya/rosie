@@ -98,6 +98,7 @@ object VwpProtocol {
     const val MSG_MEDIA_SETUP: Int = 0x2A
     const val MSG_SCREEN_AUDIO: Int = 0x2B
     const val MSG_CLIPBOARD: Int = 0x2C
+    const val MSG_CURSOR_SHAPE: Int = 0x2D
 
     // Screen control ops (mirrors VwpScreenCtrlOp)
     const val SCTRL_START: Int = 1
@@ -113,6 +114,8 @@ object VwpProtocol {
     const val SCTRL_FLAG_NATIVE_RES: Int = 1 shl 3
     const val SCTRL_FLAG_HDR10_P010: Int = 1 shl 4
     const val SCTRL_FLAG_MATCH_ASPECT: Int = 1 shl 5
+    const val SCTRL_FLAG_MULTI_SLICE: Int = 1 shl 6
+    const val SCTRL_FLAG_CHROMA_444: Int = 1 shl 7
 
     // Screen frame flags & codecs (mirrors VwpScreenCodec)
     const val SFRAME_FLAG_KEYFRAME: Int = 1 shl 0
@@ -132,6 +135,7 @@ object VwpProtocol {
 
     const val MSETUP_FLAG_WANT_UDP: Int = 1 shl 0
     const val MSETUP_FLAG_WANT_AUDIO: Int = 1 shl 1
+    const val MSETUP_FLAG_CURSOR_PLANE: Int = 1 shl 2
     const val MSETUP_FLAG_IS_REPLY: Int = 1 shl 7
 
     const val CLIP_SET_HOST: Int = 1
@@ -550,8 +554,19 @@ object VwpProtocol {
     ) {
         val wantUdp: Boolean get() = (flags and MSETUP_FLAG_WANT_UDP) != 0
         val wantAudio: Boolean get() = (flags and MSETUP_FLAG_WANT_AUDIO) != 0
+        val cursorPlane: Boolean get() = (flags and MSETUP_FLAG_CURSOR_PLANE) != 0
         val isReply: Boolean get() = (flags and MSETUP_FLAG_IS_REPLY) != 0
     }
+
+    data class CursorShapeMsg(
+        val hash: Long,
+        val width: Int,
+        val height: Int,
+        val hotX: Int,
+        val hotY: Int,
+        val visible: Boolean,
+        val rgba: ByteArray,
+    )
 
     data class ScreenAudioMsg(
         val audioSeq: Int,
@@ -1566,5 +1581,55 @@ object VwpProtocol {
         val b = ByteArray(tlen)
         if (tlen > 0) bb.get(b)
         return ClipboardMsg(op = op, text = String(b, StandardCharsets.UTF_8))
+    }
+
+    fun encodeCursorShape(seq: Int, m: CursorShapeMsg): ByteArray? {
+        val w = if (m.visible) m.width else 0
+        val h = if (m.visible) m.height else 0
+        if (w < 0 || h < 0 || w > 64 || h > 64) return null
+        if ((w == 0) != (h == 0)) return null
+        if (m.visible && (w == 0 || h == 0)) return null
+        val pxBytes = w * h * 4
+        if (pxBytes > 0 && m.rgba.size < pxBytes) return null
+        val bb = alloc(MSG_CURSOR_SHAPE, 0, seq, 18 + pxBytes)
+        bb.putLong(m.hash)
+        bb.putShort(w.toShort())
+        bb.putShort(h.toShort())
+        bb.putShort(m.hotX.coerceIn(0, (w - 1).coerceAtLeast(0)).toShort())
+        bb.putShort(m.hotY.coerceIn(0, (h - 1).coerceAtLeast(0)).toShort())
+        bb.put(if (m.visible) 1 else 0)
+        bb.put(0)
+        if (pxBytes > 0) bb.put(m.rgba, 0, pxBytes)
+        return bb.array()
+    }
+
+    fun decodeCursorShape(frame: ByteArray): CursorShapeMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 18) return null
+        val hash = bb.long
+        val w = bb.short.toInt() and 0xFFFF
+        val h = bb.short.toInt() and 0xFFFF
+        val hotX = bb.short.toInt()
+        val hotY = bb.short.toInt()
+        val visU8 = bb.get().toInt() and 0xFF
+        bb.get() // reserved
+        if (visU8 > 1) return null
+        val visible = visU8 == 1
+        if (w > 64 || h > 64) return null
+        if ((w == 0) != (h == 0)) return null
+        if (visible && (w == 0 || h == 0)) return null
+        val pxBytes = if (visible) w * h * 4 else 0
+        if (bb.remaining() != pxBytes) return null
+        val rgba = ByteArray(pxBytes)
+        if (pxBytes > 0) bb.get(rgba)
+        return CursorShapeMsg(
+            hash = hash,
+            width = if (visible) w else 0,
+            height = if (visible) h else 0,
+            hotX = if (visible) hotX.coerceIn(0, (w - 1).coerceAtLeast(0)) else 0,
+            hotY = if (visible) hotY.coerceIn(0, (h - 1).coerceAtLeast(0)) else 0,
+            visible = visible,
+            rgba = rgba,
+        )
     }
 }

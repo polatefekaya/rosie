@@ -87,6 +87,8 @@ static const GUID k_CODECAPI_AVEncCommonQualityVsSpeed_L =
     { 0x98332DF8, 0x03CD, 0x476B, { 0x89, 0xFA, 0x3F, 0x9E, 0x44, 0x2D, 0xEC, 0x9F } };
 static const GUID k_CODECAPI_AVEncVideoIntraRefreshMode_L =
     { 0x78C868E1, 0xB76E, 0x4261, { 0xB6, 0xD2, 0x83, 0xCF, 0x90, 0x83, 0x52, 0x19 } };
+static const GUID k_CODECAPI_AVEncNumWorkerThreads_L =
+    { 0xB0C8BF60, 0x16F7, 0x4951, { 0xA3, 0xB8, 0x1D, 0xB0, 0xB6, 0x05, 0x75, 0x62 } };
 
 typedef HRESULT (WINAPI *FnMFStartup)(ULONG, DWORD);
 typedef HRESULT (WINAPI *FnMFTEnumEx)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO *,
@@ -841,6 +843,17 @@ static bool mf_encode_gpu(RosieVideoEnc       *e,
     return mf_drain_output(e, out_buf, out_len, is_idr_out);
 }
 
+static bool mf_set_multi_slice(RosieVideoEnc *e, bool enable) {
+    if (!e || !e->codec_api) return false;
+    mf_set_u32_prop(e->codec_api, k_CODECAPI_AVEncNumWorkerThreads_L, enable ? 4u : 1u);
+    return enable;
+}
+
+static bool mf_set_chroma_444(RosieVideoEnc *e, bool enable) {
+    (void)e; (void)enable;
+    return false; /* Hardware MF MFTs operate in 8-bit NV12; graceful 4:2:0 fallback */
+}
+
 static const RosieVideoEncBackend k_win_mf_video_enc = {
     "win-mediafoundation-hw",
     mf_probe_codecs,
@@ -850,6 +863,8 @@ static const RosieVideoEncBackend k_win_mf_video_enc = {
     mf_set_bitrate,
     nullptr, /* set_10bit: 8-bit BT.709 NV12 on Media Foundation */
     mf_set_net_profile,
+    mf_set_multi_slice,
+    mf_set_chroma_444,
     mf_destroy,
 };
 

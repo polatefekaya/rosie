@@ -20,6 +20,7 @@
 
 #include "rosie_base.h"
 #include "rosie_config.h"
+#include "rosie_cursor_plane.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -132,6 +133,8 @@ typedef enum {
     VWP_MSG_MEDIA_SETUP     = 0x2A,
     VWP_MSG_SCREEN_AUDIO    = 0x2B,
     VWP_MSG_CLIPBOARD       = 0x2C,
+    /* Slice 3 (v2.23.0): Client-Side Hardware Cursor Plane sprite sync (max 64x64 RGBA, deduplicated) */
+    VWP_MSG_CURSOR_SHAPE    = 0x2D,
 } VwpMsgType;
 
 typedef enum {
@@ -149,6 +152,8 @@ typedef enum {
 #define VWP_SCTRL_FLAG_NATIVE_RES   (1u << 3)
 #define VWP_SCTRL_FLAG_HDR10_P010   (1u << 4)
 #define VWP_SCTRL_FLAG_MATCH_ASPECT (1u << 5)
+#define VWP_SCTRL_FLAG_MULTI_SLICE  (1u << 6)
+#define VWP_SCTRL_FLAG_CHROMA_444   (1u << 7)
 
 #define VWP_SFRAME_FLAG_KEYFRAME     (1u << 0)
 #define VWP_SFRAME_FLAG_DELTA        (1u << 1)
@@ -169,9 +174,10 @@ typedef enum {
 #define VWP_SCODEC_BIT_HEVC (1u << 2)
 #define VWP_SCODEC_BIT_AV1  (1u << 3)
 
-#define VWP_MSETUP_FLAG_WANT_UDP   (1u << 0)
-#define VWP_MSETUP_FLAG_WANT_AUDIO (1u << 1)
-#define VWP_MSETUP_FLAG_IS_REPLY   (1u << 7)
+#define VWP_MSETUP_FLAG_WANT_UDP     (1u << 0)
+#define VWP_MSETUP_FLAG_WANT_AUDIO   (1u << 1)
+#define VWP_MSETUP_FLAG_CURSOR_PLANE (1u << 2)
+#define VWP_MSETUP_FLAG_IS_REPLY     (1u << 7)
 
 typedef enum {
     VWP_CLIP_SET_HOST  = 1, /* Client -> Server: write text to desktop clipboard */
@@ -690,6 +696,7 @@ bool vwp_encode_screen_windows(VwpBuf *out, uint32_t seq, const VwpScreenWindows
 bool vwp_encode_media_setup(VwpBuf *out, uint32_t seq, const VwpMediaSetupMsg *m);
 bool vwp_encode_screen_audio(VwpBuf *out, uint32_t seq, const VwpScreenAudioMsg *m);
 bool vwp_encode_clipboard(VwpBuf *out, uint32_t seq, const VwpClipboardMsg *m);
+bool vwp_encode_cursor_shape(VwpBuf *out, uint32_t seq, const RosieCursorShape *m);
 
 /* ---------- Decoders (accept payload after 8-byte header, or full frame for FINAL) ---------- */
 bool vwp_decode_auth(const uint8_t *payload, size_t len, VwpAuthMsg *out);
@@ -732,6 +739,7 @@ bool vwp_decode_screen_windows(const uint8_t *payload, size_t len, VwpScreenWind
 bool vwp_decode_media_setup(const uint8_t *payload, size_t len, VwpMediaSetupMsg *out);
 bool vwp_decode_screen_audio(const uint8_t *payload, size_t len, VwpScreenAudioMsg *out);
 bool vwp_decode_clipboard(const uint8_t *payload, size_t len, VwpClipboardMsg *out);
+bool vwp_decode_cursor_shape(const uint8_t *payload, size_t len, RosieCursorShape *out);
 
 #ifdef __cplusplus
 }

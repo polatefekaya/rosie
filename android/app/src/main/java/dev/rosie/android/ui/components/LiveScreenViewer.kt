@@ -104,6 +104,9 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.rosie.android.core.BitrateSliderCurve
+import dev.rosie.android.core.DisplayModeCandidate
+import dev.rosie.android.core.FramePacerCore
+import dev.rosie.android.core.FramePacingMode
 import dev.rosie.android.core.HardwareKeyMapper
 import dev.rosie.android.core.HidKeyMapper
 import dev.rosie.android.core.StreamDisplayMode
@@ -203,11 +206,11 @@ fun LiveScreenWorkspace(
     val hostActivity = LocalContext.current.findHostActivity()
 
     // Keep display awake, hide top status bar & bottom navigation pill (true immersive fullscreen),
-    // and request native high refresh rate (e.g. 120 Hz) while Live Desktop is active!
+    // and request exact native high-refresh Display.Mode (e.g. 120/144 Hz) while Live Desktop is active!
     DisposableEffect(hostActivity, isScreenActive, state.connected, keepAwake, targetFps) {
         val win = hostActivity?.window
-        val active = win != null && isScreenActive && state.connected
-        if (active && win != null) {
+        val active = isScreenActive && state.connected && win != null
+        if (active) {
             if (keepAwake) {
                 win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
@@ -215,6 +218,36 @@ fun LiveScreenWorkspace(
             attrs.layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             attrs.preferredRefreshRate = targetFps.toFloat()
+            var panelHz = targetFps.toFloat()
+            if (Build.VERSION.SDK_INT >= 23) {
+                runCatching {
+                    val disp = if (Build.VERSION.SDK_INT >= 30) {
+                        hostActivity.display
+                    } else {
+                        @Suppress("DEPRECATION")
+                        hostActivity.windowManager.defaultDisplay
+                    }
+                    if (disp != null) {
+                        val curMode = disp.mode
+                        val cands = disp.supportedModes.map { m ->
+                            DisplayModeCandidate(m.modeId, m.physicalWidth, m.physicalHeight, m.refreshRate)
+                        }
+                        val bestId = FramePacerCore.selectBestDisplayModeId(
+                            modes = cands,
+                            nativeW = curMode.physicalWidth,
+                            nativeH = curMode.physicalHeight,
+                            targetFps = targetFps.toFloat(),
+                        )
+                        if (bestId > 0) {
+                            attrs.preferredDisplayModeId = bestId
+                            panelHz = cands.firstOrNull { it.modeId == bestId }?.refreshRate ?: curMode.refreshRate
+                        } else {
+                            panelHz = curMode.refreshRate
+                        }
+                    }
+                }
+            }
+            controller.hub.hwVideoDecoder.setDisplayRefreshHz(panelHz)
             win.attributes = attrs
             val insetsCtrl = WindowCompat.getInsetsController(win, win.decorView)
             insetsCtrl.systemBarsBehavior =
@@ -222,10 +255,13 @@ fun LiveScreenWorkspace(
             insetsCtrl.hide(WindowInsetsCompat.Type.systemBars())
         }
         onDispose {
-            if (active && win != null) {
+            if (active) {
                 win.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 val attrs = win.attributes
                 attrs.preferredRefreshRate = 0f
+                if (Build.VERSION.SDK_INT >= 23) {
+                    attrs.preferredDisplayModeId = 0
+                }
                 win.attributes = attrs
                 val insetsCtrl = WindowCompat.getInsetsController(win, win.decorView)
                 insetsCtrl.show(WindowInsetsCompat.Type.systemBars())
@@ -1802,6 +1838,9 @@ private fun LiveStreamSettingsDialog(
     var matchDeviceAspect by remember(currentConfig) { mutableStateOf(currentConfig.matchDeviceAspect) }
     var netProfile by remember(currentConfig) { mutableStateOf(currentConfig.netProfile) }
     var displayMode by remember(currentConfig) { mutableStateOf(currentConfig.displayMode) }
+    var framePacingMode by remember(currentConfig) { mutableStateOf(currentConfig.framePacingMode) }
+    var multiSliceEncode by remember(currentConfig) { mutableStateOf(currentConfig.multiSliceEncode) }
+    var chroma444 by remember(currentConfig) { mutableStateOf(currentConfig.chroma444) }
     var codecChoice by remember(currentCodec) { mutableStateOf(currentCodec) }
 
     val fpsChoices = listOf(30, 60, 90, 120)
@@ -1810,6 +1849,7 @@ private fun LiveStreamSettingsDialog(
     val scaleChoices = StreamScaleMode.entries
     val netProfileChoices = StreamNetProfile.entries
     val displayModeChoices = StreamDisplayMode.entries
+    val pacingChoices = FramePacingMode.entries
     val codecChoices = ScreenCodecChoice.entries.filter { ch ->
         when (ch) {
             ScreenCodecChoice.AUTO, ScreenCodecChoice.JPEG -> true
@@ -1841,6 +1881,9 @@ private fun LiveStreamSettingsDialog(
                         matchDeviceAspect = matchDeviceAspect,
                         netProfile = netProfile,
                         displayMode = displayMode,
+                        framePacingMode = framePacingMode,
+                        multiSliceEncode = multiSliceEncode,
+                        chroma444 = chroma444,
                     ).normalized()
                     onApply(cfg, codecChoice)
                 },
@@ -2055,6 +2098,62 @@ private fun LiveStreamSettingsDialog(
                 RosieSwitch(
                     checked = matchDeviceAspect,
                     onCheckedChange = { matchDeviceAspect = it },
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(text = "Frame Pacing", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                Text(
+                    text = framePacingMode.subtitle,
+                    style = RosieType.Caption,
+                    color = c.inkSecondary,
+                )
+                RosieSegmentedPill(
+                    labels = pacingChoices.map { it.label },
+                    selectedIndex = pacingChoices.indexOf(framePacingMode).coerceAtLeast(0),
+                    onSelect = { idx -> framePacingMode = pacingChoices[idx] },
+                    fillWidth = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "Multi-Slice Parallel Decode", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                    Text(
+                        text = "Encodes 4 parallel slices per frame for faster VPU decode (turn OFF if older device stutters)",
+                        style = RosieType.Caption,
+                        color = c.inkSecondary,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                RosieSwitch(
+                    checked = multiSliceEncode,
+                    onCheckedChange = { multiSliceEncode = it },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "Crisp Text (4:4:4 Chroma)", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                    Text(
+                        text = "Razor-sharp small IDE/terminal text on 2nd monitor (auto-falls back to 4:2:0 if unsupported)",
+                        style = RosieType.Caption,
+                        color = c.inkSecondary,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                RosieSwitch(
+                    checked = chroma444,
+                    onCheckedChange = { chroma444 = it },
                 )
             }
         }

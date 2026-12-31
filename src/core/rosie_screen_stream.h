@@ -71,6 +71,11 @@ typedef struct {
     /* Optional target output hint (e.g. "HEADLESS-2" when Rosie's virtual display is active;
      * NULL/"" restores automatic primary output selection). */
     void (*set_target_output)(void *ctx, const char *output_name);
+    /* Optional Client-Side Hardware Cursor Plane hooks (NULL when backend bakes cursor into video!).
+     * Atomic anti-double-cursor contract: host only hides baked cursor when BOTH client and backend
+     * support separate shape extraction. */
+    bool (*capture_cursor_shape)(void *ctx, RosieCursorShape *shape_out);
+    void (*set_hide_cursor)(void *ctx, bool hide);
     bool (*list_windows)(void *ctx, VwpScreenWindowsMsg *out);
     void *ctx;
 } RosieScreenCaptureBackend;
@@ -107,6 +112,9 @@ typedef struct {
     uint8_t  active_quality; /* live EWMA-adapted quality */
     bool     native_res;     /* true -> preserve full source resolution without downscaling */
     bool     hdr10_p010;     /* true -> request 10-bit P010 hardware encode (AV1/HEVC Main10) */
+    bool     multi_slice;    /* true -> 4-slice parallel single-AU encode (user-toggleable!) */
+    bool     chroma_444;     /* true -> opt-in YUV444 crisp-text mode (auto-fallback to NV12) */
+    bool     chroma_444_active;
     uint8_t  net_profile;    /* RosieNetProfileId (0=LAN, 1=Remote Wi-Fi, 2=Hotspot/5G) */
     bool     auto_quality;
     bool     force_keyframe;
@@ -177,6 +185,8 @@ void rosie_screen_stream_set_udp(RosieScreenStream *st, bool udp_mode);
 
 void rosie_screen_stream_set_10bit(RosieScreenStream *st, bool enable_10bit);
 void rosie_screen_stream_set_net_profile(RosieScreenStream *st, uint8_t profile_id);
+void rosie_screen_stream_set_multi_slice(RosieScreenStream *st, bool enable);
+void rosie_screen_stream_set_chroma_444(RosieScreenStream *st, bool enable);
 
 /* Credit & FPS pacing check: returns true iff sliding window has open credit AND min frame interval passed. */
 bool rosie_screen_stream_can_send(RosieScreenStream *st, uint64_t now_us);

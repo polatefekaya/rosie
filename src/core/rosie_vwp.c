@@ -1557,3 +1557,16 @@ bool vwp_decode_clipboard(const uint8_t *payload, size_t len, VwpClipboardMsg *o
     out->text_len = tlen;
     return true;
 }
+
+bool vwp_encode_cursor_shape(VwpBuf *out, uint32_t seq, const RosieCursorShape *m) {
+    if (!out || !m) return false;
+    uint8_t tmp[ROSIE_CURSOR_WIRE_HDR + ROSIE_CURSOR_MAX_BYTES];
+    size_t plen = rosie_cursor_shape_pack(m, tmp, sizeof(tmp));
+    if (plen == 0u) return false;
+    return put_header(out, VWP_MSG_CURSOR_SHAPE, 0u, seq) &&
+           put_bytes(out, tmp, plen);
+}
+
+bool vwp_decode_cursor_shape(const uint8_t *payload, size_t len, RosieCursorShape *out) {
+    return rosie_cursor_shape_unpack(payload, len, out);
+}

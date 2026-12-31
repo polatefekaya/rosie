@@ -151,6 +151,9 @@ data class LiveStreamConfig(
     val matchDeviceAspect: Boolean = true,
     val netProfile: StreamNetProfile = StreamNetProfile.LAN,
     val displayMode: StreamDisplayMode = StreamDisplayMode.MIRROR_AUTO,
+    val framePacingMode: FramePacingMode = FramePacingMode.ULTRA_LOW,
+    val multiSliceEncode: Boolean = true,
+    val chroma444: Boolean = false,
 ) {
     fun normalized(): LiveStreamConfig {
         val fps = targetFps.coerceIn(15, 120)

@@ -7,12 +7,14 @@
  */
 #include "core/rosie_base.h"
 #include "core/rosie_config.h"
+#include "core/rosie_cursor_plane.h"
 #include "core/rosie_fec.h"
 #include "core/rosie_installer_plan.h"
 #include "core/rosie_jpeg.h"
 #include "core/rosie_keymap.h"
 #include "core/rosie_screen_stream.h"
 #include "core/rosie_server.h"
+#include "core/rosie_spsc_ring.h"
 #include "core/rosie_tls.h"
 #include "core/rosie_udp_media.h"
 #include "core/rosie_vdisplay.h"
@@ -41,6 +43,7 @@
 #include <winsock2.h>
 #else
 #include <netinet/in.h>
+#include <pthread.h>
 #include <unistd.h>
 #endif
 
@@ -2434,6 +2437,185 @@ static void test_installer_plan_and_pairing_torture(void) {
     free(cfg_path);
 }
 
+typedef struct {
+    uint64_t seq;
+    uint64_t tag;
+} SpscTortureItem;
+
+ROSIE_SPSC_DEFINE(TestSpsc16, SpscTortureItem, 16)
+
+#ifndef _WIN32
+typedef struct {
+    TestSpsc16 *ring;
+    uint64_t    count;
+} SpscProdArgs;
+
+static void *spsc_producer_thread(void *ud) {
+    SpscProdArgs *a = (SpscProdArgs *)ud;
+    for (uint64_t i = 1ULL; i <= a->count; i++) {
+        SpscTortureItem it = { .seq = i, .tag = i * 0x9E3779B97F4A7C15ULL ^ 0x52051EULL };
+        while (!TestSpsc16_try_push(a->ring, &it)) {
+            /* spin briefly while consumer drains */
+        }
+    }
+    return NULL;
+}
+#endif
+
+static void test_slice3_spsc_cursor_multislice_torture(void) {
+    /* 1. Cache-line-aligned lock-free SPSC ring: overflow + wrap-around + 2-thread 500k torture */
+    TestSpsc16 ring;
+    TestSpsc16_init(&ring);
+    ASSERT_EQ_INT((int)TestSpsc16_capacity(), 16);
+    ASSERT_EQ_INT((int)TestSpsc16_count(&ring), 0);
+
+    SpscTortureItem out = {0};
+    ASSERT_TRUE(!TestSpsc16_try_pop(&ring, &out));
+    for (uint64_t i = 0u; i < 16u; i++) {
+        SpscTortureItem it = { .seq = i, .tag = ~i };
+        ASSERT_TRUE(TestSpsc16_try_push(&ring, &it));
+    }
+    ASSERT_EQ_INT((int)TestSpsc16_count(&ring), 16);
+    SpscTortureItem over = { .seq = 999u, .tag = 0u };
+    ASSERT_TRUE(!TestSpsc16_try_push(&ring, &over));
+    ASSERT_EQ_INT((int)TestSpsc16_dropped(&ring), 1);
+    for (uint64_t i = 0u; i < 16u; i++) {
+        ASSERT_TRUE(TestSpsc16_try_pop(&ring, &out));
+        ASSERT_TRUE(out.seq == i && out.tag == ~i);
+    }
+    ASSERT_TRUE(!TestSpsc16_try_pop(&ring, &out));
+
+#ifndef _WIN32
+    TestSpsc16_init(&ring);
+    const uint64_t N_ITEMS = 500000ULL;
+    SpscProdArgs pa = { .ring = &ring, .count = N_ITEMS };
+    pthread_t prod;
+    ASSERT_EQ_INT(pthread_create(&prod, NULL, spsc_producer_thread, &pa), 0);
+    uint64_t expected = 1ULL;
+    bool all_ok = true;
+    while (expected <= N_ITEMS) {
+        if (TestSpsc16_try_pop(&ring, &out)) {
+            uint64_t want_tag = expected * 0x9E3779B97F4A7C15ULL ^ 0x52051EULL;
+            if (out.seq != expected || out.tag != want_tag) {
+                all_ok = false;
+                break;
+            }
+            expected++;
+        }
+    }
+    pthread_join(prod, NULL);
+    ASSERT_TRUE(all_ok);
+    ASSERT_TRUE(expected == N_ITEMS + 1ULL);
+    ASSERT_EQ_INT((int)TestSpsc16_count(&ring), 0);
+#endif
+
+    /* 2. Client-Side Hardware Cursor Plane: dedup + anti-double-cursor + anti-DoS + VWP wire */
+    ASSERT_TRUE(!rosie_cursor_plane_should_hide_host(false, false));
+    ASSERT_TRUE(!rosie_cursor_plane_should_hide_host(true,  false));
+    ASSERT_TRUE(!rosie_cursor_plane_should_hide_host(false, true));
+    ASSERT_TRUE(rosie_cursor_plane_should_hide_host(true,   true));
+
+    RosieCursorDeduper dedup;
+    rosie_cursor_deduper_reset(&dedup);
+    uint8_t cur32[32u * 32u * 4u];
+    for (size_t i = 0u; i < sizeof(cur32); i++) cur32[i] = (uint8_t)((i * 31u + 7u) & 0xFFu);
+
+    RosieCursorShape sh;
+    ASSERT_TRUE(rosie_cursor_deduper_update(&dedup, cur32, 32u, 32u, -50, 999, true, &sh));
+    ASSERT_EQ_INT(sh.hot_x, 0);   /* clamped from -50 */
+    ASSERT_EQ_INT(sh.hot_y, 31);  /* clamped from 999 */
+    ASSERT_TRUE(sh.visible && sh.width == 32u && sh.height == 32u);
+
+    /* Identical cursor submitted 100 times -> 0 redundant emissions! */
+    int redundant = 0;
+    for (int i = 0; i < 100; i++) {
+        if (rosie_cursor_deduper_update(&dedup, cur32, 32u, 32u, 0, 31, true, &sh)) redundant++;
+    }
+    ASSERT_EQ_INT(redundant, 0);
+
+    /* 1-pixel alpha tweak MUST immediately re-emit */
+    cur32[100] ^= 0x01u;
+    ASSERT_TRUE(rosie_cursor_deduper_update(&dedup, cur32, 32u, 32u, 0, 31, true, &sh));
+    /* 1-pixel hotspot tweak MUST immediately re-emit */
+    ASSERT_TRUE(rosie_cursor_deduper_update(&dedup, cur32, 32u, 32u, 1, 31, true, &sh));
+    /* Hide cursor -> emits 0x0 invisible shape, second hide is deduplicated */
+    ASSERT_TRUE(rosie_cursor_deduper_update(&dedup, NULL, 0u, 0u, 0, 0, false, &sh));
+    ASSERT_TRUE(!sh.visible && sh.width == 0u && sh.height == 0u);
+    ASSERT_TRUE(!rosie_cursor_deduper_update(&dedup, NULL, 0u, 0u, 0, 0, false, &sh));
+
+    /* Anti-DoS bounds rejection (>64x64, mismatched 0x32, NULL pixels when visible) */
+    ASSERT_TRUE(!rosie_cursor_deduper_update(&dedup, cur32, 65u, 65u, 0, 0, true, &sh));
+    ASSERT_TRUE(!rosie_cursor_deduper_update(&dedup, cur32, 0u, 32u, 0, 0, true, &sh));
+    ASSERT_TRUE(!rosie_cursor_deduper_update(&dedup, NULL, 16u, 16u, 0, 0, true, &sh));
+
+    /* Full VWP_MSG_CURSOR_SHAPE 64x64 max-size wire round-trip + malformed fuzzing */
+    RosieCursorShape max_sh;
+    memset(&max_sh, 0, sizeof(max_sh));
+    max_sh.width = 64u; max_sh.height = 64u; max_sh.hot_x = 12; max_sh.hot_y = 24; max_sh.visible = true;
+    for (size_t i = 0u; i < ROSIE_CURSOR_MAX_BYTES; i++) max_sh.rgba[i] = (uint8_t)((i * 13u + 3u) & 0xFFu);
+    VwpBuf buf;
+    vwp_buf_init(&buf, 20000u);
+    ASSERT_TRUE(vwp_encode_cursor_shape(&buf, 99u, &max_sh));
+    VwpHeader hdr;
+    ASSERT_TRUE(vwp_decode_header(buf.data, buf.len, &hdr));
+    ASSERT_EQ_INT((int)hdr.type, (int)VWP_MSG_CURSOR_SHAPE);
+    RosieCursorShape dec_sh;
+    ASSERT_TRUE(vwp_decode_cursor_shape(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &dec_sh));
+    ASSERT_TRUE(dec_sh.visible && dec_sh.width == 64u && dec_sh.height == 64u);
+    ASSERT_EQ_INT(dec_sh.hot_x, 12);
+    ASSERT_EQ_INT(dec_sh.hot_y, 24);
+    ASSERT_TRUE(memcmp(dec_sh.rgba, max_sh.rgba, ROSIE_CURSOR_MAX_BYTES) == 0);
+
+    /* Truncated, trailing garbage, and invalid visible=2 payloads MUST fail closed */
+    ASSERT_TRUE(!vwp_decode_cursor_shape(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE - 1u, &dec_sh));
+    ASSERT_TRUE(!vwp_decode_cursor_shape(buf.data + VWP_HDR_SIZE, 10u, &dec_sh));
+    buf.data[VWP_HDR_SIZE + 16u] = 2u; /* invalid visible flag */
+    ASSERT_TRUE(!vwp_decode_cursor_shape(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &dec_sh));
+
+    /* 3. Multi-Slice & 4:4:4 Crisp-Text VWP flags + live hardware encoder toggle torture */
+    VwpScreenCtrlMsg sc = {
+        .op               = VWP_SCTRL_CONFIG,
+        .target_fps       = 120u,
+        .quality          = 85u,
+        .flags            = VWP_SCTRL_FLAG_NATIVE_RES | VWP_SCTRL_FLAG_MULTI_SLICE | VWP_SCTRL_FLAG_CHROMA_444,
+        .max_dim          = 0u,
+        .min_bitrate_kbps = 5000u,
+        .max_bitrate_kbps = 100000u,
+    };
+    ASSERT_TRUE(vwp_encode_screen_ctrl(&buf, 7u, &sc));
+    VwpScreenCtrlMsg sc_dec;
+    ASSERT_TRUE(vwp_decode_screen_ctrl(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &sc_dec));
+    ASSERT_TRUE((sc_dec.flags & VWP_SCTRL_FLAG_MULTI_SLICE) != 0u);
+    ASSERT_TRUE((sc_dec.flags & VWP_SCTRL_FLAG_CHROMA_444) != 0u);
+
+    RosieScreenStream st;
+    rosie_screen_stream_init(&st, NULL);
+    const RosieVideoEncBackend *vbe = rosie_video_enc_backend();
+    if (vbe && vbe->probe_codecs && (vbe->probe_codecs() & VWP_SCODEC_BIT_HEVC)) {
+        rosie_screen_stream_set_codec(&st, VWP_SCODEC_HEVC);
+        rosie_screen_stream_set_multi_slice(&st, true);
+        rosie_screen_stream_set_chroma_444(&st, true);
+        uint8_t *rgba = (uint8_t *)calloc(640u * 360u * 4u, 1u);
+        ASSERT_TRUE(rgba != NULL);
+        VwpScreenFrameMsg fr;
+        memset(&fr, 0, sizeof(fr));
+        ASSERT_EQ_INT((int)rosie_screen_stream_process(&st, rgba, 640, 360, 640 * 4, 0, 0, false, 0, 0, 100000ULL, &fr),
+                      (int)ROSIE_SFRAME_KEYFRAME);
+        ASSERT_TRUE(fr.data && fr.data_len > 0u);
+        vwp_screen_frame_clear(&fr);
+        /* Toggle multi-slice OFF live -> must cleanly emit fresh keyframe without crash/leak! */
+        rosie_screen_stream_set_multi_slice(&st, false);
+        rgba[0] = 0xAAu;
+        ASSERT_EQ_INT((int)rosie_screen_stream_process(&st, rgba, 640, 360, 640 * 4, 0, 0, false, 0, 0, 200000ULL, &fr),
+                      (int)ROSIE_SFRAME_KEYFRAME);
+        ASSERT_TRUE(fr.data && fr.data_len > 0u);
+        vwp_screen_frame_clear(&fr);
+        free(rgba);
+    }
+    rosie_screen_stream_clear(&st);
+    vwp_buf_clear(&buf);
+}
+
 int main(void) {
     printf("=== Rosie Slice 4/5/6/7/8/9 Screen Codec, DMA-BUF Zero-Copy, Cauchy RS-FEC, HW-AEAD, VWP1.5 & TLS 1.3 Suite ===\n");
     test_universal_keymap();
@@ -2442,6 +2624,7 @@ int main(void) {
     test_gaming_input_and_aspect_torture();
     test_net_profiles_and_extend_vdisplay_torture();
     test_installer_plan_and_pairing_torture();
+    test_slice3_spsc_cursor_multislice_torture();
     test_jpeg_codec_and_downscaler();
     test_vwp13_wire_and_fuzz();
     test_vwp14_frames_and_negotiation();

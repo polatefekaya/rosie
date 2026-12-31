@@ -35,8 +35,8 @@ android {
         applicationId = "dev.rosie.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 30
-        versionName = "2.22.0"
+        versionCode = 31
+        versionName = "2.23.0"
     }
 
     buildFeatures {

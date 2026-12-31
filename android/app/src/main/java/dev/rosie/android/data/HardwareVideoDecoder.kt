@@ -12,6 +12,8 @@ import android.os.PerformanceHintManager
 import android.os.Process
 import android.os.SystemClock
 import android.view.Surface
+import dev.rosie.android.core.FramePacerCore
+import dev.rosie.android.core.FramePacingMode
 import dev.rosie.android.net.VwpProtocol
 import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArrayList
@@ -107,6 +109,8 @@ class HardwareVideoDecoder(
     private var codecEpoch: Long = 0L
     private var surface: Surface? = null
     private var targetFps: Float = 60f
+    private var pacingMode: FramePacingMode = FramePacingMode.ULTRA_LOW
+    private val framePacer = FramePacerCore(60f)
     private var activeWireCodec: Int = 0
     private var activeDecoderName: String = ""
     private var configuredW: Int = 0
@@ -156,6 +160,21 @@ class HardwareVideoDecoder(
         handler.post {
             targetFps = clamped
             applySurfaceFrameRateOnWorker(surface, clamped)
+        }
+    }
+
+    fun setFramePacingMode(mode: FramePacingMode) {
+        handler.post {
+            if (pacingMode != mode) {
+                pacingMode = mode
+                framePacer.reset()
+            }
+        }
+    }
+
+    fun setDisplayRefreshHz(hz: Float) {
+        handler.post {
+            framePacer.setDisplayRefreshHz(hz)
         }
     }
 
@@ -483,9 +502,10 @@ class HardwareVideoDecoder(
                         val wasZeroDec = smoothDecodeMs <= 0.05f
                         smoothDecodeMs = if (wasZeroDec) decMs else smoothDecodeMs * 0.7f + decMs * 0.3f
                         try {
-                            // Immediate timed presentation (spec-compliant across all Android SurfaceFlinger HALs!)
+                            // Ultra-Low (immediate) vs Smooth VSync (exact VSync grid-locked presentation!)
                             if (Build.VERSION.SDK_INT >= 21) {
-                                c.releaseOutputBuffer(index, System.nanoTime())
+                                val renderNs = framePacer.computeReleaseTimestampNs(System.nanoTime(), pacingMode)
+                                c.releaseOutputBuffer(index, renderNs)
                             } else {
                                 c.releaseOutputBuffer(index, true)
                             }

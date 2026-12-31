@@ -112,6 +112,12 @@ typedef struct {
     /* Optional data-driven network profile update (LAN / Remote Wi-Fi / Cellular VBV bounds). */
     void (*set_net_profile)(RosieVideoEnc *enc, uint8_t profile_id);
 
+    /* Optional Multi-Slice Encode toggle (4 slices per frame, single-AU) for parallel VPU decode. */
+    bool (*set_multi_slice)(RosieVideoEnc *enc, bool enable);
+
+    /* Optional 4:4:4 Crisp-Text chroma mode toggle (returns true if GPU accepted 4:4:4, false if 4:2:0 fallback). */
+    bool (*set_chroma_444)(RosieVideoEnc *enc, bool enable);
+
     void (*destroy)(RosieVideoEnc *enc);
 } RosieVideoEncBackend;
 

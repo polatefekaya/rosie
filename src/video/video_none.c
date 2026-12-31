@@ -41,6 +41,8 @@ static const RosieVideoEncBackend k_none_video_enc = {
     .set_bitrate     = none_set_bitrate,
     .set_10bit       = NULL,
     .set_net_profile = NULL,
+    .set_multi_slice = NULL,
+    .set_chroma_444  = NULL,
     .destroy         = none_destroy,
 };
 
