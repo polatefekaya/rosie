@@ -375,6 +375,13 @@ static void sync_network_server(void) {
         rosie_strlcpy(g_app.srv_token_active, tok, sizeof(g_app.srv_token_active));
         rosie_secure_zero(g_app.srv_pq_pin_active, sizeof(g_app.srv_pq_pin_active));
         rosie_strlcpy(g_app.srv_pq_pin_active, pq_pin, sizeof(g_app.srv_pq_pin_active));
+        RosieServerStatus st;
+        rosie_server_get_status(g_app.net_server, &st);
+        rosie_win_log("server: TLS 1.3 listening on wss://%s:%d (fp=%.12s...)",
+                      st.local_ip, st.port, st.cert_fingerprint);
+    } else {
+        rosie_win_log("server: FAILED to start TLS 1.3 listener on %s:%d (tls=%d)",
+                      bind_addr, port, rosie_tls_available() ? 1 : 0);
     }
 }
 
@@ -1918,8 +1925,11 @@ static void ensure_starter_config(const char *path) {
         "# Rosie for Windows configuration (%APPDATA%\\rosie\\config.toml)\n\n"
         "[hud]\n"
         "position = \"bottom-center\"\n"
-        "palette = \"gemini\"\n"
+        "palette = \"rose\"\n"
         "glow_intensity = 1.0\n\n"
+        "[server]\n"
+        "enabled = true\n"
+        "port = 7878\n\n"
         "[llm]\n"
         "model = \"gemma4:e4b\"\n"
         "cleanup_mode = \"faithful\"\n"

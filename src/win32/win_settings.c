@@ -1973,6 +1973,9 @@ static void win_settings_refresh_pair_qr(WinSettings *s) {
             if (s->config_path) rosie_config_write_key(s->config_path, "server", "token", qbuf);
             free(s->cfg->server_token);
             s->cfg->server_token = rosie_strdup(gen);
+            /* Immediately push freshly generated token into the live TLS server so QR / Secret Key
+             * can NEVER drift out of sync with the running server's auth_token! */
+            if (s->on_changed) s->on_changed(s->cfg, s->on_changed_ud);
         }
     }
 
@@ -2199,12 +2202,14 @@ static void win_paste_and_pair(WinSettings *s) {
 static void win_exec_pair_host(WinSettings *s) {
     if (!s || !s->cfg) return;
     if (!s->pair_qr_valid) win_settings_refresh_pair_qr(s);
-    if (s->pair_host_idx == 0) {
+    if (s->pair_host_idx == 0 || s->pair_host_idx == 1 || s->pair_host_idx == 2) {
         if (!s->cfg->server_enabled) {
             s->cfg->server_enabled = true;
             if (s->config_path) rosie_config_write_key(s->config_path, "server", "enabled", "true");
             if (s->on_changed) s->on_changed(s->cfg, s->on_changed_ud);
         }
+    }
+    if (s->pair_host_idx == 0) {
         if (!s->pair_uri[0]) {
             snprintf(s->net_action_msg, sizeof(s->net_action_msg),
                      "TLS cert unavailable (build with win32-release)");

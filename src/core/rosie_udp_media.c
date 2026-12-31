@@ -231,6 +231,15 @@ RosieSocket rosie_udp_bind(const char *bind_addr, uint16_t port_hint, uint16_t *
     if (fd == INVALID_SOCKET) return ROSIE_INVALID_SOCKET;
     u_long nb = 1u;
     ioctlsocket(fd, FIONBIO, &nb);
+    /* Disable Windows SIO_UDP_CONNRESET so ICMP Port Unreachable on LAN hole-punch probes
+     * NEVER poisons WSAPoll() with permanent POLLERR / WSAECONNRESET errors! */
+    {
+        BOOL b_new_behavior = FALSE;
+        DWORD bytes_ret = 0u;
+        const DWORD sio_udp_connreset = (DWORD)0x9800000Cu; /* IOC_IN | IOC_VENDOR | 12 */
+        (void)WSAIoctl(fd, sio_udp_connreset, &b_new_behavior, sizeof(b_new_behavior),
+                       NULL, 0, &bytes_ret, NULL, NULL);
+    }
     int rbuf = 4 * 1024 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char *)&rbuf, sizeof(rbuf));
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const char *)&rbuf, sizeof(rbuf));

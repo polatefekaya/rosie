@@ -1367,4 +1367,38 @@ class RosieScreenStreamTest {
         assertEquals(0, rbb.get().toInt() and 0xFF)
         assertEquals(48000, rbb.short.toInt() and 0xFFFF)
     }
+
+    @Test
+    fun `Universal CodecSpeedSelector picks fastest silicon block without SoC hardcoding`() {
+        val allHost = setOf(VwpProtocol.SCODEC_H264, VwpProtocol.SCODEC_HEVC, VwpProtocol.SCODEC_AV1)
+
+        // Asymmetric VPU (e.g. H.264 248 fps / 4ms vs AV1 145 fps / 6.9ms vs HEVC 91 fps / 11ms):
+        // Auto MUST pick H.264 (lowest decode latency) in 8-bit mode, and AV1 in 10-bit mode!
+        val asym = listOf(
+            HardwareCodecProfile(VwpProtocol.SCODEC_AV1, 145.0, lowLatency = true, supports10Bit = true),
+            HardwareCodecProfile(VwpProtocol.SCODEC_HEVC, 91.0, lowLatency = true, supports10Bit = true),
+            HardwareCodecProfile(VwpProtocol.SCODEC_H264, 248.0, lowLatency = true, supports10Bit = false),
+        )
+        assertEquals(VwpProtocol.SCODEC_H264, CodecSpeedSelector.pickAutoCodec(asym, allHost, prefer10Bit = false))
+        assertEquals(VwpProtocol.SCODEC_AV1, CodecSpeedSelector.pickAutoCodec(asym, allHost, prefer10Bit = true))
+
+        // Flagship balanced VPU (all >= 240 fps, within 20%): Auto prefers AV1 > HEVC > H.264
+        val flagship = listOf(
+            HardwareCodecProfile(VwpProtocol.SCODEC_AV1, 240.0, lowLatency = true, supports10Bit = true),
+            HardwareCodecProfile(VwpProtocol.SCODEC_HEVC, 260.0, lowLatency = true, supports10Bit = true),
+            HardwareCodecProfile(VwpProtocol.SCODEC_H264, 270.0, lowLatency = true, supports10Bit = false),
+        )
+        assertEquals(VwpProtocol.SCODEC_AV1, CodecSpeedSelector.pickAutoCodec(flagship, allHost, prefer10Bit = false))
+        // If host doesn't advertise AV1, falls back to HEVC (still within 20% of 270 fps)
+        assertEquals(
+            VwpProtocol.SCODEC_HEVC,
+            CodecSpeedSelector.pickAutoCodec(flagship, setOf(VwpProtocol.SCODEC_H264, VwpProtocol.SCODEC_HEVC)),
+        )
+
+        // Unknown / unmeasured OS table -> safely returns SCODEC_AUTO
+        val unmeasured = listOf(
+            HardwareCodecProfile(VwpProtocol.SCODEC_HEVC, 0.0, lowLatency = true, supports10Bit = true),
+        )
+        assertEquals(VwpProtocol.SCODEC_AUTO, CodecSpeedSelector.pickAutoCodec(unmeasured, allHost))
+    }
 }

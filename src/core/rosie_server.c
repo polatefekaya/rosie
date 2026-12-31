@@ -3700,13 +3700,15 @@ static void server_io_main(void *arg) {
                 pump_client(srv, i);
                 if (!srv->clients[i].in_use || !srv->clients[i].tls) continue;
             }
+            RosieSocket cfd = rosie_tls_fd(srv->clients[i].tls);
+            if (cfd == ROSIE_INVALID_SOCKET) continue;
             bool want_out = srv->clients[i].tls_want_write || client_has_pending_tx(&srv->clients[i]);
             if (want_out) any_tx = true;
 #ifdef _WIN32
-            pfds[nfds].fd     = (SOCKET)rosie_tls_fd(srv->clients[i].tls);
+            pfds[nfds].fd     = (SOCKET)cfd;
             pfds[nfds].events = (SHORT)(POLLRDNORM | (want_out ? POLLWRNORM : 0));
 #else
-            pfds[nfds].fd     = rosie_tls_fd(srv->clients[i].tls);
+            pfds[nfds].fd     = cfd;
             pfds[nfds].events = (short)(POLLIN | (want_out ? POLLOUT : 0));
 #endif
             slot_map[nfds] = i;

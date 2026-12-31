@@ -12,8 +12,10 @@ import android.os.PerformanceHintManager
 import android.os.Process
 import android.os.SystemClock
 import android.view.Surface
+import dev.rosie.android.core.CodecSpeedSelector
 import dev.rosie.android.core.FramePacerCore
 import dev.rosie.android.core.FramePacingMode
+import dev.rosie.android.core.HardwareCodecProfile
 import dev.rosie.android.net.VwpProtocol
 import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArrayList
@@ -502,8 +504,10 @@ class HardwareVideoDecoder(
                         val wasZeroDec = smoothDecodeMs <= 0.05f
                         smoothDecodeMs = if (wasZeroDec) decMs else smoothDecodeMs * 0.7f + decMs * 0.3f
                         try {
-                            // Ultra-Low (immediate) vs Smooth VSync (exact VSync grid-locked presentation!)
-                            if (Build.VERSION.SDK_INT >= 21) {
+                            // ULTRA_LOW: releaseOutputBuffer(index, true) uses immediate SurfaceFlinger
+                            // auto-timestamp scanout (zero VSync hold queue!). SMOOTH_VSYNC aligns to
+                            // exact display VSync grid via timed presentation timestamp.
+                            if (pacingMode == FramePacingMode.SMOOTH_VSYNC && Build.VERSION.SDK_INT >= 21) {
                                 val renderNs = framePacer.computeReleaseTimestampNs(System.nanoTime(), pacingMode)
                                 c.releaseOutputBuffer(index, renderNs)
                             } else {
@@ -698,6 +702,43 @@ class HardwareVideoDecoder(
             } catch (_: Throwable) {
                 null
             }
+        }
+
+        fun probeHardwareCodecProfiles(): List<HardwareCodecProfile> {
+            val specs = listOf(
+                Triple(VwpProtocol.SCODEC_AV1, MediaFormat.MIMETYPE_VIDEO_AV1, true),
+                Triple(VwpProtocol.SCODEC_HEVC, MediaFormat.MIMETYPE_VIDEO_HEVC, true),
+                Triple(VwpProtocol.SCODEC_H264, MediaFormat.MIMETYPE_VIDEO_AVC, false),
+            )
+            val out = ArrayList<HardwareCodecProfile>(3)
+            val infos = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }.getOrNull()
+                ?: return out
+            for ((wireCodec, mime, can10Bit) in specs) {
+                val prefName = findPreferredHardwareDecoder(mime) ?: continue
+                val info = infos.firstOrNull { !it.isEncoder && it.name == prefName } ?: continue
+                val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull()
+                val lowLat = prefName.contains("lowlatency", ignoreCase = true) ||
+                    (Build.VERSION.SDK_INT >= 30 && caps?.isFeatureSupported(
+                        MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency,
+                    ) == true)
+                val maxFps = if (Build.VERSION.SDK_INT >= 23 && caps?.videoCapabilities != null) {
+                    runCatching {
+                        val r = caps.videoCapabilities.getAchievableFrameRatesFor(1920, 1080)
+                        r?.upper ?: 0.0
+                    }.getOrDefault(0.0)
+                } else {
+                    0.0
+                }
+                out.add(
+                    HardwareCodecProfile(
+                        wireCodec = wireCodec,
+                        maxFps1080p = maxFps,
+                        lowLatency = lowLat,
+                        supports10Bit = can10Bit,
+                    ),
+                )
+            }
+            return out
         }
 
         fun probeHardwareCodecMask(): Int {

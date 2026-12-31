@@ -138,3 +138,65 @@ class FramePacerCore(initialRefreshHz: Float = 60f) {
         }
     }
 }
+
+/**
+ * Pure-Kotlin Universal Hardware Codec Speed Selector (ZERO Android imports — translates 1:1 to iOS).
+ *
+ * Uses each hardware decoder's OS-reported 1080p achievable frame rate (e.g. Android CTS
+ * `VideoCapabilities.getAchievableFrameRatesFor(1920, 1080)`) so `Auto` picks the lowest-latency
+ * hardware VPU block on ANY SoC without hardcoding chip models:
+ *  - When one codec is >= 25% faster in silicon (e.g. H.264 248 fps vs HEVC 91 fps), pick the fastest.
+ *  - When codecs have comparable speed (< 25% apart, e.g. flagship 240+ fps), prefer AV1 > HEVC > H.264.
+ */
+data class HardwareCodecProfile(
+    val wireCodec: Int,       // VwpProtocol.SCODEC_AV1 / SCODEC_HEVC / SCODEC_H264
+    val maxFps1080p: Double,  // 0.0 if unknown
+    val lowLatency: Boolean,
+    val supports10Bit: Boolean,
+)
+
+object CodecSpeedSelector {
+    const val SCODEC_AUTO = 0
+    const val SCODEC_H264 = 2
+    const val SCODEC_HEVC = 3
+    const val SCODEC_AV1  = 4
+
+    private fun efficiencyRank(wireCodec: Int): Int = when (wireCodec) {
+        SCODEC_AV1  -> 3
+        SCODEC_HEVC -> 2
+        SCODEC_H264 -> 1
+        else -> 0
+    }
+
+    fun pickAutoCodec(
+        clientProfiles: List<HardwareCodecProfile>,
+        hostSupportedWireCodecs: Set<Int>,
+        prefer10Bit: Boolean = false,
+    ): Int {
+        val mutual = clientProfiles.filter { it.wireCodec in hostSupportedWireCodecs }
+        if (mutual.isEmpty()) return SCODEC_AUTO
+
+        val pool = if (prefer10Bit) {
+            val tenBit = mutual.filter { it.supports10Bit }
+            if (tenBit.isNotEmpty()) tenBit else mutual
+        } else {
+            mutual
+        }
+
+        // Only rank by silicon throughput if at least one candidate has valid OS benchmark data
+        val measured = pool.filter { it.maxFps1080p > 1.0 }
+        if (measured.isEmpty()) return SCODEC_AUTO
+
+        // Prefer low-latency capable decoders when available
+        val llPool = measured.filter { it.lowLatency }.ifEmpty { measured }
+        val fastest = llPool.maxBy { it.maxFps1080p }
+
+        // Keep every codec within 25% of the fastest silicon block, then pick highest compression efficiency
+        val speedFloor = fastest.maxFps1080p * 0.80
+        val topTier = llPool.filter { it.maxFps1080p >= speedFloor }
+        return topTier.maxWith(
+            compareBy<HardwareCodecProfile> { efficiencyRank(it.wireCodec) }
+                .thenBy { it.maxFps1080p },
+        ).wireCodec
+    }
+}

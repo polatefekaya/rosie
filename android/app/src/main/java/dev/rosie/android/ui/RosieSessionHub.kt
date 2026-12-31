@@ -220,6 +220,9 @@ class RosieSessionHub(context: Context) {
     private var warmPaused: Boolean = false
     private var warmPauseExpiryRunnable: Runnable? = null
     private val clientHwCodecMask: Int by lazy { HardwareVideoDecoder.probeHardwareCodecMask() }
+    private val clientHwCodecProfiles: List<dev.rosie.android.core.HardwareCodecProfile> by lazy {
+        HardwareVideoDecoder.probeHardwareCodecProfiles()
+    }
     @Volatile private var udpClient: RosieUdpMediaClient? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var wantScreenStream: Boolean = false
@@ -1438,9 +1441,24 @@ class RosieSessionHub(context: Context) {
                 localLanIp = ""
             }
         }
+        val effectivePref = if (screenCodecChoice == ScreenCodecChoice.AUTO) {
+            val h = lastHello
+            val hostSet = buildSet {
+                if (h == null || h.hasExtCap(VwpProtocol.EXT_CAP_H264)) add(VwpProtocol.SCODEC_H264)
+                if (h == null || h.hasExtCap(VwpProtocol.EXT_CAP_HEVC)) add(VwpProtocol.SCODEC_HEVC)
+                if (h != null && h.hasExtCap(VwpProtocol.EXT_CAP_AV1)) add(VwpProtocol.SCODEC_AV1)
+            }
+            dev.rosie.android.core.CodecSpeedSelector.pickAutoCodec(
+                clientProfiles = clientHwCodecProfiles,
+                hostSupportedWireCodecs = hostSet,
+                prefer10Bit = liveStreamConfig.hdr10Bit,
+            )
+        } else {
+            screenCodecChoice.wireCodec
+        }
         client.sendMediaSetup(
             codecMask = clientHwCodecMask,
-            codecPref = screenCodecChoice.wireCodec,
+            codecPref = effectivePref,
             wantUdp = supportsUdpMedia,
             wantAudio = desktopAudioEnabled && supportsDesktopAudio,
             localUdpPort = localPort,

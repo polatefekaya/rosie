@@ -53,12 +53,28 @@
 #endif
 
 static _Atomic bool g_net_init_ok = false;
+static RosieMutex   g_tls_crypto_mu;
+static _Atomic bool g_tls_mu_ready = false;
+
+static void tls_crypto_lock(void) {
+    if (atomic_load_explicit(&g_tls_mu_ready, memory_order_acquire)) {
+        rosie_mutex_lock(&g_tls_crypto_mu);
+    }
+}
+
+static void tls_crypto_unlock(void) {
+    if (atomic_load_explicit(&g_tls_mu_ready, memory_order_acquire)) {
+        rosie_mutex_unlock(&g_tls_crypto_mu);
+    }
+}
 
 #ifdef _WIN32
 static INIT_ONCE g_net_once = INIT_ONCE_STATIC_INIT;
 
 static BOOL CALLBACK win_net_init_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
+    rosie_mutex_init(&g_tls_crypto_mu);
+    atomic_store_explicit(&g_tls_mu_ready, true, memory_order_release);
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         atomic_store_explicit(&g_net_init_ok, false, memory_order_release);
@@ -82,6 +98,8 @@ bool rosie_net_init(void) {
 static pthread_once_t g_net_once = PTHREAD_ONCE_INIT;
 
 static void posix_net_init_once(void) {
+    rosie_mutex_init(&g_tls_crypto_mu);
+    atomic_store_explicit(&g_tls_mu_ready, true, memory_order_release);
     signal(SIGPIPE, SIG_IGN);
 #ifdef ROSIE_HAS_TLS
     if (psa_crypto_init() != PSA_SUCCESS) {
@@ -110,7 +128,10 @@ bool rosie_tls_random_bytes(uint8_t *out, size_t len) {
     if (!out || len == 0) return false;
 #ifdef ROSIE_HAS_TLS
     rosie_net_init();
-    if (psa_generate_random(out, len) == PSA_SUCCESS) return true;
+    tls_crypto_lock();
+    psa_status_t st = psa_generate_random(out, len);
+    tls_crypto_unlock();
+    if (st == PSA_SUCCESS) return true;
 #endif
 #ifdef _WIN32
     if (BCryptGenRandom(NULL, out, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) {
@@ -297,8 +318,12 @@ RosieSocket rosie_sock_listen(const char *bind_addr, int port, int *actual_port_
 #ifdef _WIN32
         SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (s == INVALID_SOCKET) continue;
-        int one = 1;
-        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+        /* On Windows SO_REUSEADDR allows port hijacking; SO_EXCLUSIVEADDRUSE prevents silent
+         * dual-bind conflicts so only one Rosie host owns port 7878 cleanly. */
+#ifdef SO_EXCLUSIVEADDRUSE
+        int excl = 1;
+        (void)setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&excl, sizeof(excl));
+#endif
         if (bind(s, ai->ai_addr, (int)ai->ai_addrlen) == 0 && listen(s, 32) == 0) {
             listen_fd = (RosieSocket)s;
             break;
@@ -704,19 +729,38 @@ bool rosie_tls_ensure_server_cert(
     if (cert_path_out && cert_path_cap > 0) rosie_strlcpy(cert_path_out, cert_path, cert_path_cap);
     if (key_path_out && key_path_cap > 0)   rosie_strlcpy(key_path_out, key_path, key_path_cap);
 
-    /* Fast path: reuse existing valid cert + key */
+    /* Fast path: reuse existing valid cert + key (validate BOTH files so a corrupt/mismatched
+     * key.pem NEVER causes QR display to succeed while TLS server ctx creation silently fails!) */
     if (rosie_fs_exists(cert_path) && rosie_fs_exists(key_path)) {
+        tls_crypto_lock();
         mbedtls_x509_crt crt;
+        mbedtls_pk_context pk;
+        mbedtls_entropy_context ent;
+        mbedtls_ctr_drbg_context drbg;
         mbedtls_x509_crt_init(&crt);
-        if (mbedtls_x509_crt_parse_file(&crt, cert_path) == 0) {
-            bool ok = true;
-            if (fingerprint_hex_out) ok = compute_crt_sha256_hex(&crt, fingerprint_hex_out);
-            mbedtls_x509_crt_free(&crt);
+        mbedtls_pk_init(&pk);
+        mbedtls_entropy_init(&ent);
+        mbedtls_ctr_drbg_init(&drbg);
+        const char *pers_chk = "rosie_cert_chk";
+        bool pair_ok = (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &ent,
+                                              (const unsigned char *)pers_chk, strlen(pers_chk)) == 0 &&
+                        mbedtls_x509_crt_parse_file(&crt, cert_path) == 0 &&
+                        mbedtls_pk_parse_keyfile(&pk, key_path, NULL,
+                                                 mbedtls_ctr_drbg_random, &drbg) == 0);
+        bool ok = false;
+        if (pair_ok) {
+            ok = fingerprint_hex_out ? compute_crt_sha256_hex(&crt, fingerprint_hex_out) : true;
+        }
+        mbedtls_ctr_drbg_free(&drbg);
+        mbedtls_entropy_free(&ent);
+        mbedtls_pk_free(&pk);
+        mbedtls_x509_crt_free(&crt);
+        tls_crypto_unlock();
+        if (ok) {
             free(cert_path);
             free(key_path);
-            return ok;
+            return true;
         }
-        mbedtls_x509_crt_free(&crt);
     }
 
     /* Generate fresh ECDSA secp256r1 (P-256) key + 10-year self-signed X.509v3 cert */
@@ -959,7 +1003,10 @@ int rosie_tls_handshake_step(RosieTlsConn *conn) {
         rosie_mutex_unlock(&conn->io_mu);
         return ROSIE_TLS_OK;
     }
+    /* Thread-safe wrapper around mbedTLS server DRBG (protects static Win32 mbedTLS without MBEDTLS_THREADING_C) */
+    tls_crypto_lock();
     int rc = mbedtls_ssl_handshake(&conn->ssl);
+    tls_crypto_unlock();
     if (rc == 0) {
         if (!conn->is_server) {
             const mbedtls_x509_crt *peer = mbedtls_ssl_get_peer_cert(&conn->ssl);
@@ -979,8 +1026,16 @@ int rosie_tls_handshake_step(RosieTlsConn *conn) {
         return ROSIE_TLS_OK;
     }
     rosie_mutex_unlock(&conn->io_mu);
-    if (rc == MBEDTLS_ERR_SSL_WANT_READ)  return ROSIE_TLS_WANT_READ;
+    if (rc == MBEDTLS_ERR_SSL_WANT_READ ||
+        rc == MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS ||
+        rc == MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS)  return ROSIE_TLS_WANT_READ;
     if (rc == MBEDTLS_ERR_SSL_WANT_WRITE) return ROSIE_TLS_WANT_WRITE;
+    {
+        char ebuf[128] = "";
+        mbedtls_strerror(rc, ebuf, sizeof(ebuf));
+        fprintf(stderr, "rosie-tls: handshake failed (rc=-0x%04x: %s)\n", (unsigned)(-rc), ebuf);
+        fflush(stderr);
+    }
     return ROSIE_TLS_ERR;
 }
 
@@ -1002,11 +1057,23 @@ int rosie_tls_handshake_blocking(RosieTlsConn *conn, int timeout_ms) {
 int rosie_tls_read(RosieTlsConn *conn, uint8_t *buf, size_t len) {
     if (!conn || !buf || len == 0) return ROSIE_TLS_ERR;
     rosie_mutex_lock(&conn->io_mu);
-    int rc = mbedtls_ssl_read(&conn->ssl, buf, len);
+    int rc = 0;
+    /* Retry immediately on non-fatal TLS 1.3 post-handshake messages (e.g. NewSessionTicket) */
+    for (int tries = 0; tries < 4; tries++) {
+        tls_crypto_lock();
+        rc = mbedtls_ssl_read(&conn->ssl, buf, len);
+        tls_crypto_unlock();
+#ifdef MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
+        if (rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) continue;
+#endif
+        break;
+    }
     rosie_mutex_unlock(&conn->io_mu);
     if (rc > 0) return rc;
     if (rc == 0 || rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
-    if (rc == MBEDTLS_ERR_SSL_WANT_READ)  return ROSIE_TLS_WANT_READ;
+    if (rc == MBEDTLS_ERR_SSL_WANT_READ ||
+        rc == MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS ||
+        rc == MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS)  return ROSIE_TLS_WANT_READ;
     if (rc == MBEDTLS_ERR_SSL_WANT_WRITE) return ROSIE_TLS_WANT_WRITE;
     return ROSIE_TLS_ERR;
 }
@@ -1014,7 +1081,9 @@ int rosie_tls_read(RosieTlsConn *conn, uint8_t *buf, size_t len) {
 int rosie_tls_write(RosieTlsConn *conn, const uint8_t *buf, size_t len) {
     if (!conn || !buf || len == 0) return ROSIE_TLS_ERR;
     rosie_mutex_lock(&conn->io_mu);
+    tls_crypto_lock();
     int rc = mbedtls_ssl_write(&conn->ssl, buf, len);
+    tls_crypto_unlock();
     rosie_mutex_unlock(&conn->io_mu);
     if (rc > 0) return rc;
     if (rc == MBEDTLS_ERR_SSL_WANT_READ)  return ROSIE_TLS_WANT_READ;
@@ -1085,9 +1154,22 @@ void rosie_tls_close(RosieTlsConn *conn) {
     rosie_mutex_lock(&conn->io_mu);
     if (atomic_load_explicit(&conn->handshake_done, memory_order_relaxed) &&
         conn->fd != ROSIE_INVALID_SOCKET) {
+        tls_crypto_lock();
         (void)mbedtls_ssl_close_notify(&conn->ssl);
+        tls_crypto_unlock();
     }
     mbedtls_ssl_free(&conn->ssl);
+#ifdef _WIN32
+    /* Graceful half-close + non-blocking drain before closesocket() so Winsock NEVER sends a
+     * hard TCP RST wiping out final VWP frames (like AUTH_BAD_TOKEN) when unread bytes exist! */
+    if (conn->fd != ROSIE_INVALID_SOCKET) {
+        (void)shutdown((SOCKET)conn->fd, SD_SEND);
+        char drain[256];
+        for (int k = 0; k < 4; k++) {
+            if (recv((SOCKET)conn->fd, drain, sizeof(drain), 0) <= 0) break;
+        }
+    }
+#endif
     rosie_sock_close(conn->fd);
     conn->fd = ROSIE_INVALID_SOCKET;
     rosie_mutex_unlock(&conn->io_mu);

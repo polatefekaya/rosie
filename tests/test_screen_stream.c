@@ -2305,18 +2305,22 @@ static void test_installer_plan_and_pairing_torture(void) {
     /* 2. Presets, invalid enum normalization & least-privilege UAC truth table */
     rosie_inst_plan_from_preset(NULL, ROSIE_INST_PRESET_FULL, &hw); /* NULL safe */
     RosieInstallPlan plan;
+    memset(&plan, 0, sizeof(plan));
+    rosie_strlcpy(plan.install_dir, "C:\\Users\\Polat\\AppData\\Local\\Rosie", sizeof(plan.install_dir));
     hw.vram_mb = 12288u;
     hw.browsers_mask = ROSIE_BROWSER_CHROME;
     hw.has_vdd = false; hw.has_vigem = false; hw.has_vmic_driver = false;
     rosie_inst_plan_from_preset(&plan, ROSIE_INST_PRESET_FULL, &hw);
+    ASSERT_TRUE(strcmp(plan.install_dir, "C:\\Users\\Polat\\AppData\\Local\\Rosie") == 0);
     ASSERT_EQ_INT((int)plan.model, (int)ROSIE_INST_MODEL_E4B);
     ASSERT_TRUE(plan.install_wake && plan.install_vdd && plan.install_vigem && !plan.install_vmic);
     ASSERT_TRUE(plan.configure_firewall && plan.install_browser_bridge);
     ASSERT_TRUE(rosie_inst_plan_needs_elevation(&plan, &hw));
     ASSERT_EQ_INT((int)rosie_inst_plan_estimate_mb(&plan, &hw), 6 + 6650 + 3 + 4 + 11);
 
-    /* Stream-only preset: ultra-light (~6 MB + drivers), zero AI/wake/browser */
+    /* Stream-only preset: ultra-light (~6 MB + drivers), zero AI/wake/browser, preserves install_dir! */
     rosie_inst_plan_from_preset(&plan, ROSIE_INST_PRESET_STREAM_HOST, &hw);
+    ASSERT_TRUE(strcmp(plan.install_dir, "C:\\Users\\Polat\\AppData\\Local\\Rosie") == 0);
     ASSERT_EQ_INT((int)plan.model, (int)ROSIE_INST_MODEL_NONE);
     ASSERT_TRUE(!plan.install_wake && !plan.install_browser_bridge);
     ASSERT_EQ_INT((int)rosie_inst_plan_estimate_mb(&plan, &hw), 6 + 4 + 11);

@@ -76,7 +76,12 @@ void rosie_inst_plan_from_preset(RosieInstallPlan        *plan,
                                  RosieInstallPreset       preset,
                                  const RosieHostHardware *hw) {
     if (!plan) return;
+    /* Preserve caller's chosen install_dir across preset switches so clicking Full / Stream / Custom
+     * NEVER wipes the install directory back to ""! */
+    char saved_dir[260];
+    rosie_strlcpy(saved_dir, plan->install_dir, sizeof(saved_dir));
     memset(plan, 0, sizeof(*plan));
+    rosie_strlcpy(plan->install_dir, saved_dir, sizeof(plan->install_dir));
     if (preset != ROSIE_INST_PRESET_FULL &&
         preset != ROSIE_INST_PRESET_STREAM_HOST &&
         preset != ROSIE_INST_PRESET_CUSTOM) {

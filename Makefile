@@ -867,7 +867,8 @@ win32-check: $(TP_WIN_LIB)
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_loopback.cpp -o build/win32/win_loopback.o
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_vmic.cpp -o build/win32/win_vmic.o
 	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o build/win32/win_uia.o build/win32/win_video_mf.o build/win32/win_capture_dxgi.o build/win32/win_loopback.o build/win32/win_vmic.o $(TP_WIN_LIB) -o build/win32/rosie.exe $(WIN_LIBS)
-	$(MINGW_CC) $(WIN_CFLAGS) src/win32/installer/win_setup.c src/core/rosie_installer_plan.c src/core/rosie_cursor_plane.c src/core/rosie_base.c src/core/rosie_shortcuts.c src/core/rosie_config.c src/core/rosie_physics.c src/core/rosie_mascot.c src/core/rosie_qr.c src/core/rosie_pqc.c src/core/rosie_pq_session.c src/core/rosie_tls.c src/core/rosie_ws.c src/core/rosie_codec.c src/core/rosie_remote.c src/core/rosie_vwp.c src/core/rosie_vdisplay.c -o build/win32/RosieSetup.exe -mwindows -static-libgcc $(WIN_NET_LIBS) -luser32 -lgdi32 -lshell32 -lole32 -luuid -ldxgi -ld2d1 -ldwrite -ldwmapi -lwinmm -lm
+	$(MINGW_CXX) $(WIN_CXXFLAGS) -isystem third_party $(WIN_NET_CFLAGS) -c src/win32/installer/win_setup.cpp -o build/win32/win_setup.o
+	$(MINGW_CC) $(WIN_CFLAGS) build/win32/win_setup.o src/core/rosie_installer_plan.c src/core/rosie_cursor_plane.c src/core/rosie_base.c src/core/rosie_shortcuts.c src/core/rosie_config.c src/core/rosie_physics.c src/core/rosie_mascot.c src/core/rosie_qr.c src/core/rosie_pqc.c src/core/rosie_pq_session.c src/core/rosie_tls.c src/core/rosie_ws.c src/core/rosie_codec.c src/core/rosie_remote.c src/core/rosie_vwp.c src/core/rosie_vdisplay.c $(TP_WIN_LIB) -o build/win32/RosieSetup.exe -mwindows -static-libgcc $(WIN_NET_LIBS) -luser32 -lgdi32 -lshell32 -lole32 -luuid -ldxgi -ld2d1 -ldwrite -ldwmapi -lwinmm -lm
 	@echo "Cross-compiled Windows GPU+UIA+MF+WASAPI binaries + RosieSetup.exe cleanly!"
 
 .PHONY: live-e2e-test
