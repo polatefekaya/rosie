@@ -1917,8 +1917,8 @@ private fun LiveStreamSettingsDialog(
     val codecIdx = codecChoices.indexOf(codecChoice).coerceAtLeast(0)
 
     RosieModalDialog(
-        title = "Live Stream Tuning",
-        subtitle = "Active codec: ${VwpProtocol.screenCodecName(negotiatedCodec)} · Applies live immediately",
+        title = "Stream Settings",
+        subtitle = VwpProtocol.screenCodecName(negotiatedCodec),
         onDismiss = onDismiss,
         footer = {
             RosieSecondaryButton(text = "Cancel", onClick = onDismiss)
@@ -1946,7 +1946,7 @@ private fun LiveStreamSettingsDialog(
             )
         },
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(text = "Resolution", style = RosieType.RowTitleMedium, color = c.inkPrimary)
                 RosieSegmentedPill(
@@ -1959,7 +1959,7 @@ private fun LiveStreamSettingsDialog(
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(text = "Frame Rate (FPS)", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                Text(text = "Frame Rate", style = RosieType.RowTitleMedium, color = c.inkPrimary)
                 RosieSegmentedPill(
                     labels = fpsChoices.map { "$it" },
                     selectedIndex = fpsIdx,
@@ -1970,7 +1970,7 @@ private fun LiveStreamSettingsDialog(
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(text = "Hardware Codec", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                Text(text = "Codec", style = RosieType.RowTitleMedium, color = c.inkPrimary)
                 RosieSegmentedPill(
                     labels = codecChoices.map { it.label },
                     selectedIndex = codecIdx,
@@ -1982,11 +1982,6 @@ private fun LiveStreamSettingsDialog(
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(text = "Network Profile", style = RosieType.RowTitleMedium, color = c.inkPrimary)
-                Text(
-                    text = netProfile.subtitle,
-                    style = RosieType.Caption,
-                    color = c.inkSecondary,
-                )
                 RosieSegmentedPill(
                     labels = netProfileChoices.map { it.label },
                     selectedIndex = netProfileChoices.indexOf(netProfile).coerceAtLeast(0),
@@ -1998,15 +1993,32 @@ private fun LiveStreamSettingsDialog(
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(text = "Monitor Mode", style = RosieType.RowTitleMedium, color = c.inkPrimary)
-                Text(
-                    text = displayMode.subtitle,
-                    style = RosieType.Caption,
-                    color = c.inkSecondary,
-                )
                 RosieSegmentedPill(
                     labels = displayModeChoices.map { it.label },
                     selectedIndex = displayModeChoices.indexOf(displayMode).coerceAtLeast(0),
                     onSelect = { idx -> displayMode = displayModeChoices[idx] },
+                    fillWidth = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(text = "Frame Pacing", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                RosieSegmentedPill(
+                    labels = pacingChoices.map { it.label },
+                    selectedIndex = pacingChoices.indexOf(framePacingMode).coerceAtLeast(0),
+                    onSelect = { idx -> framePacingMode = pacingChoices[idx] },
+                    fillWidth = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(text = "Display Scaling", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                RosieSegmentedPill(
+                    labels = scaleChoices.map { it.label },
+                    selectedIndex = scaleChoices.indexOf(scaleMode).coerceAtLeast(0),
+                    onSelect = { idx -> scaleMode = scaleChoices[idx] },
                     fillWidth = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -2017,15 +2029,7 @@ private fun LiveStreamSettingsDialog(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(text = "Adaptive Bitrate Range", style = RosieType.RowTitleMedium, color = c.inkPrimary)
-                    Text(
-                        text = if (autoBitrate) "Adapts smoothly between min and max Mbps on latency" else "Locks fixed target quality at max Mbps",
-                        style = RosieType.Caption,
-                        color = c.inkSecondary,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
+                Text(text = "Adaptive Bitrate", style = RosieType.RowTitleMedium, color = c.inkPrimary)
                 RosieSwitch(
                     checked = autoBitrate,
                     onCheckedChange = { autoBitrate = it },
@@ -2046,7 +2050,7 @@ private fun LiveStreamSettingsDialog(
             }
 
             RosieContinuousSlider(
-                label = if (autoBitrate) "Maximum Bitrate (up to 500 Mbps)" else "Target Bitrate (up to 500 Mbps)",
+                label = if (autoBitrate) "Maximum Bitrate" else "Target Bitrate",
                 valueText = BitrateSliderCurve.formatMbps(maxMbps),
                 value = BitrateSliderCurve.mbpsToSlider(maxMbps),
                 range = 0f..1f,
@@ -2062,131 +2066,7 @@ private fun LiveStreamSettingsDialog(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(text = "Performance Debug HUD", style = RosieType.RowTitleMedium, color = c.inkPrimary)
-                    Text(
-                        text = "Click-through live FPS, Enc/Net/Dec latency, bitrate, FEC & drop overlay",
-                        style = RosieType.Caption,
-                        color = c.inkSecondary,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                RosieSwitch(
-                    checked = debugHudEnabled,
-                    onCheckedChange = onToggleDebugHud,
-                )
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(text = "Display Scaling", style = RosieType.RowTitleMedium, color = c.inkPrimary)
-                Text(
-                    text = if (scaleMode == StreamScaleMode.FIT) {
-                        "Shows the full desktop aspect ratio with zero cropping"
-                    } else {
-                        "Fills your tablet screen edge-to-edge (pinch out anytime to see edges)"
-                    },
-                    style = RosieType.Caption,
-                    color = c.inkSecondary,
-                )
-                RosieSegmentedPill(
-                    labels = scaleChoices.map { it.label },
-                    selectedIndex = scaleChoices.indexOf(scaleMode).coerceAtLeast(0),
-                    onSelect = { idx -> scaleMode = scaleChoices[idx] },
-                    fillWidth = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(text = "10-bit Color (P010)", style = RosieType.RowTitleMedium, color = c.inkPrimary)
-                    Text(
-                        text = "Smoother dark-UI gradients on AV1 / HEVC Main10 (auto-falls back to 8-bit)",
-                        style = RosieType.Caption,
-                        color = c.inkSecondary,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                RosieSwitch(
-                    checked = hdr10Bit,
-                    onCheckedChange = { hdr10Bit = it },
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(text = "Keep Screen Awake", style = RosieType.RowTitleMedium, color = c.inkPrimary)
-                    Text(
-                        text = "Prevents tablet/phone display sleep while watching video or gaming",
-                        style = RosieType.Caption,
-                        color = c.inkSecondary,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                RosieSwitch(
-                    checked = keepScreenAwake,
-                    onCheckedChange = { keepScreenAwake = it },
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(text = "Match Tablet Aspect", style = RosieType.RowTitleMedium, color = c.inkPrimary)
-                    Text(
-                        text = "Virtual display adapts to your device aspect ratio (0 black bars, 0 crop)",
-                        style = RosieType.Caption,
-                        color = c.inkSecondary,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                RosieSwitch(
-                    checked = matchDeviceAspect,
-                    onCheckedChange = { matchDeviceAspect = it },
-                )
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(text = "Frame Pacing", style = RosieType.RowTitleMedium, color = c.inkPrimary)
-                Text(
-                    text = framePacingMode.subtitle,
-                    style = RosieType.Caption,
-                    color = c.inkSecondary,
-                )
-                RosieSegmentedPill(
-                    labels = pacingChoices.map { it.label },
-                    selectedIndex = pacingChoices.indexOf(framePacingMode).coerceAtLeast(0),
-                    onSelect = { idx -> framePacingMode = pacingChoices[idx] },
-                    fillWidth = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(text = "Multi-Slice Parallel Decode", style = RosieType.RowTitleMedium, color = c.inkPrimary)
-                    Text(
-                        text = "Encodes 4 parallel slices per frame for faster VPU decode (turn OFF if older device stutters)",
-                        style = RosieType.Caption,
-                        color = c.inkSecondary,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
+                Text(text = "Multi-Slice Decode", style = RosieType.RowTitleMedium, color = c.inkPrimary)
                 RosieSwitch(
                     checked = multiSliceEncode,
                     onCheckedChange = { multiSliceEncode = it },
@@ -2198,18 +2078,58 @@ private fun LiveStreamSettingsDialog(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(text = "Crisp Text (4:4:4 Chroma)", style = RosieType.RowTitleMedium, color = c.inkPrimary)
-                    Text(
-                        text = "Razor-sharp small IDE/terminal text on 2nd monitor (auto-falls back to 4:2:0 if unsupported)",
-                        style = RosieType.Caption,
-                        color = c.inkSecondary,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
+                Text(text = "4:4:4 Chroma", style = RosieType.RowTitleMedium, color = c.inkPrimary)
                 RosieSwitch(
                     checked = chroma444,
                     onCheckedChange = { chroma444 = it },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(text = "10-bit Color", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                RosieSwitch(
+                    checked = hdr10Bit,
+                    onCheckedChange = { hdr10Bit = it },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(text = "Match Device Aspect", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                RosieSwitch(
+                    checked = matchDeviceAspect,
+                    onCheckedChange = { matchDeviceAspect = it },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(text = "Keep Screen Awake", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                RosieSwitch(
+                    checked = keepScreenAwake,
+                    onCheckedChange = { keepScreenAwake = it },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(text = "Debug HUD", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                RosieSwitch(
+                    checked = debugHudEnabled,
+                    onCheckedChange = onToggleDebugHud,
                 )
             }
         }
@@ -2226,8 +2146,7 @@ private fun CodecPickerDialog(
 ) {
     val c = LocalRosieColors.current
     RosieModalDialog(
-        title = "Video Codec",
-        subtitle = "Auto picks the fastest hardware encoder & low-latency decoder on both devices",
+        title = "Codec",
         onDismiss = onDismiss,
         footer = {
             RosiePrimaryButton(text = "Done", onClick = onDismiss)
@@ -2242,12 +2161,10 @@ private fun CodecPickerDialog(
                     ScreenCodecChoice.H264 -> hello?.hasExtCap(VwpProtocol.EXT_CAP_H264) == true
                 }
                 val isSelected = selected == choice
-                val sub = when (choice) {
-                    ScreenCodecChoice.AUTO -> "Active: ${VwpProtocol.screenCodecName(negotiatedCodec)} (prefers AV1 → H.265 → H.264)"
-                    ScreenCodecChoice.AV1 -> if (hostSupports) "Best quality per KB · Hardware VA-API / MediaCodec" else "Not reported by host"
-                    ScreenCodecChoice.HEVC -> if (hostSupports) "Ultra-low latency · 10-bit capable hardware codec" else "Not reported by host"
-                    ScreenCodecChoice.H264 -> if (hostSupports) "Universal hardware compatibility" else "Not reported by host"
-                    ScreenCodecChoice.JPEG -> "Zero-dependency dirty-rect tile fallback"
+                val sub = when {
+                    choice == ScreenCodecChoice.AUTO -> VwpProtocol.screenCodecName(negotiatedCodec)
+                    !hostSupports -> "Unavailable"
+                    else -> ""
                 }
                 Surface(
                     onClick = { onSelect(choice) },
@@ -2257,20 +2174,21 @@ private fun CodecPickerDialog(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = choice.label,
-                                style = if (isSelected) RosieType.RowTitleMedium else RosieType.RowTitle,
-                                color = if (hostSupports) c.inkPrimary else c.inkMuted,
-                            )
+                        Text(
+                            text = choice.label,
+                            style = if (isSelected) RosieType.RowTitleMedium else RosieType.RowTitle,
+                            color = if (hostSupports) c.inkPrimary else c.inkMuted,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (sub.isNotEmpty()) {
                             Text(
                                 text = sub,
                                 style = RosieType.Caption,
-                                color = if (hostSupports) c.inkSecondary else c.inkMuted,
+                                color = c.inkMuted,
                             )
                         }
                         if (isSelected) {
@@ -2422,7 +2340,6 @@ private fun WindowPickerDialog(
     val c = LocalRosieColors.current
     RosieModalDialog(
         title = "Desktop & Windows",
-        subtitle = "Select full desktop or stream a single window",
         onDismiss = onDismiss,
         footer = {
             RosieSecondaryButton(text = "Refresh", icon = RosieIconId.REFRESH, onClick = onRefresh)
@@ -2432,7 +2349,7 @@ private fun WindowPickerDialog(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             WindowPickerRow(
                 title = "Full Desktop",
-                subtitle = "Stream entire monitor",
+                subtitle = "",
                 selected = activeWinId == 0L,
                 focused = false,
                 onClick = { onSelectStream(0L, "") },

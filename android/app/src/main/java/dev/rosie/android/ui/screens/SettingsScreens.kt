@@ -134,7 +134,6 @@ fun SettingsHubScreen(
                     RosieRowDivider(startIndent = 50.dp)
                     RosieSettingsRow(
                         title = "Smart Home bridges",
-                        subtitle = "MQTT & Home Assistant",
                         value = bridgeValue,
                         leadingIcon = RosieIconId.PLUG,
                         showChevron = true,
@@ -147,7 +146,6 @@ fun SettingsHubScreen(
                 RosieGroupedSection(title = "Intelligence") {
                     RosieSettingsRow(
                         title = "Model Studio",
-                        subtitle = "Role bindings, models, controls & providers",
                         value = state.activeChatModel?.displayName ?: "${state.modelRegistry.models.size} models",
                         leadingIcon = RosieIconId.BRAIN,
                         leadingTint = c.accent,
@@ -186,7 +184,6 @@ fun SettingsHubScreen(
                     RosieRowDivider(startIndent = 50.dp)
                     RosieToggleRow(
                         title = "Live Stream Debug HUD",
-                        subtitle = "Show click-through FPS, Enc/Net/Dec latency, bitrate, FEC & drop telemetry",
                         checked = state.cfg.liveDebugHud,
                         onCheckedChange = { enabled ->
                             controller.hub.updateConfig { it.copy(liveDebugHud = enabled) }
@@ -299,7 +296,6 @@ fun ServerSettingsScreen(
             RosieGroupedSection(title = "Quick pair") {
                 RosieSettingsRow(
                     title = "Scan desktop QR code",
-                    subtitle = "Open Rosie Settings -> Companion App on desktop",
                     leadingIcon = RosieIconId.QR_CODE,
                     leadingTint = c.accent,
                     showChevron = true,
@@ -308,7 +304,6 @@ fun ServerSettingsScreen(
                 RosieRowDivider(startIndent = 50.dp)
                 RosieSettingsRow(
                     title = "Paste rosie:// pairing link",
-                    subtitle = "Works over LAN, Tailscale, or WireGuard",
                     leadingIcon = RosieIconId.LINK,
                     showChevron = true,
                     onClick = { showPasteDialog = true },
@@ -379,7 +374,6 @@ fun ServerSettingsScreen(
         var uriText by remember { mutableStateOf("") }
         RosieModalDialog(
             title = "Paste pairing link",
-            subtitle = "Works over LAN, Tailscale, or WireGuard",
             onDismiss = { showPasteDialog = false },
             footer = {
                 RosieSecondaryButton(text = "Cancel", onClick = { showPasteDialog = false })
@@ -551,7 +545,6 @@ fun AppearanceScreen(
             if (state.cfg.palette.equals("custom", true)) {
                 RosieGroupedSection(
                     title = "Custom 3-color studio",
-                    footer = "Customize Start, Mid, and Glow hues — mirrors desktop Rosie's 3-color ambient wash.",
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -660,15 +653,6 @@ fun AppearanceScreen(
                                 controller.hub.updateConfig { it.copy(motionMode = motionKeys[idx]) }
                             },
                         )
-                        Text(
-                            text = when (state.cfg.motionMode.lowercase()) {
-                                "reduced" -> "Disables page slides and scaling for calm instant transitions."
-                                "full" -> "Always enables human-paced page transitions and Live blending."
-                                else -> "Follows your Android accessibility “Remove animations” setting."
-                            },
-                            style = RosieType.Caption,
-                            color = c.inkMuted,
-                        )
                     }
                 }
             }
@@ -725,14 +709,12 @@ fun VoiceSettingsScreen(
             RosieGroupedSection(title = "Phone playback") {
                 RosieToggleRow(
                     title = "Spoken replies on phone",
-                    subtitle = "Play Supertonic TTS replies through your phone speaker or earbuds",
                     checked = state.cfg.ttsEnabled,
                     onCheckedChange = { on -> controller.hub.updateConfig { it.copy(ttsEnabled = on) } },
                 )
                 RosieRowDivider()
                 RosieToggleRow(
                     title = "Hands-free auto-send",
-                    subtitle = "Automatically send when you finish speaking",
                     checked = state.cfg.autoSendVoice,
                     onCheckedChange = { on -> controller.hub.updateConfig { it.copy(autoSendVoice = on) } },
                 )
@@ -798,7 +780,6 @@ fun VoiceSettingsScreen(
                 RosieRowDivider()
                 RosieToggleRow(
                     title = "Desktop \"Hey Rosie\" wake word",
-                    subtitle = "Syncs with your desktop daemon",
                     checked = state.serverSettings.wakeEnabled,
                     onCheckedChange = { on ->
                         controller.hub.updateServerSetting("wake", if (on) "1" else "0")
@@ -853,7 +834,6 @@ fun KeyboardSettingsScreen(
                 RosieRowDivider(startIndent = 50.dp)
                 RosieSettingsRow(
                     title = "Enable Rosie Voice Keyboard",
-                    subtitle = "Opens Android Input Method settings",
                     leadingIcon = RosieIconId.KEYBOARD,
                     showChevron = true,
                     onClick = {
@@ -905,7 +885,6 @@ fun KeyboardSettingsScreen(
                 RosieRowDivider()
                 RosieToggleRow(
                     title = "Voice editing commands",
-                    subtitle = "e.g. \"scratch that\", \"new paragraph\"",
                     checked = state.cfg.commandsEnabled,
                     onCheckedChange = { on -> controller.hub.updateConfig { it.copy(commandsEnabled = on) } },
                 )
@@ -977,7 +956,6 @@ fun PrivacySettingsScreen(
             RosieGroupedSection(title = "Session privacy") {
                 RosieToggleRow(
                     title = "Incognito mode",
-                    subtitle = "No disk persistence, no memory writes, violet privacy halo",
                     leadingIcon = RosieIconId.INCOGNITO,
                     leadingTint = c.incognito,
                     activeColor = c.incognito,
@@ -989,8 +967,7 @@ fun PrivacySettingsScreen(
                 )
                 RosieRowDivider(startIndent = 50.dp)
                 RosieToggleRow(
-                    title = "Encrypt new vault files at rest",
-                    subtitle = "Off by default so files stay plain on your server disk; turn on for AES-256-GCM encryption",
+                    title = "Encrypt vault files at rest",
                     leadingIcon = RosieIconId.LOCK,
                     leadingTint = c.accent,
                     checked = state.serverSettings.vaultEncryptDefault,
@@ -1011,8 +988,7 @@ fun PrivacySettingsScreen(
 
             val dbs = state.dbStats
             RosieGroupedSection(
-                title = "Unified SQLite database",
-                footer = "All Drop-Vault metadata, Meetings, Chats, Memory, History, Profiles, and Smart Home state live in one ACID WAL database on your Rosie server.",
+                title = "Database",
             ) {
                 val dbHealth = when {
                     !state.connected -> "Offline"
@@ -1037,11 +1013,9 @@ fun PrivacySettingsScreen(
 
             RosieGroupedSection(
                 title = "Emergency",
-                footer = "Panic Lock immediately stops any running desktop agent, ends active chat sessions, and enables incognito lock.",
             ) {
                 RosieSettingsRow(
                     title = "Activate Panic Lock",
-                    subtitle = "Immediately halt desktop tasks and lock session",
                     leadingIcon = RosieIconId.LOCK,
                     leadingTint = c.coral,
                     titleColor = c.coral,
