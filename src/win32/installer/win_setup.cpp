@@ -1,17 +1,22 @@
 /* Rosie for Windows — Native C++17 Direct2D/DirectWrite Setup & Manager (`RosieSetup.exe`).
  *
- * Clean, minimal, DPI-aware Obsidian Silk installer:
- *  - Per-Monitor V2 DPI scaling + hardware Direct2D/DirectWrite vector UI (no GDI blur)
- *  - Native folder browser (`SHBrowseForFolderW`) preserving chosen path across presets
- *  - Real recursive directory creation, `miniz` ZIP extraction, UAC-isolated firewall/driver pass
- *  - Verified `rosie.exe` placement + TLS 1.3 cert/token generation + live Pairing QR
- *  - Supports `--manage`, `--uninstall`, `--apply-admin`, and `--headless-test <dir>`
+ * Designed strictly to Rosie's Obsidian Silk design language:
+ *  - Heroic floating monolithic Wild-Rose mascot (exact Catmull-Rom cubic Bezier port of
+ *    `mascot_render.c`, ZERO circle/card/box behind it, live spring-physics reactions)
+ *  - Per-Monitor V2 DPI + pixel-snapped layout + refined Light/Regular DirectWrite typography
+ *    (Segoe UI Variable Text -> Segoe UI -> Inter -> Noto Sans) with ClearType antialiasing
+ *  - 60-144 Hz high-precision QPC animation loop with `RosieSpring` sliding segmented pills,
+ *    tactile animated toggle switches, smooth page glide transitions & spring progress bar
+ *  - Granular control (Preset, AI Model, Palette, Language, Folder browser, individual toggles)
+ *  - Real recursive directory creation, `miniz` ZIP extraction, UAC-isolated admin pass,
+ *    TLS 1.3 cert + Secret Key + Host Key + live Pairing QR
  */
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 
 #include <windows.h>
+#include <mmsystem.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include <dwmapi.h>
@@ -25,6 +30,7 @@ extern "C" {
 #include "core/rosie_config.h"
 #include "core/rosie_installer_plan.h"
 #include "core/rosie_mascot.h"
+#include "core/rosie_physics.h"
 #include "core/rosie_qr.h"
 #include "core/rosie_remote.h"
 #include "core/rosie_tls.h"
@@ -39,8 +45,13 @@ extern "C" {
 #include <stdlib.h>
 #include <string.h>
 
-static constexpr float WIN_DIP_W = 680.0f;
-static constexpr float WIN_DIP_H = 510.0f;
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static constexpr float WIN_DIP_W  = 780.0f;
+static constexpr float WIN_DIP_H  = 520.0f;
+static constexpr float LEFT_COL_W = 248.0f;
 static constexpr UINT_PTR SETUP_TIMER = 1;
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -55,7 +66,7 @@ static constexpr UINT_PTR SETUP_TIMER = 1;
 
 enum SetupPage {
     PAGE_WELCOME = 0,
-    PAGE_CUSTOMIZE,
+    PAGE_COMPONENTS,
     PAGE_INSTALLING,
     PAGE_DONE,
     PAGE_UNINSTALL
@@ -63,21 +74,38 @@ enum SetupPage {
 
 enum HitId {
     HIT_NONE = 0,
+    HIT_MASCOT,
     HIT_CLOSE,
+    HIT_MINIMIZE,
+    HIT_NAV_SETUP,
+    HIT_NAV_COMPONENTS,
     HIT_BROWSE,
-    HIT_PRESET_FULL,
-    HIT_PRESET_STREAM,
-    HIT_PRESET_CUSTOM,
-    HIT_CUSTOMIZE,
+    HIT_PRESET_0,
+    HIT_PRESET_1,
+    HIT_PRESET_2,
+    HIT_MODEL_0,
+    HIT_MODEL_1,
+    HIT_MODEL_2,
+    HIT_PAL_0,
+    HIT_PAL_1,
+    HIT_PAL_2,
+    HIT_PAL_3,
+    HIT_PAL_4,
+    HIT_LANG_0,
+    HIT_LANG_1,
+    HIT_LANG_2,
+    HIT_LANG_3,
+    HIT_TOG_0, /* Wake Word */
+    HIT_TOG_1, /* 2nd Monitor Driver */
+    HIT_TOG_2, /* Gamepad Driver */
+    HIT_TOG_3, /* PC Mic Bridge */
+    HIT_TOG_4, /* Windows Firewall */
+    HIT_TOG_5, /* Browser Bridge */
+    HIT_TOG_6, /* Auto-Start */
+    HIT_TOG_7, /* Host Server */
+    HIT_NEXT_COMP,
     HIT_BACK,
     HIT_INSTALL,
-    HIT_TOG_WAKE,
-    HIT_TOG_VDD,
-    HIT_TOG_VIGEM,
-    HIT_TOG_VMIC,
-    HIT_TOG_FIREWALL,
-    HIT_TOG_BROWSER,
-    HIT_TOG_AUTOSTART,
     HIT_COPY_LINK,
     HIT_COPY_SECRET,
     HIT_COPY_HOSTKEY,
@@ -85,55 +113,97 @@ enum HitId {
     HIT_DO_UNINSTALL
 };
 
+struct PaletteChoice {
+    const char *key;
+    float r, g, b;
+};
+
+static constexpr PaletteChoice kPalettes[5] = {
+    { "rose",     0.902f, 0.376f, 0.545f }, /* Wild Rose */
+    { "ocean",    0.349f, 0.659f, 0.941f }, /* Ocean */
+    { "sage",     0.365f, 0.784f, 0.616f }, /* Sage */
+    { "amber",    0.941f, 0.624f, 0.278f }, /* Amber */
+    { "obsidian", 0.855f, 0.875f, 0.918f }, /* Chalk */
+};
+
+static constexpr const char *kLangCodes[4]  = { "en", "tr", "de", "fr" };
+static constexpr const char *kLangLabels[4] = { "EN", "TR", "DE", "FR" };
+
 struct HitBox {
     D2D1_RECT_F rc;
     int         id;
 };
 
 struct SetupApp {
-    HWND                  hwnd;
-    float                 dpi_scale;
-    ID2D1Factory         *d2d_fac;
-    ID2D1HwndRenderTarget *rt;
-    ID2D1SolidColorBrush *brush;
-    IDWriteFactory       *dw_fac;
-    IDWriteTextFormat    *fmt_title;
-    IDWriteTextFormat    *fmt_body;
-    IDWriteTextFormat    *fmt_body_bold;
-    IDWriteTextFormat    *fmt_small;
-    IDWriteTextFormat    *fmt_mono;
+    HWND                    hwnd;
+    float                   dpi_scale;
+    ID2D1Factory           *d2d_fac;
+    ID2D1HwndRenderTarget  *rt;
+    ID2D1SolidColorBrush   *brush;
+    ID2D1StrokeStyle       *round_stroke;
+    IDWriteFactory         *dw_fac;
+    wchar_t                 font_family[64];
+    IDWriteTextFormat      *fmt_hero;
+    IDWriteTextFormat      *fmt_section;
+    IDWriteTextFormat      *fmt_body;
+    IDWriteTextFormat      *fmt_medium;
+    IDWriteTextFormat      *fmt_small;
+    IDWriteTextFormat      *fmt_mono;
 
-    SetupPage             page;
-    RosieHostHardware     hw;
-    RosieInstallPlan      plan;
-    RosieMascotEngine     mascot;
-    int                   hover_id;
-    HitBox                hits[28];
-    int                   hit_count;
+    SetupPage               page;
+    RosieHostHardware       hw;
+    RosieInstallPlan        plan;
+    RosieMascotEngine       mascot;
+    int                     palette_idx;
+    int                     lang_idx;
+    int                     hover_id;
+    int                     press_id;
+    float                   mouse_x_dip;
+    float                   mouse_y_dip;
+    HitBox                  hits[48];
+    int                     hit_count;
 
-    CRITICAL_SECTION      mu;
-    HANDLE                worker;
-    volatile LONG         progress_pct;
-    char                  status_msg[256];
-    char                  error_msg[256];
-    bool                  install_ok;
+    /* Smooth spring-physics UI animations (60-144 Hz real dt) */
+    int64_t                 last_frame_us;
+    RosieSpring             sp_preset;
+    RosieSpring             sp_model;
+    RosieSpring             sp_lang;
+    RosieSpring             sp_page_alpha;
+    RosieSpring             sp_page_y;
+    RosieSpring             sp_progress;
+    RosieSpring             sp_tog[8];
+    RosieSpring             sp_accent_r;
+    RosieSpring             sp_accent_g;
+    RosieSpring             sp_accent_b;
+    double                  mascot_pulse;
+    bool                    mascot_wake_pulse;
+    bool                    mascot_blink_pulse;
 
-    RosieQr               pair_qr;
-    bool                  pair_qr_valid;
-    char                  pair_uri[512];
-    char                  pair_ip[64];
-    char                  secret_key[128];
-    char                  host_key[65];
-    char                  toast_msg[128];
-    ULONGLONG             toast_until_ms;
+    /* Async install worker */
+    CRITICAL_SECTION        mu;
+    HANDLE                  worker;
+    volatile LONG           progress_pct;
+    char                    status_msg[256];
+    char                    error_msg[256];
+    bool                    install_ok;
 
-    bool                  manage_mode;
-    bool                  uninstall_mode;
+    /* Live pairing state */
+    RosieQr                 pair_qr;
+    bool                    pair_qr_valid;
+    char                    pair_uri[512];
+    char                    pair_ip[64];
+    char                    secret_key[128];
+    char                    host_key[65];
+    char                    toast_msg[128];
+    ULONGLONG               toast_until_ms;
+
+    bool                    manage_mode;
+    bool                    uninstall_mode;
 };
 
 static SetupApp g_s;
 
-/* ---------------- UTF-8 / UTF-16 & DPI Utilities ---------------- */
+/* ---------------- UTF-8 / UTF-16, Pixel Snapping & DPI ---------------- */
 
 static int utf8_to_wide(const char *u8, wchar_t *out, int cap) {
     if (!u8 || !out || cap <= 0) return 0;
@@ -147,12 +217,25 @@ static int wide_to_utf8(const wchar_t *ws, char *out, int cap) {
     return WideCharToMultiByte(CP_UTF8, 0, ws, -1, out, cap, NULL, NULL);
 }
 
+static float snap(const SetupApp *a, float dip) {
+    float s = (a && a->dpi_scale > 0.5f) ? a->dpi_scale : 1.0f;
+    return floorf(dip * s + 0.5f) / s;
+}
+
+static D2D1_RECT_F snap_rect(const SetupApp *a, float l, float t, float r, float b) {
+    return D2D1::RectF(snap(a, l), snap(a, t), snap(a, r), snap(a, b));
+}
+
+static double clamp01(double v) {
+    return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+}
+
 static void init_per_monitor_dpi(void) {
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     if (u32) {
         typedef BOOL (WINAPI *SetCtxFn)(HANDLE);
         SetCtxFn fn = (SetCtxFn)(void *)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
-        if (fn && fn((HANDLE)(intptr_t)-4)) return; /* PER_MONITOR_AWARE_V2 */
+        if (fn && fn((HANDLE)(intptr_t)-4)) return;
     }
     SetProcessDPIAware();
 }
@@ -186,7 +269,6 @@ static bool copy_file_u8(const char *src, const char *dst) {
     if (utf8_to_wide(src, ws, (int)(sizeof(ws) / sizeof(ws[0]))) <= 1) return false;
     if (utf8_to_wide(dst, wd, (int)(sizeof(wd) / sizeof(wd[0]))) <= 1) return false;
     if (CopyFileW(ws, wd, FALSE)) return true;
-    /* Retry once after asking any running rosie.exe to exit cleanly if target binary is locked */
     Sleep(150);
     return CopyFileW(ws, wd, FALSE) != 0;
 }
@@ -224,7 +306,7 @@ static void resolve_appdata_dir(char *out, size_t cap) {
     }
 }
 
-/* ---------------- Hardware, Driver & Browser Detection ---------------- */
+/* ---------------- Hardware & Driver Detection ---------------- */
 
 static bool reg_key_exists(HKEY root, const char *subkey) {
     HKEY hk = NULL;
@@ -237,7 +319,7 @@ static bool reg_key_exists(HKEY root, const char *subkey) {
 
 static void detect_host_hardware(RosieHostHardware *hw) {
     memset(hw, 0, sizeof(*hw));
-    rosie_strlcpy(hw->gpu_name, "Standard Display Adapter", sizeof(hw->gpu_name));
+    rosie_strlcpy(hw->gpu_name, "Display Adapter", sizeof(hw->gpu_name));
 
     IDXGIFactory *fac = NULL;
     if (SUCCEEDED(CreateDXGIFactory(__uuidof(IDXGIFactory), (void **)&fac)) && fac) {
@@ -306,7 +388,7 @@ static void detect_host_hardware(RosieHostHardware *hw) {
     }
 }
 
-/* ---------------- Clipboard, Download, ZIP Extract & Admin Tasks ---------------- */
+/* ---------------- Clipboard, Folder Picker, Download, ZIP & Admin ---------------- */
 
 static bool setup_copy_utf8(HWND owner, const char *utf8) {
     if (!utf8 || !*utf8) return false;
@@ -347,7 +429,6 @@ static bool browse_install_dir(HWND owner, char *dir_io, size_t cap) {
     if (SHGetPathFromIDListW(pidl, wpath)) {
         char chosen[260] = "";
         if (wide_to_utf8(wpath, chosen, (int)sizeof(chosen)) > 1) {
-            /* If user chose a parent directory that does not end with \Rosie, append \Rosie cleanly */
             size_t len = strlen(chosen);
             while (len > 3u && (chosen[len - 1] == '\\' || chosen[len - 1] == '/')) {
                 chosen[--len] = '\0';
@@ -479,7 +560,7 @@ static bool extract_zip_safe(const char *zip_path, const char *dest_dir) {
         mz_zip_archive_file_stat st;
         if (!mz_zip_reader_file_stat(&za, i, &st)) continue;
         if (strstr(st.m_filename, "..") != NULL || st.m_filename[0] == '/' || st.m_filename[0] == '\\') {
-            continue; /* Zip-Slip protection */
+            continue;
         }
         char full[512];
         snprintf(full, sizeof(full), "%s\\%s", dest_dir, st.m_filename);
@@ -547,9 +628,7 @@ static void apply_admin_tasks(bool do_fw, bool do_vigem, bool do_vdd, bool do_vm
     if (do_vigem && cache_dir && *cache_dir) {
         char exe_p[400];
         snprintf(exe_p, sizeof(exe_p), "%s\\ViGEmBus_1.22.0_setup.exe", cache_dir);
-        if (file_exists_u8(exe_p)) {
-            (void)run_hidden_cmd_u8(exe_p, "/qn /norestart");
-        }
+        if (file_exists_u8(exe_p)) (void)run_hidden_cmd_u8(exe_p, "/qn /norestart");
     }
     if (do_vdd && cache_dir && *cache_dir) {
         char vdd_dir[400], inf_p[512] = "";
@@ -587,7 +666,6 @@ static void setup_set_progress(SetupApp *a, int pct, const char *msg) {
     InterlockedExchange(&a->progress_pct, pct);
     rosie_strlcpy(a->status_msg, msg, sizeof(a->status_msg));
     LeaveCriticalSection(&a->mu);
-    if (a->hwnd) InvalidateRect(a->hwnd, NULL, FALSE);
 }
 
 static bool locate_source_rosie_exe(const char *self_dir, const char *install_dir, char *out, size_t cap) {
@@ -601,6 +679,14 @@ static bool locate_source_rosie_exe(const char *self_dir, const char *install_di
     return false;
 }
 
+static void transition_to_page(SetupApp *a, SetupPage next) {
+    if (a->page == next) return;
+    a->page = next;
+    rosie_spring_reset(&a->sp_page_alpha, 0.0);
+    rosie_spring_reset(&a->sp_page_y, 14.0);
+    a->mascot_pulse = 1.0;
+}
+
 static bool run_install_pipeline(SetupApp *a, bool skip_uac_and_net) {
     const RosieInstallPlan *p = &a->plan;
     if (!rosie_inst_validate_dir(p->install_dir)) {
@@ -611,7 +697,7 @@ static bool run_install_pipeline(SetupApp *a, bool skip_uac_and_net) {
         return false;
     }
 
-    setup_set_progress(a, 12, "Creating folders...");
+    setup_set_progress(a, 14, "Creating folders");
     char cache_dir[340], appdata[260], cfg_dir[340], cfg_path[380];
     snprintf(cache_dir, sizeof(cache_dir), "%s\\cache", p->install_dir);
     resolve_appdata_dir(appdata, sizeof(appdata));
@@ -626,7 +712,7 @@ static bool run_install_pipeline(SetupApp *a, bool skip_uac_and_net) {
         return false;
     }
 
-    setup_set_progress(a, 28, "Installing rosie.exe...");
+    setup_set_progress(a, 30, "Installing Rosie");
     wchar_t wself[MAX_PATH] = L"";
     GetModuleFileNameW(NULL, wself, MAX_PATH);
     char self_path[340] = "", self_dir[340] = "";
@@ -641,11 +727,9 @@ static bool run_install_pipeline(SetupApp *a, bool skip_uac_and_net) {
 
     bool have_exe = locate_source_rosie_exe(self_dir, p->install_dir, src_exe, sizeof(src_exe));
     if (have_exe) {
-        if (!rosie_str_ieq(src_exe, dst_exe)) {
-            have_exe = copy_file_u8(src_exe, dst_exe);
-        }
+        if (!rosie_str_ieq(src_exe, dst_exe)) have_exe = copy_file_u8(src_exe, dst_exe);
     } else if (!skip_uac_and_net) {
-        setup_set_progress(a, 34, "Downloading rosie.exe...");
+        setup_set_progress(a, 36, "Downloading Rosie");
         have_exe = winhttp_download_file(
             "https://github.com/polatefekaya/rosie/releases/latest/download/rosie.exe",
             dst_exe, ""
@@ -654,21 +738,19 @@ static bool run_install_pipeline(SetupApp *a, bool skip_uac_and_net) {
 
     if (!have_exe || !file_exists_u8(dst_exe)) {
         EnterCriticalSection(&a->mu);
-        rosie_strlcpy(a->error_msg, "rosie.exe not found next to RosieSetup.exe", sizeof(a->error_msg));
+        rosie_strlcpy(a->error_msg, "Place rosie.exe next to RosieSetup.exe", sizeof(a->error_msg));
         a->install_ok = false;
         LeaveCriticalSection(&a->mu);
         return false;
     }
 
-    if (!rosie_str_ieq(self_path, dst_setup)) {
-        (void)copy_file_u8(self_path, dst_setup);
-    }
+    if (!rosie_str_ieq(self_path, dst_setup)) (void)copy_file_u8(self_path, dst_setup);
 
     if (!skip_uac_and_net) {
         if (p->install_vigem && !a->hw.has_vigem) {
             const RosieDriverArtifact *art = rosie_inst_driver_by_id("vigem");
             if (art) {
-                setup_set_progress(a, 46, "Fetching gamepad driver...");
+                setup_set_progress(a, 48, "Fetching gamepad driver");
                 char outp[420];
                 snprintf(outp, sizeof(outp), "%s\\%s", cache_dir, art->cache_filename);
                 if (!file_exists_u8(outp)) (void)winhttp_download_file(art->url, outp, art->sha256_hex);
@@ -677,7 +759,7 @@ static bool run_install_pipeline(SetupApp *a, bool skip_uac_and_net) {
         if (p->install_vdd && !a->hw.has_vdd) {
             const RosieDriverArtifact *art = rosie_inst_driver_by_id("vdd");
             if (art) {
-                setup_set_progress(a, 54, "Fetching 2nd monitor driver...");
+                setup_set_progress(a, 56, "Fetching 2nd monitor driver");
                 char outp[420], exdir[420];
                 snprintf(outp, sizeof(outp), "%s\\%s", cache_dir, art->cache_filename);
                 snprintf(exdir, sizeof(exdir), "%s\\vdd", cache_dir);
@@ -688,7 +770,7 @@ static bool run_install_pipeline(SetupApp *a, bool skip_uac_and_net) {
         if (p->install_vmic && !a->hw.has_vmic_driver) {
             const RosieDriverArtifact *art = rosie_inst_driver_by_id("vmic");
             if (art) {
-                setup_set_progress(a, 62, "Fetching PC mic driver...");
+                setup_set_progress(a, 64, "Fetching PC mic driver");
                 char outp[420], exdir[420];
                 snprintf(outp, sizeof(outp), "%s\\%s", cache_dir, art->cache_filename);
                 snprintf(exdir, sizeof(exdir), "%s\\vmic", cache_dir);
@@ -698,7 +780,7 @@ static bool run_install_pipeline(SetupApp *a, bool skip_uac_and_net) {
         }
 
         if (rosie_inst_plan_needs_elevation(p, &a->hw)) {
-            setup_set_progress(a, 72, "Applying firewall & drivers...");
+            setup_set_progress(a, 74, "Configuring firewall & drivers");
             char args[560];
             snprintf(args, sizeof(args), "--apply-admin %d %d %d %d \"%s\"",
                      p->configure_firewall ? 1 : 0,
@@ -724,13 +806,17 @@ static bool run_install_pipeline(SetupApp *a, bool skip_uac_and_net) {
         }
     }
 
-    setup_set_progress(a, 84, "Writing configuration...");
+    setup_set_progress(a, 86, "Saving configuration");
     if (!file_exists_u8(cfg_path)) {
         char toml[2048];
         size_t tlen = rosie_inst_generate_config_toml(p, toml, sizeof(toml));
         if (tlen > 0u) (void)rosie_fs_write_atomic(cfg_path, toml, tlen);
-    } else if (p->enable_server_on_boot) {
-        (void)rosie_config_write_key(cfg_path, "server", "enabled", "true");
+    } else {
+        (void)rosie_config_write_key(cfg_path, "server", "enabled",
+                                     p->enable_server_on_boot ? "true" : "false");
+        char qpal[40];
+        snprintf(qpal, sizeof(qpal), "\"%s\"", p->palette);
+        (void)rosie_config_write_key(cfg_path, "hud", "palette", qpal);
     }
 
     const char *ukey = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Rosie";
@@ -751,7 +837,7 @@ static bool run_install_pipeline(SetupApp *a, bool skip_uac_and_net) {
                               "Rosie", run_val);
     }
 
-    setup_set_progress(a, 94, "Generating TLS 1.3 keys...");
+    setup_set_progress(a, 95, "Preparing TLS 1.3 keys");
     char *cert_dir = rosie_tls_default_cert_dir();
     char cp[512] = "", kp[512] = "";
     if (cert_dir && rosie_tls_ensure_server_cert(cert_dir, cp, sizeof(cp), kp, sizeof(kp), a->host_key)) {
@@ -779,7 +865,7 @@ static bool run_install_pipeline(SetupApp *a, bool skip_uac_and_net) {
     }
     free(cert_dir);
 
-    setup_set_progress(a, 100, "Installed");
+    setup_set_progress(a, 100, "Ready");
     EnterCriticalSection(&a->mu);
     a->install_ok = true;
     LeaveCriticalSection(&a->mu);
@@ -789,8 +875,7 @@ static bool run_install_pipeline(SetupApp *a, bool skip_uac_and_net) {
 static DWORD WINAPI install_worker_thread(LPVOID ud) {
     SetupApp *a = (SetupApp *)ud;
     (void)run_install_pipeline(a, false);
-    a->page = PAGE_DONE;
-    if (a->hwnd) InvalidateRect(a->hwnd, NULL, FALSE);
+    if (a->hwnd) PostMessageW(a->hwnd, WM_APP + 1, 0, 0);
     return 0;
 }
 
@@ -805,41 +890,40 @@ static void perform_clean_uninstall(SetupApp *a) {
     char exe_p[380];
     snprintf(exe_p, sizeof(exe_p), "%s\\rosie.exe", a->plan.install_dir);
     wchar_t wexe[MAX_PATH * 2];
-    if (utf8_to_wide(exe_p, wexe, (int)(sizeof(wexe) / sizeof(wexe[0]))) > 1) {
-        DeleteFileW(wexe);
-    }
+    if (utf8_to_wide(exe_p, wexe, (int)(sizeof(wexe) / sizeof(wexe[0]))) > 1) DeleteFileW(wexe);
     rosie_strlcpy(a->toast_msg, "Removed", sizeof(a->toast_msg));
-    a->toast_until_ms = GetTickCount64() + 2600ULL;
-    InvalidateRect(a->hwnd, NULL, FALSE);
+    a->toast_until_ms = GetTickCount64() + 2400ULL;
 }
 
-/* ---------------- Direct2D + DirectWrite Clean Obsidian Renderer ---------------- */
+/* ---------------- Direct2D + DirectWrite Typography & Engine ---------------- */
 
-static void d2d_discard_target(SetupApp *a) {
-    if (a->brush) { a->brush->Release(); a->brush = NULL; }
-    if (a->rt)    { a->rt->Release();    a->rt    = NULL; }
-}
-
-static bool d2d_ensure_target(SetupApp *a) {
-    if (a->rt) return true;
-    if (!a->d2d_fac || !a->hwnd) return false;
-    RECT rc;
-    GetClientRect(a->hwnd, &rc);
-    D2D1_SIZE_U sz = D2D1::SizeU((UINT32)(rc.right - rc.left), (UINT32)(rc.bottom - rc.top));
-    D2D1_RENDER_TARGET_PROPERTIES rtp = D2D1::RenderTargetProperties();
-    rtp.dpiX = 96.0f * a->dpi_scale;
-    rtp.dpiY = 96.0f * a->dpi_scale;
-    HRESULT hr = a->d2d_fac->CreateHwndRenderTarget(
-        rtp,
-        D2D1::HwndRenderTargetProperties(a->hwnd, sz, D2D1_PRESENT_OPTIONS_NONE),
-        &a->rt
-    );
-    if (FAILED(hr) || !a->rt) return false;
-    a->rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    a->rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    hr = a->rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &a->brush);
-    if (FAILED(hr)) { d2d_discard_target(a); return false; }
-    return true;
+static void pick_best_font_family(IDWriteFactory *dw, wchar_t out[64]) {
+    /* Prefer crisp modern sans faces that have true Light/Regular weights;
+     * avoid Wine's default Segoe UI -> bold Tahoma fallback when Inter/Noto exist. */
+    static const wchar_t *kCandidates[] = {
+        L"Segoe UI Variable Text",
+        L"Segoe UI Variable",
+        L"Inter",
+        L"Noto Sans",
+        L"Segoe UI",
+        L"Liberation Sans",
+        L"Arial"
+    };
+    IDWriteFontCollection *fc = NULL;
+    if (SUCCEEDED(dw->GetSystemFontCollection(&fc, FALSE)) && fc) {
+        for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); i++) {
+            UINT32 idx = 0;
+            BOOL exists = FALSE;
+            if (SUCCEEDED(fc->FindFamilyName(kCandidates[i], &idx, &exists)) && exists) {
+                wcsncpy(out, kCandidates[i], 63);
+                out[63] = L'\0';
+                fc->Release();
+                return;
+            }
+        }
+        fc->Release();
+    }
+    wcscpy(out, L"Segoe UI");
 }
 
 static IDWriteTextFormat *make_fmt(IDWriteFactory *dw, const wchar_t *family, float sz,
@@ -860,29 +944,177 @@ static IDWriteTextFormat *make_fmt(IDWriteFactory *dw, const wchar_t *family, fl
     return f;
 }
 
+static void d2d_discard_target(SetupApp *a) {
+    if (a->brush) { a->brush->Release(); a->brush = NULL; }
+    if (a->rt)    { a->rt->Release();    a->rt    = NULL; }
+}
+
+static bool d2d_ensure_target(SetupApp *a) {
+    if (a->rt) return true;
+    if (!a->d2d_fac || !a->hwnd) return false;
+    RECT rc;
+    GetClientRect(a->hwnd, &rc);
+    D2D1_SIZE_U sz = D2D1::SizeU((UINT32)(rc.right - rc.left), (UINT32)(rc.bottom - rc.top));
+    D2D1_RENDER_TARGET_PROPERTIES rtp = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+        96.0f * a->dpi_scale,
+        96.0f * a->dpi_scale
+    );
+    HRESULT hr = a->d2d_fac->CreateHwndRenderTarget(
+        rtp,
+        D2D1::HwndRenderTargetProperties(a->hwnd, sz, D2D1_PRESENT_OPTIONS_IMMEDIATELY),
+        &a->rt
+    );
+    if (FAILED(hr) || !a->rt) return false;
+    a->rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    /* ClearType subpixel antialiasing for razor-sharp light/regular fonts on all LCD/OLED panels */
+    a->rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    hr = a->rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &a->brush);
+    if (FAILED(hr)) { d2d_discard_target(a); return false; }
+    return true;
+}
+
 static bool d2d_init(SetupApp *a) {
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &a->d2d_fac))) return false;
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                    (IUnknown **)&a->dw_fac))) {
         return false;
     }
-    a->fmt_title     = make_fmt(a->dw_fac, L"Segoe UI", 21.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
-    a->fmt_body      = make_fmt(a->dw_fac, L"Segoe UI", 14.0f, DWRITE_FONT_WEIGHT_NORMAL,    DWRITE_TEXT_ALIGNMENT_LEADING);
-    a->fmt_body_bold = make_fmt(a->dw_fac, L"Segoe UI", 14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
-    a->fmt_small     = make_fmt(a->dw_fac, L"Segoe UI", 12.5f, DWRITE_FONT_WEIGHT_NORMAL,    DWRITE_TEXT_ALIGNMENT_LEADING);
-    a->fmt_mono      = make_fmt(a->dw_fac, L"Consolas", 12.5f, DWRITE_FONT_WEIGHT_NORMAL,    DWRITE_TEXT_ALIGNMENT_LEADING);
-    return a->fmt_title && a->fmt_body && a->fmt_body_bold && a->fmt_small && a->fmt_mono;
+    D2D1_STROKE_STYLE_PROPERTIES sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.startCap = D2D1_CAP_STYLE_ROUND;
+    sp.endCap   = D2D1_CAP_STYLE_ROUND;
+    sp.lineJoin = D2D1_LINE_JOIN_ROUND;
+    (void)a->d2d_fac->CreateStrokeStyle(sp, NULL, 0, &a->round_stroke);
+
+    pick_best_font_family(a->dw_fac, a->font_family);
+    /* Refined Light & Regular weights ONLY — never Medium/SemiBold/Bold, which snap
+     * to heavy synthetic bold when a system font lacks an intermediate 500 face. */
+    a->fmt_hero    = make_fmt(a->dw_fac, a->font_family, 22.0f, DWRITE_FONT_WEIGHT_LIGHT,   DWRITE_TEXT_ALIGNMENT_LEADING);
+    a->fmt_section = make_fmt(a->dw_fac, a->font_family, 10.5f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING);
+    a->fmt_body    = make_fmt(a->dw_fac, a->font_family, 13.0f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING);
+    a->fmt_medium  = make_fmt(a->dw_fac, a->font_family, 13.0f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING);
+    a->fmt_small   = make_fmt(a->dw_fac, a->font_family, 11.5f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING);
+    a->fmt_mono    = make_fmt(a->dw_fac, L"Consolas",    11.5f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING);
+    return a->fmt_hero && a->fmt_section && a->fmt_body && a->fmt_medium && a->fmt_small && a->fmt_mono;
 }
 
+/* ---------------- Exact Architectural Wild-Rose Mascot (1:1 `mascot_render.c` Bezier port) ---------------- */
+
+static void draw_mascot_hero(SetupApp *a, float cx, float cy, float radius, double dt) {
+    RosieMascotInput minp;
+    memset(&minp, 0, sizeof(minp));
+    minp.personality = ROSIE_PERSONALITY_PLAYFUL;
+    if (a->page == PAGE_INSTALLING) {
+        minp.state = ROSIE_MASCOT_POLISHING;
+    } else if (a->page == PAGE_DONE) {
+        minp.state = a->install_ok ? ROSIE_MASCOT_SENT : ROSIE_MASCOT_ALERT;
+    } else {
+        minp.state = ROSIE_MASCOT_IDLE;
+        minp.voice_level = a->mascot_pulse * 0.45;
+        minp.wake_pulse  = a->mascot_wake_pulse;
+        minp.blink_pulse = a->mascot_blink_pulse;
+        a->mascot_wake_pulse  = false;
+        a->mascot_blink_pulse = false;
+    }
+
+    RosieMascotPose pose;
+    rosie_mascot_step(&a->mascot, &minp, dt, &pose);
+
+    /* Direct continuous color blend honoring the selected palette (ZERO white flash, ZERO circle behind it!) */
+    const double ar = a->sp_accent_r.value;
+    const double ag = a->sp_accent_g.value;
+    const double ab = a->sp_accent_b.value;
+    const double pal[ROSIE_MPAL_COUNT][3] = {
+        { ar,    ag,    ab    }, /* ROSE / Theme */
+        { 0.94,  0.72,  0.28  }, /* GOLD */
+        { 0.95,  0.96,  0.98  }, /* CHALK */
+        { 0.36,  0.78,  0.62  }, /* SAGE */
+        { 0.95,  0.56,  0.26  }, /* AMBER */
+    };
+    double base_r = 0.0, base_g = 0.0, base_b = 0.0;
+    for (int c = 0; c < ROSIE_MPAL_COUNT; c++) {
+        base_r += pose.color_w[c] * pal[c][0];
+        base_g += pose.color_w[c] * pal[c][1];
+        base_b += pose.color_w[c] * pal[c][2];
+    }
+
+    /* Subtle calm parallax toward pointer so the mascot feels genuinely alive */
+    float px_off = (float)clamp01((a->mouse_x_dip / WIN_DIP_W)) * 6.0f - 3.0f;
+    float py_off = (float)clamp01((a->mouse_y_dip / WIN_DIP_H)) * 6.0f - 3.0f;
+    float mcx = cx + px_off;
+    float mcy = cy + py_off;
+
+    for (int i = 0; i < ROSIE_ROSE_PETALS; i++) {
+        const RosieRosePetal *pt = &pose.petals[i];
+        if (pt->alpha <= 0.01) continue;
+
+        double gm   = clamp01(pt->glyph_mode);
+        double lift = 0.19 * pt->emphasis * (1.0 - gm);
+        float pr = (float)clamp01(base_r + (1.0 - base_r) * lift);
+        float pg = (float)clamp01(base_g + (1.0 - base_g) * lift);
+        float pb = (float)clamp01(base_b + (1.0 - base_b) * lift);
+        a->brush->SetColor(D2D1::ColorF(pr, pg, pb, (float)pt->alpha));
+
+        if (gm > 0.86) {
+            float x0 = mcx + (float)(pt->bar_p0.x * radius);
+            float y0 = mcy + (float)(pt->bar_p0.y * radius);
+            float x1 = mcx + (float)(pt->bar_p1.x * radius);
+            float y1 = mcy + (float)(pt->bar_p1.y * radius);
+            float br = (float)fmax(1.2, pt->bar_radius * radius);
+            if (hypot((double)(x1 - x0), (double)(y1 - y0)) < 0.8) {
+                a->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x0, y0), br, br), a->brush);
+            } else {
+                a->rt->DrawLine(D2D1::Point2F(x0, y0), D2D1::Point2F(x1, y1),
+                                a->brush, br * 2.0f, a->round_stroke);
+            }
+        } else {
+            /* Smooth Catmull-Rom closed cubic Bezier loop — exact mathematical match to Cairo! */
+            float px[ROSIE_PETAL_PTS], py[ROSIE_PETAL_PTS];
+            for (int k = 0; k < ROSIE_PETAL_PTS; k++) {
+                px[k] = mcx + (float)(pt->pts[k].x * radius);
+                py[k] = mcy + (float)(pt->pts[k].y * radius);
+            }
+            float tension = (float)(0.20 - 0.06 * gm);
+            ID2D1PathGeometry *geo = NULL;
+            if (FAILED(a->d2d_fac->CreatePathGeometry(&geo)) || !geo) continue;
+            ID2D1GeometrySink *sink = NULL;
+            if (SUCCEEDED(geo->Open(&sink)) && sink) {
+                sink->BeginFigure(D2D1::Point2F(px[0], py[0]), D2D1_FIGURE_BEGIN_FILLED);
+                for (int k = 0; k < ROSIE_PETAL_PTS; k++) {
+                    int kp = (k + ROSIE_PETAL_PTS - 1) % ROSIE_PETAL_PTS;
+                    int kn = (k + 1) % ROSIE_PETAL_PTS;
+                    int knn = (k + 2) % ROSIE_PETAL_PTS;
+                    D2D1_BEZIER_SEGMENT seg;
+                    seg.point1 = D2D1::Point2F(px[k]  + (px[kn]  - px[kp]) * tension,
+                                               py[k]  + (py[kn]  - py[kp]) * tension);
+                    seg.point2 = D2D1::Point2F(px[kn] - (px[knn] - px[k])  * tension,
+                                               py[kn] - (py[knn] - py[k])  * tension);
+                    seg.point3 = D2D1::Point2F(px[kn], py[kn]);
+                    sink->AddBezier(seg);
+                }
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                sink->Release();
+                a->rt->FillGeometry(geo, a->brush);
+            }
+            geo->Release();
+        }
+    }
+}
+
+/* ---------------- Clean Obsidian Silk Primitive Widgets ---------------- */
+
 static void add_hit(SetupApp *a, D2D1_RECT_F rc, int id) {
-    if (a->hit_count < 28) {
+    if (a->hit_count < 48) {
         a->hits[a->hit_count].rc = rc;
         a->hits[a->hit_count].id = id;
         a->hit_count++;
     }
 }
 
-static D2D1_COLOR_F rgb_hex(uint32_t hex, float alpha = 1.0f) {
+static D2D1_COLOR_F hex_col(uint32_t hex, float alpha = 1.0f) {
     return D2D1::ColorF(
         ((hex >> 16) & 0xFFu) / 255.0f,
         ((hex >> 8)  & 0xFFu) / 255.0f,
@@ -891,13 +1123,20 @@ static D2D1_COLOR_F rgb_hex(uint32_t hex, float alpha = 1.0f) {
     );
 }
 
-static void draw_pill(SetupApp *a, D2D1_RECT_F rc, float rad, D2D1_COLOR_F col) {
+static D2D1_COLOR_F accent_col(const SetupApp *a, float alpha = 1.0f, float lift = 0.0f) {
+    float r = (float)clamp01(a->sp_accent_r.value + (1.0 - a->sp_accent_r.value) * lift);
+    float g = (float)clamp01(a->sp_accent_g.value + (1.0 - a->sp_accent_g.value) * lift);
+    float b = (float)clamp01(a->sp_accent_b.value + (1.0 - a->sp_accent_b.value) * lift);
+    return D2D1::ColorF(r, g, b, alpha);
+}
+
+static void fill_rrect(SetupApp *a, D2D1_RECT_F rc, float rad, D2D1_COLOR_F col) {
     a->brush->SetColor(col);
     a->rt->FillRoundedRectangle(D2D1::RoundedRect(rc, rad, rad), a->brush);
 }
 
-static void draw_label(SetupApp *a, const char *txt, D2D1_RECT_F rc, IDWriteTextFormat *fmt,
-                       D2D1_COLOR_F col, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING) {
+static void draw_text(SetupApp *a, const char *txt, D2D1_RECT_F rc, IDWriteTextFormat *fmt,
+                      D2D1_COLOR_F col, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING) {
     if (!txt || !*txt || !fmt) return;
     wchar_t wbuf[512];
     int n = utf8_to_wide(txt, wbuf, 512);
@@ -907,255 +1146,426 @@ static void draw_label(SetupApp *a, const char *txt, D2D1_RECT_F rc, IDWriteText
     a->rt->DrawText(wbuf, (UINT32)(n - 1), fmt, rc, a->brush);
 }
 
-static void draw_button(SetupApp *a, D2D1_RECT_F rc, const char *label, int id, bool primary) {
+static void draw_button(SetupApp *a, D2D1_RECT_F rc, const char *label, int id, bool primary, float alpha) {
     add_hit(a, rc, id);
     bool hov = (a->hover_id == id);
+    bool prs = (a->press_id == id);
+    D2D1_RECT_F draw_rc = prs ? D2D1::RectF(rc.left + 1.0f, rc.top + 1.0f, rc.right - 1.0f, rc.bottom - 1.0f) : rc;
     D2D1_COLOR_F bg = primary
-        ? (hov ? rgb_hex(0xEA7398) : rgb_hex(0xD85A82))
-        : (hov ? rgb_hex(0x282D3C) : rgb_hex(0x1C202C));
-    D2D1_COLOR_F fg = primary ? rgb_hex(0x100B0E) : rgb_hex(0xEFF1F8);
-    draw_pill(a, rc, (rc.bottom - rc.top) * 0.5f, bg);
-    draw_label(a, label, rc, a->fmt_body_bold, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+        ? accent_col(a, alpha, hov ? 0.12f : 0.0f)
+        : (hov ? hex_col(0x1E2230, alpha) : hex_col(0x151822, alpha));
+    D2D1_COLOR_F fg = primary ? hex_col(0x0B0C10, alpha) : hex_col(0xEAEDF5, alpha);
+    float r = (draw_rc.bottom - draw_rc.top) * 0.5f;
+    fill_rrect(a, draw_rc, r, bg);
+    draw_text(a, label, draw_rc, a->fmt_medium, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
 }
 
-static void draw_toggle_row(SetupApp *a, float y, const char *title, bool on, bool installed, int id) {
-    D2D1_RECT_F row = D2D1::RectF(36.0f, y, WIN_DIP_W - 36.0f, y + 40.0f);
-    add_hit(a, row, id);
-    bool hov = (a->hover_id == id);
-    draw_pill(a, row, 12.0f, hov ? rgb_hex(0x1E2230) : rgb_hex(0x151822));
-    draw_label(a, title, D2D1::RectF(row.left + 16.0f, row.top, row.right - 116.0f, row.bottom),
-               a->fmt_body, rgb_hex(0xEEF0F6), DWRITE_TEXT_ALIGNMENT_LEADING);
+static void draw_segmented_pill(SetupApp *a, float x, float y, float w, float h,
+                                const char *const *labels, int count, int selected,
+                                float spring_pos, int base_hit_id, float alpha) {
+    D2D1_RECT_F track = snap_rect(a, x, y, x + w, y + h);
+    fill_rrect(a, track, h * 0.5f, hex_col(0x131620, alpha));
 
-    D2D1_RECT_F pill = D2D1::RectF(row.right - 92.0f, row.top + 8.0f, row.right - 12.0f, row.bottom - 8.0f);
-    if (installed) {
-        draw_pill(a, pill, 12.0f, rgb_hex(0x1C3A2C));
-        draw_label(a, "Installed", pill, a->fmt_small, rgb_hex(0x7AE6A8), DWRITE_TEXT_ALIGNMENT_CENTER);
-    } else if (on) {
-        draw_pill(a, pill, 12.0f, rgb_hex(0xD85A82));
-        draw_label(a, "On", pill, a->fmt_small, rgb_hex(0x100B0E), DWRITE_TEXT_ALIGNMENT_CENTER);
-    } else {
-        draw_pill(a, pill, 12.0f, rgb_hex(0x232836));
-        draw_label(a, "Off", pill, a->fmt_small, rgb_hex(0x8D95A8), DWRITE_TEXT_ALIGNMENT_CENTER);
-    }
-}
+    float pad = 3.0f;
+    float iw  = (w - pad * 2.0f) / (float)count;
+    float sx  = x + pad + iw * spring_pos;
+    D2D1_RECT_F thumb = snap_rect(a, sx, y + pad, sx + iw, y + h - pad);
+    fill_rrect(a, thumb, (h - pad * 2.0f) * 0.5f, accent_col(a, alpha));
 
-static void draw_mascot(SetupApp *a, float cx, float cy, float rad) {
-    RosieMascotInput minp;
-    memset(&minp, 0, sizeof(minp));
-    minp.personality = ROSIE_PERSONALITY_PLAYFUL;
-    minp.state = (a->page == PAGE_INSTALLING) ? ROSIE_MASCOT_POLISHING :
-                 (a->page == PAGE_DONE)       ? ROSIE_MASCOT_SENT :
-                                                ROSIE_MASCOT_IDLE;
-    RosieMascotPose pose;
-    rosie_mascot_step(&a->mascot, &minp, 0.033, &pose);
-
-    /* Soft ambient bloom behind mascot */
-    a->brush->SetColor(D2D1::ColorF((float)pose.accent_rgb[0], (float)pose.accent_rgb[1],
-                                    (float)pose.accent_rgb[2], 0.14f));
-    a->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rad * 1.45f, rad * 1.45f), a->brush);
-
-    a->brush->SetColor(D2D1::ColorF((float)pose.accent_rgb[0], (float)pose.accent_rgb[1],
-                                    (float)pose.accent_rgb[2], 1.0f));
-    for (int i = 0; i < ROSIE_ROSE_PETALS; i++) {
-        ID2D1PathGeometry *geo = NULL;
-        if (FAILED(a->d2d_fac->CreatePathGeometry(&geo)) || !geo) continue;
-        ID2D1GeometrySink *sink = NULL;
-        if (SUCCEEDED(geo->Open(&sink)) && sink) {
-            sink->BeginFigure(
-                D2D1::Point2F(cx + (float)(pose.petals[i].pts[0].x * rad),
-                              cy + (float)(pose.petals[i].pts[0].y * rad)),
-                D2D1_FIGURE_BEGIN_FILLED
-            );
-            for (int k = 1; k < ROSIE_PETAL_PTS; k++) {
-                sink->AddLine(D2D1::Point2F(cx + (float)(pose.petals[i].pts[k].x * rad),
-                                            cy + (float)(pose.petals[i].pts[k].y * rad)));
-            }
-            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-            sink->Close();
-            sink->Release();
-            a->rt->FillGeometry(geo, a->brush);
+    for (int i = 0; i < count; i++) {
+        D2D1_RECT_F cell = snap_rect(a, x + pad + iw * i, y + pad, x + pad + iw * (i + 1), y + h - pad);
+        add_hit(a, cell, base_hit_id + i);
+        bool sel = (i == selected);
+        bool hov = (a->hover_id == base_hit_id + i);
+        if (!sel && hov) {
+            fill_rrect(a, cell, (h - pad * 2.0f) * 0.5f, hex_col(0x1E2332, alpha * 0.7f));
         }
-        geo->Release();
+        draw_text(a, labels[i], cell, sel ? a->fmt_medium : a->fmt_body,
+                  sel ? hex_col(0x0B0C10, alpha) : hex_col(0xC6CCD9, alpha),
+                  DWRITE_TEXT_ALIGNMENT_CENTER);
     }
+}
+
+static void draw_switch_row(SetupApp *a, float x, float y, float w, const char *label,
+                            double anim_t, bool installed, int id, bool divider, float alpha) {
+    D2D1_RECT_F row = snap_rect(a, x, y, x + w, y + 38.0f);
+    add_hit(a, row, id);
+    if (a->hover_id == id) {
+        fill_rrect(a, row, 10.0f, hex_col(0x191D2A, alpha));
+    }
+
+    draw_text(a, label, snap_rect(a, x + 14.0f, y, x + w - 96.0f, y + 38.0f),
+              a->fmt_body, hex_col(0xEAEDF5, alpha));
+
+    if (installed) {
+        /* Subtle Sage dot + quiet Installed label */
+        a->brush->SetColor(hex_col(0x5DD496, alpha));
+        a->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + w - 78.0f, y + 19.0f), 3.0f, 3.0f), a->brush);
+        draw_text(a, "Installed", snap_rect(a, x + w - 70.0f, y, x + w - 12.0f, y + 38.0f),
+                  a->fmt_small, hex_col(0x7DE2AC, alpha), DWRITE_TEXT_ALIGNMENT_TRAILING);
+    } else {
+        /* Real tactile Rosie pill toggle switch with spring-gliding thumb */
+        float sw = 38.0f, sh = 22.0f;
+        float sx = snap(a, x + w - sw - 12.0f);
+        float sy = snap(a, y + (38.0f - sh) * 0.5f);
+        float t  = (float)clamp01(anim_t);
+        float tr = (float)(0x22 / 255.0 + (a->sp_accent_r.value - 0x22 / 255.0) * t);
+        float tg = (float)(0x27 / 255.0 + (a->sp_accent_g.value - 0x27 / 255.0) * t);
+        float tb = (float)(0x36 / 255.0 + (a->sp_accent_b.value - 0x36 / 255.0) * t);
+        fill_rrect(a, D2D1::RectF(sx, sy, sx + sw, sy + sh), sh * 0.5f, D2D1::ColorF(tr, tg, tb, alpha));
+
+        float kr = 8.0f;
+        float kx = sx + 3.0f + kr + (sw - 6.0f - kr * 2.0f) * t;
+        float ky = sy + sh * 0.5f;
+        a->brush->SetColor(D2D1::ColorF(0.96f, 0.97f, 0.99f, alpha));
+        a->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, ky), kr, kr), a->brush);
+    }
+
+    if (divider) {
+        float px1 = 1.0f / (a->dpi_scale > 0.5f ? a->dpi_scale : 1.0f);
+        float dy  = snap(a, y + 38.0f);
+        a->brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.045f * alpha));
+        a->rt->FillRectangle(D2D1::RectF(snap(a, x + 14.0f), dy, snap(a, x + w - 14.0f), dy + px1), a->brush);
+    }
+}
+
+static bool get_toggle_state(const SetupApp *a, int idx) {
+    switch (idx) {
+    case 0: return a->plan.install_wake;
+    case 1: return a->plan.install_vdd;
+    case 2: return a->plan.install_vigem;
+    case 3: return a->plan.install_vmic;
+    case 4: return a->plan.configure_firewall;
+    case 5: return a->plan.install_browser_bridge;
+    case 6: return a->plan.autostart;
+    case 7: return a->plan.enable_server_on_boot;
+    default: return false;
+    }
+}
+
+static void toggle_index(SetupApp *a, int idx) {
+    switch (idx) {
+    case 0: a->plan.install_wake           = !a->plan.install_wake; break;
+    case 1: a->plan.install_vdd            = !a->plan.install_vdd; break;
+    case 2: a->plan.install_vigem          = !a->plan.install_vigem; break;
+    case 3: a->plan.install_vmic           = !a->plan.install_vmic; break;
+    case 4: a->plan.configure_firewall     = !a->plan.configure_firewall; break;
+    case 5: a->plan.install_browser_bridge = !a->plan.install_browser_bridge; break;
+    case 6: a->plan.autostart              = !a->plan.autostart; break;
+    case 7: a->plan.enable_server_on_boot  = !a->plan.enable_server_on_boot; break;
+    default: break;
+    }
+    a->mascot_pulse = 0.7;
+}
+
+static int model_to_idx(RosieInstallModelChoice m) {
+    if (m == ROSIE_INST_MODEL_E4B) return 0;
+    if (m == ROSIE_INST_MODEL_E2B) return 1;
+    return 2;
+}
+
+static void step_springs(SetupApp *a, double dt) {
+    (void)rosie_spring_step(&a->sp_preset,     (double)a->plan.preset,              dt);
+    (void)rosie_spring_step(&a->sp_model,      (double)model_to_idx(a->plan.model), dt);
+    (void)rosie_spring_step(&a->sp_lang,       (double)a->lang_idx,                 dt);
+    (void)rosie_spring_step(&a->sp_page_alpha, 1.0,                                 dt);
+    (void)rosie_spring_step(&a->sp_page_y,     0.0,                                 dt);
+
+    int pct = (int)InterlockedCompareExchange(&a->progress_pct, 0, 0);
+    (void)rosie_spring_step(&a->sp_progress, (double)pct, dt);
+
+    for (int i = 0; i < 8; i++) {
+        (void)rosie_spring_step(&a->sp_tog[i], get_toggle_state(a, i) ? 1.0 : 0.0, dt);
+    }
+    const PaletteChoice &pc = kPalettes[a->palette_idx];
+    (void)rosie_spring_step(&a->sp_accent_r, pc.r, dt);
+    (void)rosie_spring_step(&a->sp_accent_g, pc.g, dt);
+    (void)rosie_spring_step(&a->sp_accent_b, pc.b, dt);
+
+    a->mascot_pulse *= exp(-dt * 4.5);
+    if (a->mascot_pulse < 0.005) a->mascot_pulse = 0.0;
 }
 
 static void render_setup(SetupApp *a) {
     if (!d2d_ensure_target(a)) return;
+
+    int64_t now_us = rosie_time_monotonic_us();
+    double dt = (a->last_frame_us > 0) ? ((double)(now_us - a->last_frame_us) / 1000000.0) : 0.016;
+    if (dt < 0.001) dt = 0.001;
+    if (dt > 0.050) dt = 0.050;
+    a->last_frame_us = now_us;
+
+    step_springs(a, dt);
+
     a->hit_count = 0;
     a->rt->BeginDraw();
-    a->rt->Clear(rgb_hex(0x0D0F15));
 
-    /* Header: Live Wild Rose mascot + quiet title + close button */
-    draw_mascot(a, 52.0f, 44.0f, 17.0f);
-    draw_label(a, "Rosie Setup", D2D1::RectF(80.0f, 24.0f, 440.0f, 64.0f),
-               a->fmt_title, rgb_hex(0xF3F5FA));
+    /* Deep pure Obsidian canvas — ZERO circle, card, halo, or box behind the mascot */
+    a->rt->Clear(hex_col(0x0A0C12));
 
-    D2D1_RECT_F cls_rc = D2D1::RectF(WIN_DIP_W - 56.0f, 24.0f, WIN_DIP_W - 24.0f, 56.0f);
-    draw_button(a, cls_rc, "×", HIT_CLOSE, false);
+    /* Crisp 1-physical-pixel vertical separator */
+    {
+        float px1 = 1.0f / (a->dpi_scale > 0.5f ? a->dpi_scale : 1.0f);
+        float vx  = snap(a, LEFT_COL_W);
+        a->brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.055f));
+        a->rt->FillRectangle(D2D1::RectF(vx, 28.0f, vx + px1, WIN_DIP_H - 28.0f), a->brush);
+    }
+
+    /* ---------------- LEFT STAGE: Floating Heroic Wild-Rose Mascot + Quiet Nav ---------------- */
+    add_hit(a, snap_rect(a, LEFT_COL_W * 0.5f - 54.0f, 96.0f, LEFT_COL_W * 0.5f + 54.0f, 206.0f), HIT_MASCOT);
+    draw_mascot_hero(a, LEFT_COL_W * 0.5f, 152.0f, 48.0f, dt);
+
+    draw_text(a, "Rosie", snap_rect(a, 24.0f, 224.0f, LEFT_COL_W - 24.0f, 256.0f),
+              a->fmt_hero, hex_col(0xF2F4FA), DWRITE_TEXT_ALIGNMENT_CENTER);
+    draw_text(a, "v2.24", snap_rect(a, 24.0f, 256.0f, LEFT_COL_W - 24.0f, 276.0f),
+              a->fmt_small, hex_col(0x6D758A), DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    if (a->page == PAGE_WELCOME || a->page == PAGE_COMPONENTS) {
+        const char *steps[2] = { "Setup", "Components" };
+        const int   shits[2] = { HIT_NAV_SETUP, HIT_NAV_COMPONENTS };
+        const SetupPage spgs[2] = { PAGE_WELCOME, PAGE_COMPONENTS };
+        for (int i = 0; i < 2; i++) {
+            float sy = 312.0f + i * 38.0f;
+            D2D1_RECT_F srect = snap_rect(a, 32.0f, sy, LEFT_COL_W - 32.0f, sy + 32.0f);
+            add_hit(a, srect, shits[i]);
+            bool act = (a->page == spgs[i]);
+            bool hov = (a->hover_id == shits[i]);
+            if (act) fill_rrect(a, srect, 10.0f, hex_col(0x161A26));
+            else if (hov) fill_rrect(a, srect, 10.0f, hex_col(0x11141E));
+            a->brush->SetColor(act ? accent_col(a) : hex_col(0x464E63));
+            a->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(48.0f, sy + 16.0f), act ? 3.5f : 2.5f, act ? 3.5f : 2.5f), a->brush);
+            draw_text(a, steps[i], snap_rect(a, 62.0f, sy, LEFT_COL_W - 40.0f, sy + 32.0f),
+                      act ? a->fmt_medium : a->fmt_body,
+                      act ? hex_col(0xEFF1F8) : hex_col(0x7E879C));
+        }
+    }
+
+    /* Quiet hardware + size footer on left stage */
+    char foot_gpu[96], foot_sz[64];
+    snprintf(foot_gpu, sizeof(foot_gpu), "%s", a->hw.gpu_name);
+    uint64_t mb = rosie_inst_plan_estimate_mb(&a->plan, &a->hw);
+    if (mb >= 1024ULL) snprintf(foot_sz, sizeof(foot_sz), "~%.1f GB · %u MB VRAM", (double)mb / 1024.0, (unsigned)a->hw.vram_mb);
+    else               snprintf(foot_sz, sizeof(foot_sz), "~%llu MB · %u MB VRAM", (unsigned long long)mb, (unsigned)a->hw.vram_mb);
+    draw_text(a, foot_gpu, snap_rect(a, 24.0f, WIN_DIP_H - 58.0f, LEFT_COL_W - 24.0f, WIN_DIP_H - 40.0f),
+              a->fmt_small, hex_col(0x7E879C), DWRITE_TEXT_ALIGNMENT_CENTER);
+    draw_text(a, foot_sz, snap_rect(a, 24.0f, WIN_DIP_H - 38.0f, LEFT_COL_W - 24.0f, WIN_DIP_H - 20.0f),
+              a->fmt_small, hex_col(0x5B6378), DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    /* ---------------- TOP-RIGHT WINDOW CONTROLS (Minimize / Close) ---------------- */
+    {
+        D2D1_RECT_F min_rc = snap_rect(a, WIN_DIP_W - 76.0f, 18.0f, WIN_DIP_W - 48.0f, 46.0f);
+        D2D1_RECT_F cls_rc = snap_rect(a, WIN_DIP_W - 42.0f, 18.0f, WIN_DIP_W - 14.0f, 46.0f);
+        add_hit(a, min_rc, HIT_MINIMIZE);
+        add_hit(a, cls_rc, HIT_CLOSE);
+        if (a->hover_id == HIT_MINIMIZE) fill_rrect(a, min_rc, 14.0f, hex_col(0x1B1F2D));
+        if (a->hover_id == HIT_CLOSE)    fill_rrect(a, cls_rc, 14.0f, hex_col(0x3A1E28));
+        draw_text(a, "–", min_rc, a->fmt_body, hex_col(0x8D95AA), DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text(a, "×", cls_rc, a->fmt_body, a->hover_id == HIT_CLOSE ? hex_col(0xF5909C) : hex_col(0x8D95AA),
+                  DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    /* ---------------- RIGHT WORKSPACE (Animated Page Transition) ---------------- */
+    const float rx = LEFT_COL_W + 36.0f;
+    const float rw = WIN_DIP_W - rx - 36.0f;
+    const float pa = (float)clamp01(a->sp_page_alpha.value);
+    const float py = (float)a->sp_page_y.value;
 
     if (a->page == PAGE_WELCOME) {
-        /* Compact Hardware + Folder surface */
-        D2D1_RECT_F info = D2D1::RectF(36.0f, 84.0f, WIN_DIP_W - 36.0f, 198.0f);
-        draw_pill(a, info, 16.0f, rgb_hex(0x151822));
+        float y = 52.0f + py;
 
-        char gpu_line[220];
-        snprintf(gpu_line, sizeof(gpu_line), "%s · %u MB VRAM", a->hw.gpu_name, (unsigned)a->hw.vram_mb);
-        draw_label(a, "GPU", D2D1::RectF(54.0f, 100.0f, 120.0f, 128.0f), a->fmt_small, rgb_hex(0x8891A6));
-        draw_label(a, gpu_line, D2D1::RectF(126.0f, 100.0f, WIN_DIP_W - 54.0f, 128.0f), a->fmt_body, rgb_hex(0xEEF0F6));
-
-        draw_label(a, "Folder", D2D1::RectF(54.0f, 146.0f, 120.0f, 178.0f), a->fmt_small, rgb_hex(0x8891A6));
-        D2D1_RECT_F dir_box = D2D1::RectF(126.0f, 146.0f, WIN_DIP_W - 148.0f, 178.0f);
-        draw_pill(a, dir_box, 10.0f, rgb_hex(0x0E1118));
-        draw_label(a, a->plan.install_dir,
-                   D2D1::RectF(dir_box.left + 12.0f, dir_box.top, dir_box.right - 10.0f, dir_box.bottom),
-                   a->fmt_mono, rgb_hex(0xD8DCE8));
-        draw_button(a, D2D1::RectF(WIN_DIP_W - 138.0f, 146.0f, WIN_DIP_W - 52.0f, 178.0f),
-                    "Browse", HIT_BROWSE, false);
-
-        /* Clean 3-way Preset Segmented Control */
-        draw_label(a, "Preset", D2D1::RectF(38.0f, 218.0f, 200.0f, 242.0f), a->fmt_small, rgb_hex(0x8891A6));
-        D2D1_RECT_F seg_bg = D2D1::RectF(36.0f, 248.0f, WIN_DIP_W - 36.0f, 294.0f);
-        draw_pill(a, seg_bg, 23.0f, rgb_hex(0x151822));
-
-        float sw = (seg_bg.right - seg_bg.left - 12.0f) / 3.0f;
+        /* Preset */
+        draw_text(a, "PRESET", snap_rect(a, rx, y, rx + rw, y + 18.0f), a->fmt_section, hex_col(0x6D758A, pa));
+        y += 24.0f;
         const char *plabels[3] = { "Full", "Stream Host", "Custom" };
-        const int   pids[3]    = { HIT_PRESET_FULL, HIT_PRESET_STREAM, HIT_PRESET_CUSTOM };
-        const RosieInstallPreset pvals[3] = {
-            ROSIE_INST_PRESET_FULL, ROSIE_INST_PRESET_STREAM_HOST, ROSIE_INST_PRESET_CUSTOM
+        draw_segmented_pill(a, rx, y, rw, 36.0f, plabels, 3, (int)a->plan.preset,
+                            (float)a->sp_preset.value, HIT_PRESET_0, pa);
+        y += 56.0f;
+
+        /* Local AI Model */
+        draw_text(a, "LOCAL AI MODEL", snap_rect(a, rx, y, rx + rw, y + 18.0f), a->fmt_section, hex_col(0x6D758A, pa));
+        y += 24.0f;
+        const char *mlabels[3] = { "Gemma 4 E4B", "Gemma 4 E2B", "None" };
+        draw_segmented_pill(a, rx, y, rw, 36.0f, mlabels, 3, model_to_idx(a->plan.model),
+                            (float)a->sp_model.value, HIT_MODEL_0, pa);
+        y += 56.0f;
+
+        /* Theme Palette & Language side-by-side */
+        draw_text(a, "THEME", snap_rect(a, rx, y, rx + 210.0f, y + 18.0f), a->fmt_section, hex_col(0x6D758A, pa));
+        draw_text(a, "LANGUAGE", snap_rect(a, rx + 224.0f, y, rx + rw, y + 18.0f), a->fmt_section, hex_col(0x6D758A, pa));
+        y += 24.0f;
+
+        /* Quiet circular theme swatches */
+        for (int i = 0; i < 5; i++) {
+            float sx = rx + 16.0f + i * 38.0f;
+            float sy = y + 18.0f;
+            D2D1_RECT_F hrc = snap_rect(a, sx - 15.0f, sy - 15.0f, sx + 15.0f, sy + 15.0f);
+            add_hit(a, hrc, HIT_PAL_0 + i);
+            bool sel = (a->palette_idx == i);
+            if (sel) {
+                a->brush->SetColor(D2D1::ColorF(kPalettes[i].r, kPalettes[i].g, kPalettes[i].b, 0.28f * pa));
+                a->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sx, sy), 14.0f, 14.0f), a->brush);
+            }
+            a->brush->SetColor(D2D1::ColorF(kPalettes[i].r, kPalettes[i].g, kPalettes[i].b, pa));
+            float dr = sel ? 9.5f : (a->hover_id == HIT_PAL_0 + i ? 9.0f : 7.5f);
+            a->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sx, sy), dr, dr), a->brush);
+        }
+
+        draw_segmented_pill(a, rx + 224.0f, y, rw - 224.0f, 36.0f, kLangLabels, 4, a->lang_idx,
+                            (float)a->sp_lang.value, HIT_LANG_0, pa);
+        y += 58.0f;
+
+        /* Install Folder + Native Browse */
+        draw_text(a, "INSTALL FOLDER", snap_rect(a, rx, y, rx + rw, y + 18.0f), a->fmt_section, hex_col(0x6D758A, pa));
+        y += 24.0f;
+        D2D1_RECT_F fbox = snap_rect(a, rx, y, rx + rw - 92.0f, y + 36.0f);
+        fill_rrect(a, fbox, 10.0f, hex_col(0x131620, pa));
+        draw_text(a, a->plan.install_dir, snap_rect(a, fbox.left + 12.0f, fbox.top, fbox.right - 10.0f, fbox.bottom),
+                  a->fmt_mono, hex_col(0xD4D9E6, pa));
+        draw_button(a, snap_rect(a, rx + rw - 82.0f, y, rx + rw, y + 36.0f), "Browse", HIT_BROWSE, false, pa);
+
+        /* Footer */
+        draw_button(a, snap_rect(a, rx, WIN_DIP_H - 64.0f, rx + 128.0f, WIN_DIP_H - 28.0f),
+                    "Components", HIT_NEXT_COMP, false, pa);
+        draw_button(a, snap_rect(a, rx + rw - 134.0f, WIN_DIP_H - 64.0f, rx + rw, WIN_DIP_H - 28.0f),
+                    a->hw.has_existing_install ? "Update" : "Install", HIT_INSTALL, true, pa);
+    } else if (a->page == PAGE_COMPONENTS) {
+        float y = 48.0f + py;
+        draw_text(a, "COMPONENTS", snap_rect(a, rx, y, rx + rw, y + 18.0f), a->fmt_section, hex_col(0x6D758A, pa));
+        y += 24.0f;
+
+        /* Single clean grouped Obsidian Silk container (zero outlines, subtle internal hairlines) */
+        D2D1_RECT_F grp = snap_rect(a, rx, y, rx + rw, y + 38.0f * 8.0f);
+        fill_rrect(a, grp, 14.0f, hex_col(0x12151F, pa));
+
+        const char *labels[8] = {
+            "Wake Word",
+            "2nd Monitor Driver",
+            "Gamepad Driver",
+            "PC Mic Bridge",
+            "Windows Firewall",
+            "Browser Bridge",
+            "Start with Windows",
+            "Host Server",
         };
-        for (int i = 0; i < 3; i++) {
-            D2D1_RECT_F item = D2D1::RectF(seg_bg.left + 6.0f + sw * i, seg_bg.top + 5.0f,
-                                           seg_bg.left + 6.0f + sw * (i + 1), seg_bg.bottom - 5.0f);
-            add_hit(a, item, pids[i]);
-            bool sel = (a->plan.preset == pvals[i]);
-            bool hov = (a->hover_id == pids[i]);
-            if (sel) draw_pill(a, item, 18.0f, rgb_hex(0xD85A82));
-            else if (hov) draw_pill(a, item, 18.0f, rgb_hex(0x222736));
-            draw_label(a, plabels[i], item, a->fmt_body_bold,
-                       sel ? rgb_hex(0x100B0E) : rgb_hex(0xDCE0EC), DWRITE_TEXT_ALIGNMENT_CENTER);
+        const bool installed[8] = {
+            false,
+            a->hw.has_vdd,
+            a->hw.has_vigem,
+            a->hw.has_vmic_driver,
+            false,
+            false,
+            false,
+            false,
+        };
+        for (int i = 0; i < 8; i++) {
+            draw_switch_row(a, rx, y + i * 38.0f, rw, labels[i],
+                            a->sp_tog[i].value, installed[i], HIT_TOG_0 + i, i < 7, pa);
         }
 
-        /* Compact summary line */
-        char est[128];
-        uint64_t mb = rosie_inst_plan_estimate_mb(&a->plan, &a->hw);
-        if (mb >= 1024ULL) {
-            snprintf(est, sizeof(est), "~%.1f GB · %s", (double)mb / 1024.0,
-                     rosie_inst_plan_needs_elevation(&a->plan, &a->hw) ? "Admin prompt for Firewall/Drivers" : "User-space only");
-        } else {
-            snprintf(est, sizeof(est), "~%llu MB · %s", (unsigned long long)mb,
-                     rosie_inst_plan_needs_elevation(&a->plan, &a->hw) ? "Admin prompt for Firewall/Drivers" : "User-space only");
-        }
-        draw_label(a, est, D2D1::RectF(38.0f, 314.0f, WIN_DIP_W - 38.0f, 340.0f),
-                   a->fmt_small, rgb_hex(0x8891A6));
-
-        /* Footer actions */
-        draw_button(a, D2D1::RectF(36.0f, WIN_DIP_H - 64.0f, 162.0f, WIN_DIP_H - 26.0f),
-                    "Customize", HIT_CUSTOMIZE, false);
-        draw_button(a, D2D1::RectF(WIN_DIP_W - 176.0f, WIN_DIP_H - 64.0f, WIN_DIP_W - 36.0f, WIN_DIP_H - 26.0f),
-                    a->hw.has_existing_install ? "Update" : "Install", HIT_INSTALL, true);
-    } else if (a->page == PAGE_CUSTOMIZE) {
-        float y = 84.0f;
-        draw_toggle_row(a, y, "Wake Word",          a->plan.install_wake,           false,               HIT_TOG_WAKE);      y += 46.0f;
-        draw_toggle_row(a, y, "2nd Monitor Driver", a->plan.install_vdd,            a->hw.has_vdd,       HIT_TOG_VDD);       y += 46.0f;
-        draw_toggle_row(a, y, "Gamepad Driver",     a->plan.install_vigem,          a->hw.has_vigem,     HIT_TOG_VIGEM);     y += 46.0f;
-        draw_toggle_row(a, y, "PC Mic Bridge",      a->plan.install_vmic,           a->hw.has_vmic_driver, HIT_TOG_VMIC);    y += 46.0f;
-        draw_toggle_row(a, y, "Windows Firewall",   a->plan.configure_firewall,     false,               HIT_TOG_FIREWALL);  y += 46.0f;
-        draw_toggle_row(a, y, "Browser Bridge",     a->plan.install_browser_bridge, false,               HIT_TOG_BROWSER);   y += 46.0f;
-        draw_toggle_row(a, y, "Start with Windows", a->plan.autostart,              false,               HIT_TOG_AUTOSTART);
-
-        draw_button(a, D2D1::RectF(36.0f, WIN_DIP_H - 64.0f, 144.0f, WIN_DIP_H - 26.0f),
-                    "Back", HIT_BACK, false);
-        draw_button(a, D2D1::RectF(WIN_DIP_W - 176.0f, WIN_DIP_H - 64.0f, WIN_DIP_W - 36.0f, WIN_DIP_H - 26.0f),
-                    "Install", HIT_INSTALL, true);
+        draw_button(a, snap_rect(a, rx, WIN_DIP_H - 64.0f, rx + 96.0f, WIN_DIP_H - 28.0f),
+                    "Back", HIT_BACK, false, pa);
+        draw_button(a, snap_rect(a, rx + rw - 134.0f, WIN_DIP_H - 64.0f, rx + rw, WIN_DIP_H - 28.0f),
+                    "Install", HIT_INSTALL, true, pa);
     } else if (a->page == PAGE_INSTALLING) {
-        int pct = (int)InterlockedCompareExchange(&a->progress_pct, 0, 0);
         char st[256];
         EnterCriticalSection(&a->mu);
         rosie_strlcpy(st, a->status_msg, sizeof(st));
         LeaveCriticalSection(&a->mu);
 
-        draw_label(a, st, D2D1::RectF(36.0f, 200.0f, WIN_DIP_W - 36.0f, 232.0f),
-                   a->fmt_body_bold, rgb_hex(0xEEF0F6), DWRITE_TEXT_ALIGNMENT_CENTER);
+        float pct_smooth = (float)clamp01(a->sp_progress.value / 100.0);
+        float cy = 220.0f + py;
 
-        D2D1_RECT_F tr = D2D1::RectF(96.0f, 248.0f, WIN_DIP_W - 96.0f, 260.0f);
-        draw_pill(a, tr, 6.0f, rgb_hex(0x1C202D));
-        float fw = ((tr.right - tr.left) * (float)pct) / 100.0f;
-        if (fw < 12.0f) fw = 12.0f;
-        draw_pill(a, D2D1::RectF(tr.left, tr.top, tr.left + fw, tr.bottom), 6.0f, rgb_hex(0xD85A82));
+        draw_text(a, st, snap_rect(a, rx, cy, rx + rw, cy + 28.0f),
+                  a->fmt_medium, hex_col(0xEEF0F6, pa));
+
+        D2D1_RECT_F tr = snap_rect(a, rx, cy + 38.0f, rx + rw, cy + 44.0f);
+        fill_rrect(a, tr, 3.0f, hex_col(0x181C28, pa));
+        float fw = (tr.right - tr.left) * pct_smooth;
+        if (fw > 4.0f) {
+            fill_rrect(a, D2D1::RectF(tr.left, tr.top, tr.left + fw, tr.bottom), 3.0f, accent_col(a, pa));
+        }
 
         char pbuf[24];
-        snprintf(pbuf, sizeof(pbuf), "%d%%", pct);
-        draw_label(a, pbuf, D2D1::RectF(36.0f, 272.0f, WIN_DIP_W - 36.0f, 296.0f),
-                   a->fmt_small, rgb_hex(0x8891A6), DWRITE_TEXT_ALIGNMENT_CENTER);
+        snprintf(pbuf, sizeof(pbuf), "%d%%", (int)lrint(pct_smooth * 100.0f));
+        draw_text(a, pbuf, snap_rect(a, rx, cy + 54.0f, rx + rw, cy + 74.0f),
+                  a->fmt_small, hex_col(0x7E879C, pa));
     } else if (a->page == PAGE_DONE) {
-        draw_label(a, a->install_ok ? "Ready to pair" : a->error_msg,
-                   D2D1::RectF(36.0f, 84.0f, WIN_DIP_W - 36.0f, 114.0f),
-                   a->fmt_body_bold, a->install_ok ? rgb_hex(0x7AE6A8) : rgb_hex(0xF47676));
+        float y = 56.0f + py;
+        draw_text(a, a->install_ok ? "Ready to pair" : a->error_msg,
+                  snap_rect(a, rx, y, rx + rw, y + 32.0f),
+                  a->fmt_hero, a->install_ok ? hex_col(0xEEF0F6, pa) : hex_col(0xF58080, pa));
+        y += 50.0f;
 
-        if (a->install_ok && a->pair_qr_valid && a->pair_qr.size > 0) {
-            float qsz = 188.0f, qx0 = 36.0f, qy0 = 132.0f;
-            draw_pill(a, D2D1::RectF(qx0, qy0, qx0 + qsz, qy0 + qsz), 14.0f, rgb_hex(0xFAFBFD));
-            float qz = 12.0f;
-            float cell = (qsz - qz * 2.0f) / (float)a->pair_qr.size;
-            a->brush->SetColor(rgb_hex(0x0E1016));
-            for (int qy = 0; qy < a->pair_qr.size; qy++) {
-                for (int qx = 0; qx < a->pair_qr.size; qx++) {
-                    if (rosie_qr_get(&a->pair_qr, qx, qy)) {
-                        a->rt->FillRectangle(
-                            D2D1::RectF(qx0 + qz + qx * cell, qy0 + qz + qy * cell,
-                                        qx0 + qz + (qx + 1) * cell + 0.3f, qy0 + qz + (qy + 1) * cell + 0.3f),
-                            a->brush
-                        );
+        if (a->install_ok) {
+            if (a->pair_qr_valid && a->pair_qr.size > 0) {
+                float qsz = 180.0f;
+                D2D1_RECT_F qcard = snap_rect(a, rx, y, rx + qsz, y + qsz);
+                fill_rrect(a, qcard, 14.0f, hex_col(0xF8FAFD, pa));
+                float qz = 12.0f;
+                float cell = (qsz - qz * 2.0f) / (float)a->pair_qr.size;
+                a->brush->SetColor(hex_col(0x0B0D12, pa));
+                for (int qy = 0; qy < a->pair_qr.size; qy++) {
+                    for (int qx = 0; qx < a->pair_qr.size; qx++) {
+                        if (rosie_qr_get(&a->pair_qr, qx, qy)) {
+                            a->rt->FillRectangle(
+                                D2D1::RectF(qcard.left + qz + qx * cell, qcard.top + qz + qy * cell,
+                                            qcard.left + qz + (qx + 1) * cell + 0.25f,
+                                            qcard.top  + qz + (qy + 1) * cell + 0.25f),
+                                a->brush
+                            );
+                        }
                     }
                 }
             }
-        }
 
-        if (a->install_ok) {
+            float kx = rx + 202.0f;
+            float kw = rw - 202.0f;
             char i1[128], i2[128], i3[128];
-            snprintf(i1, sizeof(i1), "Host  %s:7878", a->pair_ip[0] ? a->pair_ip : "127.0.0.1");
-            snprintf(i2, sizeof(i2), "Secret Key  %.14s…", a->secret_key[0] ? a->secret_key : "—");
-            snprintf(i3, sizeof(i3), "Host Key    %.14s…", a->host_key[0]   ? a->host_key   : "—");
-            draw_label(a, i1, D2D1::RectF(248.0f, 138.0f, WIN_DIP_W - 36.0f, 166.0f), a->fmt_body_bold, rgb_hex(0xEEF0F6));
-            draw_label(a, i2, D2D1::RectF(248.0f, 172.0f, WIN_DIP_W - 36.0f, 196.0f), a->fmt_mono,      rgb_hex(0xB4BCCF));
-            draw_label(a, i3, D2D1::RectF(248.0f, 200.0f, WIN_DIP_W - 36.0f, 224.0f), a->fmt_mono,      rgb_hex(0xB4BCCF));
+            snprintf(i1, sizeof(i1), "%s:7878", a->pair_ip[0] ? a->pair_ip : "127.0.0.1");
+            snprintf(i2, sizeof(i2), "%.16s…", a->secret_key[0] ? a->secret_key : "—");
+            snprintf(i3, sizeof(i3), "%.16s…", a->host_key[0]   ? a->host_key   : "—");
 
-            draw_button(a, D2D1::RectF(248.0f, 244.0f, 368.0f, 282.0f), "Copy Link",       HIT_COPY_LINK,    false);
-            draw_button(a, D2D1::RectF(378.0f, 244.0f, 512.0f, 282.0f), "Copy Secret Key", HIT_COPY_SECRET,  false);
-            draw_button(a, D2D1::RectF(522.0f, 244.0f, 644.0f, 282.0f), "Copy Host Key",   HIT_COPY_HOSTKEY, false);
+            draw_text(a, "HOST",       snap_rect(a, kx, y + 2.0f,   kx + kw, y + 18.0f), a->fmt_section, hex_col(0x6D758A, pa));
+            draw_text(a, i1,           snap_rect(a, kx, y + 20.0f,  kx + kw, y + 40.0f), a->fmt_mono,    hex_col(0xEAEDF5, pa));
+            draw_text(a, "SECRET KEY", snap_rect(a, kx, y + 54.0f,  kx + kw, y + 70.0f), a->fmt_section, hex_col(0x6D758A, pa));
+            draw_text(a, i2,           snap_rect(a, kx, y + 72.0f,  kx + kw, y + 92.0f), a->fmt_mono,    hex_col(0xB8C0D4, pa));
+            draw_text(a, "HOST KEY",   snap_rect(a, kx, y + 106.0f, kx + kw, y + 122.0f), a->fmt_section, hex_col(0x6D758A, pa));
+            draw_text(a, i3,           snap_rect(a, kx, y + 124.0f, kx + kw, y + 144.0f), a->fmt_mono,    hex_col(0xB8C0D4, pa));
+
+            float by = y + 204.0f;
+            float bw = (rw - 16.0f) / 3.0f;
+            draw_button(a, snap_rect(a, rx,               by, rx + bw,           by + 34.0f), "Copy Link",       HIT_COPY_LINK,    false, pa);
+            draw_button(a, snap_rect(a, rx + bw + 8.0f,   by, rx + bw * 2 + 8.0f, by + 34.0f), "Copy Secret Key", HIT_COPY_SECRET,  false, pa);
+            draw_button(a, snap_rect(a, rx + (bw + 8.0f) * 2, by, rx + rw,       by + 34.0f), "Copy Host Key",   HIT_COPY_HOSTKEY, false, pa);
         }
 
         if (!a->install_ok) {
-            draw_button(a, D2D1::RectF(36.0f, WIN_DIP_H - 64.0f, 144.0f, WIN_DIP_H - 26.0f),
-                        "Back", HIT_BACK, false);
+            draw_button(a, snap_rect(a, rx, WIN_DIP_H - 64.0f, rx + 96.0f, WIN_DIP_H - 28.0f),
+                        "Back", HIT_BACK, false, pa);
         }
-        draw_button(a, D2D1::RectF(WIN_DIP_W - 186.0f, WIN_DIP_H - 64.0f, WIN_DIP_W - 36.0f, WIN_DIP_H - 26.0f),
-                    a->install_ok ? "Launch Rosie" : "Close", a->install_ok ? HIT_LAUNCH : HIT_CLOSE, true);
+        draw_button(a, snap_rect(a, rx + rw - 148.0f, WIN_DIP_H - 64.0f, rx + rw, WIN_DIP_H - 28.0f),
+                    a->install_ok ? "Launch Rosie" : "Close", a->install_ok ? HIT_LAUNCH : HIT_CLOSE, true, pa);
     } else if (a->page == PAGE_UNINSTALL) {
-        draw_label(a, "Remove Rosie from this PC?",
-                   D2D1::RectF(36.0f, 170.0f, WIN_DIP_W - 36.0f, 206.0f),
-                   a->fmt_title, rgb_hex(0xEEF0F6), DWRITE_TEXT_ALIGNMENT_CENTER);
-        draw_button(a, D2D1::RectF(196.0f, 240.0f, 326.0f, 280.0f), "Uninstall", HIT_DO_UNINSTALL, true);
-        draw_button(a, D2D1::RectF(354.0f, 240.0f, 484.0f, 280.0f), "Cancel",    HIT_CLOSE,        false);
+        float y = 175.0f + py;
+        draw_text(a, "Remove Rosie from this PC?", snap_rect(a, rx, y, rx + rw, y + 32.0f),
+                  a->fmt_hero, hex_col(0xEEF0F6, pa));
+        draw_button(a, snap_rect(a, rx, y + 58.0f, rx + 128.0f, y + 94.0f), "Uninstall", HIT_DO_UNINSTALL, true, pa);
+        draw_button(a, snap_rect(a, rx + 140.0f, y + 58.0f, rx + 244.0f, y + 94.0f), "Cancel", HIT_CLOSE, false, pa);
     }
 
     if (a->toast_msg[0] && GetTickCount64() < a->toast_until_ms) {
-        draw_label(a, a->toast_msg, D2D1::RectF(36.0f, WIN_DIP_H - 62.0f, WIN_DIP_W - 210.0f, WIN_DIP_H - 28.0f),
-                   a->fmt_small, rgb_hex(0xEA7398));
+        draw_text(a, a->toast_msg, snap_rect(a, rx, WIN_DIP_H - 96.0f, rx + rw, WIN_DIP_H - 74.0f),
+                  a->fmt_small, accent_col(a, 0.95f));
     }
 
     HRESULT hr = a->rt->EndDraw();
-    if (hr == D2DERR_RECREATE_TARGET) {
-        d2d_discard_target(a);
-    }
+    if (hr == D2DERR_RECREATE_TARGET) d2d_discard_target(a);
 }
 
-static int hit_test_dip(const SetupApp *a, float x_dip, float y_dip) {
+static int hit_test_dip(const SetupApp *a, float xd, float yd) {
     for (int i = a->hit_count - 1; i >= 0; i--) {
         const D2D1_RECT_F &r = a->hits[i].rc;
-        if (x_dip >= r.left && x_dip <= r.right && y_dip >= r.top && y_dip <= r.bottom) {
-            return a->hits[i].id;
-        }
+        if (xd >= r.left && xd <= r.right && yd >= r.top && yd <= r.bottom) return a->hits[i].id;
     }
     return HIT_NONE;
 }
@@ -1163,75 +1573,105 @@ static int hit_test_dip(const SetupApp *a, float x_dip, float y_dip) {
 static void show_toast(SetupApp *a, const char *msg) {
     rosie_strlcpy(a->toast_msg, msg, sizeof(a->toast_msg));
     a->toast_until_ms = GetTickCount64() + 2400ULL;
-    InvalidateRect(a->hwnd, NULL, FALSE);
 }
 
 static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_TIMER:
-        InvalidateRect(hwnd, NULL, FALSE);
+        render_setup(&g_s);
+        return 0;
+    case WM_APP + 1:
+        transition_to_page(&g_s, PAGE_DONE);
         return 0;
     case WM_SIZE:
-        if (g_s.rt) {
-            g_s.rt->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp)));
-        }
+        if (g_s.rt) g_s.rt->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp)));
         return 0;
     case WM_NCHITTEST: {
         POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
         ScreenToClient(hwnd, &pt);
         float xd = (float)pt.x / g_s.dpi_scale;
         float yd = (float)pt.y / g_s.dpi_scale;
-        if (yd < 72.0f && hit_test_dip(&g_s, xd, yd) == HIT_NONE) return HTCAPTION;
+        if (hit_test_dip(&g_s, xd, yd) == HIT_NONE && (yd < 48.0f || xd < LEFT_COL_W)) {
+            return HTCAPTION;
+        }
         return HTCLIENT;
     }
     case WM_MOUSEMOVE: {
+        g_s.mouse_x_dip = (float)(short)LOWORD(lp) / g_s.dpi_scale;
+        g_s.mouse_y_dip = (float)(short)HIWORD(lp) / g_s.dpi_scale;
+        g_s.hover_id = hit_test_dip(&g_s, g_s.mouse_x_dip, g_s.mouse_y_dip);
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
         float xd = (float)(short)LOWORD(lp) / g_s.dpi_scale;
         float yd = (float)(short)HIWORD(lp) / g_s.dpi_scale;
-        int id = hit_test_dip(&g_s, xd, yd);
-        if (id != g_s.hover_id) {
-            g_s.hover_id = id;
-            InvalidateRect(hwnd, NULL, FALSE);
-        }
+        g_s.press_id = hit_test_dip(&g_s, xd, yd);
         return 0;
     }
     case WM_LBUTTONUP: {
         float xd = (float)(short)LOWORD(lp) / g_s.dpi_scale;
         float yd = (float)(short)HIWORD(lp) / g_s.dpi_scale;
         int id = hit_test_dip(&g_s, xd, yd);
+        g_s.press_id = HIT_NONE;
+        if (id >= HIT_PAL_0 && id <= HIT_PAL_4) {
+            g_s.palette_idx = id - HIT_PAL_0;
+            rosie_strlcpy(g_s.plan.palette, kPalettes[g_s.palette_idx].key, sizeof(g_s.plan.palette));
+            g_s.mascot_pulse = 0.85;
+            g_s.mascot_wake_pulse = true;
+            return 0;
+        }
+        if (id >= HIT_LANG_0 && id <= HIT_LANG_3) {
+            g_s.lang_idx = id - HIT_LANG_0;
+            rosie_strlcpy(g_s.plan.primary_lang, kLangCodes[g_s.lang_idx], sizeof(g_s.plan.primary_lang));
+            return 0;
+        }
+        if (id >= HIT_TOG_0 && id <= HIT_TOG_7) {
+            toggle_index(&g_s, id - HIT_TOG_0);
+            return 0;
+        }
         switch (id) {
+        case HIT_MASCOT:
+            g_s.mascot_pulse = 1.0;
+            g_s.mascot_wake_pulse = true;
+            break;
         case HIT_CLOSE: PostQuitMessage(0); break;
+        case HIT_MINIMIZE: ShowWindow(hwnd, SW_MINIMIZE); break;
+        case HIT_NAV_SETUP: transition_to_page(&g_s, PAGE_WELCOME); break;
+        case HIT_NAV_COMPONENTS:
+        case HIT_NEXT_COMP: transition_to_page(&g_s, PAGE_COMPONENTS); break;
+        case HIT_BACK: transition_to_page(&g_s, PAGE_WELCOME); break;
         case HIT_BROWSE:
             if (browse_install_dir(hwnd, g_s.plan.install_dir, sizeof(g_s.plan.install_dir))) {
-                show_toast(&g_s, "Folder updated");
+                show_toast(&g_s, "Install folder updated");
             }
             break;
-        case HIT_PRESET_FULL:
+        case HIT_PRESET_0:
             rosie_inst_plan_from_preset(&g_s.plan, ROSIE_INST_PRESET_FULL, &g_s.hw);
+            rosie_strlcpy(g_s.plan.palette, kPalettes[g_s.palette_idx].key, sizeof(g_s.plan.palette));
+            rosie_strlcpy(g_s.plan.primary_lang, kLangCodes[g_s.lang_idx], sizeof(g_s.plan.primary_lang));
+            g_s.mascot_pulse = 0.9;
             break;
-        case HIT_PRESET_STREAM:
+        case HIT_PRESET_1:
             rosie_inst_plan_from_preset(&g_s.plan, ROSIE_INST_PRESET_STREAM_HOST, &g_s.hw);
+            rosie_strlcpy(g_s.plan.palette, kPalettes[g_s.palette_idx].key, sizeof(g_s.plan.palette));
+            rosie_strlcpy(g_s.plan.primary_lang, kLangCodes[g_s.lang_idx], sizeof(g_s.plan.primary_lang));
+            g_s.mascot_pulse = 0.9;
             break;
-        case HIT_PRESET_CUSTOM:
+        case HIT_PRESET_2:
             rosie_inst_plan_from_preset(&g_s.plan, ROSIE_INST_PRESET_CUSTOM, &g_s.hw);
-            g_s.page = PAGE_CUSTOMIZE;
+            rosie_strlcpy(g_s.plan.palette, kPalettes[g_s.palette_idx].key, sizeof(g_s.plan.palette));
+            rosie_strlcpy(g_s.plan.primary_lang, kLangCodes[g_s.lang_idx], sizeof(g_s.plan.primary_lang));
+            transition_to_page(&g_s, PAGE_COMPONENTS);
             break;
-        case HIT_CUSTOMIZE:
-            g_s.page = PAGE_CUSTOMIZE;
-            break;
-        case HIT_BACK:
-            g_s.page = PAGE_WELCOME;
-            break;
+        case HIT_MODEL_0: g_s.plan.model = ROSIE_INST_MODEL_E4B;  g_s.mascot_pulse = 0.6; break;
+        case HIT_MODEL_1: g_s.plan.model = ROSIE_INST_MODEL_E2B;  g_s.mascot_pulse = 0.6; break;
+        case HIT_MODEL_2: g_s.plan.model = ROSIE_INST_MODEL_NONE; g_s.mascot_pulse = 0.6; break;
         case HIT_INSTALL:
-            g_s.page = PAGE_INSTALLING;
+            rosie_spring_reset(&g_s.sp_progress, 0.0);
+            InterlockedExchange(&g_s.progress_pct, 4);
+            transition_to_page(&g_s, PAGE_INSTALLING);
             g_s.worker = CreateThread(NULL, 0, install_worker_thread, &g_s, 0, NULL);
             break;
-        case HIT_TOG_WAKE:      g_s.plan.install_wake           = !g_s.plan.install_wake; break;
-        case HIT_TOG_VDD:       g_s.plan.install_vdd            = !g_s.plan.install_vdd; break;
-        case HIT_TOG_VIGEM:     g_s.plan.install_vigem          = !g_s.plan.install_vigem; break;
-        case HIT_TOG_VMIC:      g_s.plan.install_vmic           = !g_s.plan.install_vmic; break;
-        case HIT_TOG_FIREWALL:  g_s.plan.configure_firewall     = !g_s.plan.configure_firewall; break;
-        case HIT_TOG_BROWSER:   g_s.plan.install_browser_bridge = !g_s.plan.install_browser_bridge; break;
-        case HIT_TOG_AUTOSTART: g_s.plan.autostart              = !g_s.plan.autostart; break;
         case HIT_COPY_LINK:
             show_toast(&g_s, setup_copy_utf8(hwnd, g_s.pair_uri) ? "Copied link" : "Clipboard busy");
             break;
@@ -1247,9 +1687,7 @@ static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             wchar_t wexe[MAX_PATH * 2], wdir[MAX_PATH * 2];
             utf8_to_wide(exe_p, wexe, (int)(sizeof(wexe) / sizeof(wexe[0])));
             utf8_to_wide(g_s.plan.install_dir, wdir, (int)(sizeof(wdir) / sizeof(wdir[0])));
-            if (file_exists_u8(exe_p)) {
-                ShellExecuteW(NULL, L"open", wexe, NULL, wdir, SW_SHOWNORMAL);
-            }
+            if (file_exists_u8(exe_p)) ShellExecuteW(NULL, L"open", wexe, NULL, wdir, SW_SHOWNORMAL);
             PostQuitMessage(0);
             break;
         }
@@ -1258,14 +1696,26 @@ static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             break;
         default: break;
         }
-        InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     }
-    case WM_PAINT: {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            SetCursor(LoadCursor(NULL, g_s.hover_id != HIT_NONE ? IDC_HAND : IDC_ARROW));
+            return TRUE;
+        }
+        break;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE && g_s.page != PAGE_INSTALLING) {
+            PostQuitMessage(0);
+            return 0;
+        }
+        break;
+    case WM_PAINT:
         ValidateRect(hwnd, NULL);
         render_setup(&g_s);
         return 0;
-    }
     case WM_DESTROY:
         KillTimer(hwnd, SETUP_TIMER);
         d2d_discard_target(&g_s);
@@ -1299,20 +1749,36 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
     resolve_default_install_dir(g_s.plan.install_dir, sizeof(g_s.plan.install_dir));
     rosie_inst_plan_from_preset(&g_s.plan, ROSIE_INST_PRESET_FULL, &g_s.hw);
 
-    /* Automated Wine/CI self-test mode: verifies real directory creation, copy, config & TLS cert! */
     if (cmd && strstr(cmd, "--headless-test")) {
         char tdir[260] = "";
         const char *p = strstr(cmd, "--headless-test") + 15;
         if (sscanf(p, " \"%259[^\"]\"", tdir) == 1 || sscanf(p, " %259s", tdir) == 1) {
             rosie_strlcpy(g_s.plan.install_dir, tdir, sizeof(g_s.plan.install_dir));
         }
-        /* Switch presets to prove install_dir is preserved across preset clicks! */
         rosie_inst_plan_from_preset(&g_s.plan, ROSIE_INST_PRESET_STREAM_HOST, &g_s.hw);
         bool ok = run_install_pipeline(&g_s, true);
         DeleteCriticalSection(&g_s.mu);
         CoUninitialize();
         return ok ? 0 : 2;
     }
+
+    /* Initialize damped harmonic springs with tuned stiffness & damping */
+    g_s.palette_idx = 0;
+    g_s.lang_idx    = 0;
+    rosie_spring_init(&g_s.sp_preset,     (double)g_s.plan.preset,              260.0, 28.0);
+    rosie_spring_init(&g_s.sp_model,      (double)model_to_idx(g_s.plan.model), 260.0, 28.0);
+    rosie_spring_init(&g_s.sp_lang,       0.0,                                  260.0, 28.0);
+    rosie_spring_init(&g_s.sp_page_alpha, 0.0,                                  180.0, 24.0);
+    rosie_spring_init(&g_s.sp_page_y,     12.0,                                 180.0, 24.0);
+    rosie_spring_init(&g_s.sp_progress,   0.0,                                  120.0, 20.0);
+    for (int i = 0; i < 8; i++) {
+        rosie_spring_init(&g_s.sp_tog[i], get_toggle_state(&g_s, i) ? 1.0 : 0.0, 320.0, 30.0);
+    }
+    rosie_spring_init(&g_s.sp_accent_r, kPalettes[0].r, 140.0, 22.0);
+    rosie_spring_init(&g_s.sp_accent_g, kPalettes[0].g, 140.0, 22.0);
+    rosie_spring_init(&g_s.sp_accent_b, kPalettes[0].b, 140.0, 22.0);
+    g_s.mouse_x_dip = LEFT_COL_W * 0.5f;
+    g_s.mouse_y_dip = 152.0f;
 
     g_s.uninstall_mode = (cmd && strstr(cmd, "--uninstall") != NULL);
     g_s.manage_mode    = (cmd && strstr(cmd, "--manage") != NULL);
@@ -1340,12 +1806,8 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
 
     BOOL dark = TRUE;
     DWORD corners = 2; /* DWMWCP_ROUND */
-    DWORD backdrop = 2; /* DWMSBT_MAINWINDOW */
     (void)DwmSetWindowAttribute(g_s.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     (void)DwmSetWindowAttribute(g_s.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
-    if (g_s.hw.is_win11) {
-        (void)DwmSetWindowAttribute(g_s.hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
-    }
 
     if (!d2d_init(&g_s)) {
         MessageBoxW(NULL, L"Direct2D initialization failed.", L"Rosie Setup", MB_OK | MB_ICONERROR);
@@ -1355,24 +1817,29 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
         return 1;
     }
 
-    SetTimer(g_s.hwnd, SETUP_TIMER, 33, NULL);
+    /* 120 Hz / 8ms smooth animation heartbeat (1 ms resolution via timeBeginPeriod) */
+    timeBeginPeriod(1);
+    SetTimer(g_s.hwnd, SETUP_TIMER, 8, NULL);
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    timeEndPeriod(1);
 
     if (g_s.worker) {
         WaitForSingleObject(g_s.worker, 5000);
         CloseHandle(g_s.worker);
     }
-    if (g_s.fmt_title)     g_s.fmt_title->Release();
-    if (g_s.fmt_body)      g_s.fmt_body->Release();
-    if (g_s.fmt_body_bold) g_s.fmt_body_bold->Release();
-    if (g_s.fmt_small)     g_s.fmt_small->Release();
-    if (g_s.fmt_mono)      g_s.fmt_mono->Release();
-    if (g_s.dw_fac)        g_s.dw_fac->Release();
-    if (g_s.d2d_fac)       g_s.d2d_fac->Release();
+    if (g_s.round_stroke) g_s.round_stroke->Release();
+    if (g_s.fmt_hero)     g_s.fmt_hero->Release();
+    if (g_s.fmt_section)  g_s.fmt_section->Release();
+    if (g_s.fmt_body)     g_s.fmt_body->Release();
+    if (g_s.fmt_medium)   g_s.fmt_medium->Release();
+    if (g_s.fmt_small)    g_s.fmt_small->Release();
+    if (g_s.fmt_mono)     g_s.fmt_mono->Release();
+    if (g_s.dw_fac)       g_s.dw_fac->Release();
+    if (g_s.d2d_fac)      g_s.d2d_fac->Release();
     DeleteCriticalSection(&g_s.mu);
     CoUninitialize();
     return 0;
