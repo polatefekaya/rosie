@@ -102,7 +102,8 @@ enum MascotFlightMode {
     FLIGHT_SLIDE = 0,   /* Opening 3D tilted water-slide bowl sweep */
     FLIGHT_LAUNCH,      /* Opening Newtonian ballistic parabola into home */
     FLIGHT_DONE,        /* Settled / spring-tracking home or center stage */
-    FLIGHT_TO_CENTER    /* Ballistic arc from left sidebar to center stage on Install */
+    FLIGHT_TO_CENTER,   /* Brisk parabolic leap to center stage on Install */
+    FLIGHT_TO_HOME      /* Celebratory parabolic leap back home on Install complete */
 };
 
 enum SdfStyle {
@@ -238,6 +239,13 @@ struct SetupApp {
     RosieSpring               m_scale;
     RosieSpring               m_rot_x;
     RosieSpring               m_rot_y;
+    RosieSpring               m_vel_stretch;  /* Dynamic spring for flight stretch + landing impact squash! */
+    double                    m_spin_rad;     /* Speed-driven joyful spin angle during flight */
+    double                    m_vel_angle;    /* Tracked velocity vector angle (rad) for directional squash */
+    double                    m_impact_angle;
+    double                    m_landing_age;
+    bool                      m_landing_active;
+    bool                      m_landing_blinked;
     double                    flight_vx;
     double                    flight_vy;
     double                    flight_stretch;
@@ -1011,20 +1019,22 @@ static bool locate_source_rosie_exe(const char *self_dir, const char *install_di
     return false;
 }
 
-static void launch_mascot_parabola_to(SetupApp *a, double tx, double ty, double tscale, MascotFlightMode mode) {
+static void launch_mascot_parabola_to(SetupApp *a, double tx, double ty, double tscale,
+                                      double dur_sec, MascotFlightMode mode) {
     a->flight_mode        = mode;
     a->air_x              = a->m_pos_x.value;
     a->air_y              = a->m_pos_y.value;
     a->air_age            = 0.0;
-    a->air_dur            = 0.56;
+    a->air_dur            = dur_sec;
     a->launch_start_scale = a->m_scale.value;
     a->air_target_x       = tx;
     a->air_target_y       = ty;
     a->air_target_scale   = tscale;
+    a->m_landing_active   = false;
 
-    double apex_y = dclamp(fmin(a->air_y, ty) - 96.0, 54.0, fmin(a->air_y, ty) - 48.0);
-    double rise   = fmax(50.0, a->air_y - apex_y);
-    double fall   = fmax(50.0, ty - apex_y);
+    double apex_y = dclamp(fmin(a->air_y, ty) - 108.0, 46.0, fmin(a->air_y, ty) - 52.0);
+    double rise   = fmax(54.0, a->air_y - apex_y);
+    double fall   = fmax(54.0, ty - apex_y);
     double rs     = sqrt(rise), fs = sqrt(fall);
     double t_up   = a->air_dur * (rs / (rs + fs));
     a->air_g      = (2.0 * rise) / (t_up * t_up);
@@ -1041,10 +1051,9 @@ static void transition_to_page(SetupApp *a, SetupPage next) {
     rosie_spring_reset(&a->sp_page_x, dir);
     a->mascot_pulse = 0.7;
     if (next == PAGE_INSTALLING) {
-        launch_mascot_parabola_to(a, WIN_DIP_W * 0.5, 168.0, 1.32, FLIGHT_TO_CENTER);
+        launch_mascot_parabola_to(a, WIN_DIP_W * 0.5, 168.0, 1.32, 0.36, FLIGHT_TO_CENTER);
     } else if (next == PAGE_DONE) {
-        a->mascot_wake_pulse = true;
-        a->mascot_blink_pulse = true;
+        launch_mascot_parabola_to(a, LEFT_COL_W * 0.5, 118.0, 1.0, 0.38, FLIGHT_TO_HOME);
     }
 }
 
@@ -1666,7 +1675,8 @@ static bool d2d_init(SetupApp *a) {
 
     pick_best_font_family(a->dw_fac, a->font_family);
     a->fmt_brand      = make_fmt(a->dw_fac, a->font_family, 22.0f, DWRITE_FONT_WEIGHT_LIGHT,     DWRITE_TEXT_ALIGNMENT_CENTER,  false);
-    a->fmt_title      = make_fmt(a->dw_fac, a->font_family, 20.0f, DWRITE_FONT_WEIGHT_LIGHT,     DWRITE_TEXT_ALIGNMENT_LEADING, false);
+    /* Page title: balanced Medium weight (noticeably firmer than body, never heavy/chunky!) */
+    a->fmt_title      = make_fmt(a->dw_fac, a->font_family, 21.0f, DWRITE_FONT_WEIGHT_MEDIUM,    DWRITE_TEXT_ALIGNMENT_LEADING, false);
     a->fmt_label      = make_fmt(a->dw_fac, a->font_family, 13.0f, DWRITE_FONT_WEIGHT_REGULAR,   DWRITE_TEXT_ALIGNMENT_LEADING, false);
     a->fmt_body       = make_fmt(a->dw_fac, a->font_family, 12.5f, DWRITE_FONT_WEIGHT_REGULAR,   DWRITE_TEXT_ALIGNMENT_LEADING, true);
     a->fmt_small      = make_fmt(a->dw_fac, a->font_family, 12.0f, DWRITE_FONT_WEIGHT_REGULAR,   DWRITE_TEXT_ALIGNMENT_LEADING, false);
@@ -1701,27 +1711,34 @@ static void spring_step_stable(RosieSpring *s, double target, double dt) {
 }
 
 static void init_opening_flight(SetupApp *a) {
-    const double top_y = 66.0;
-    const double bot_y = WIN_DIP_H * 1.01;
+    const double top_y = 58.0;
+    const double bot_y = WIN_DIP_H * 1.02;
     const double ecy   = (top_y + bot_y) * 0.5;
     const double ry    = (bot_y - top_y) * 0.5;
-    const double rx    = WIN_DIP_W * 0.41;
+    const double rx    = WIN_DIP_W * 0.42;
     const double ecx   = WIN_DIP_W * 0.5;
 
-    const double g_slide = fmax(4200.0, ry * 14.2);
-    const double v_top   = fmax(1200.0, (rx + ry) * 1.85);
+    /* High gravity-to-top-speed ratio: airy buoyant hang across the far top ->
+     * roaring gravity plunge down left wall & huge close-up bottom swoop -> whip up right lip! */
+    const double g_slide = fmax(9200.0, ry * 36.0);
+    const double v_top   = 760.0;
     a->slide_speed       = sqrt(v_top * v_top + 2.0 * g_slide * ry);
     a->slide_max_speed   = sqrt(v_top * v_top + 4.0 * g_slide * ry);
     a->slide_theta       = 0.0;
     a->flight_mode       = FLIGHT_SLIDE;
     a->impact_settle_age = 99.0;
+    a->m_spin_rad        = 0.0;
+    a->m_vel_angle       = -M_PI * 0.5;
+    a->m_landing_active  = false;
+    a->m_landing_blinked = false;
     a->intro_finished    = false;
 
-    rosie_spring_init(&a->m_pos_x, ecx + rx, 165.0, 25.6);
-    rosie_spring_init(&a->m_pos_y, ecy,      165.0, 25.6);
-    rosie_spring_init(&a->m_scale, 0.28,     150.0, 24.5);
-    rosie_spring_init(&a->m_rot_x, 0.0,      180.0, 18.0);
-    rosie_spring_init(&a->m_rot_y, -34.0,    180.0, 18.0);
+    rosie_spring_init(&a->m_pos_x,       ecx + rx, 220.0, 26.0);
+    rosie_spring_init(&a->m_pos_y,       ecy,      220.0, 26.0);
+    rosie_spring_init(&a->m_scale,       0.26,     210.0, 24.0);
+    rosie_spring_init(&a->m_rot_x,       0.0,      240.0, 17.0);
+    rosie_spring_init(&a->m_rot_y,       -44.0,    240.0, 17.0);
+    rosie_spring_init(&a->m_vel_stretch, 0.0,      290.0, 17.0);
 }
 
 static void step_mascot_director(SetupApp *a, double dt) {
@@ -1731,22 +1748,21 @@ static void step_mascot_director(SetupApp *a, double dt) {
     const double tgt_y  = (a->page == PAGE_INSTALLING) ? 168.0 : home_y;
     const double tgt_s  = (a->page == PAGE_INSTALLING) ? 1.32 : 1.0;
 
-    a->flight_vx = 0.0;
-    a->flight_vy = 0.0;
-    a->flight_stretch = 0.0;
+    double tgt_stretch = 0.0;
+    bool in_flight = (a->flight_mode != FLIGHT_DONE);
 
     if (a->flight_mode == FLIGHT_SLIDE) {
-        const double LAUNCH_THETA = 2.0 * M_PI + 0.42;
-        const double top_y = 66.0;
-        const double bot_y = WIN_DIP_H * 1.01;
+        const double LAUNCH_THETA = 2.0 * M_PI + 0.44;
+        const double top_y = 58.0;
+        const double bot_y = WIN_DIP_H * 1.02;
         const double ecy   = (top_y + bot_y) * 0.5;
         const double ry    = (bot_y - top_y) * 0.5;
-        const double rx    = WIN_DIP_W * 0.41;
+        const double rx    = WIN_DIP_W * 0.42;
         const double ecx   = WIN_DIP_W * 0.5;
-        const double g_slide = fmax(4200.0, ry * 14.2);
+        const double g_slide = fmax(9200.0, ry * 36.0);
 
         double cur_tx = 0.0, cur_ty = -1.0;
-        const int sub = 4;
+        const int sub = 6;
         const double h = dt / (double)sub;
         for (int k = 0; k < sub; k++) {
             double dxdt = -rx * sin(a->slide_theta);
@@ -1755,92 +1771,122 @@ static void step_mascot_director(SetupApp *a, double dt) {
             cur_tx = dxdt / met;
             cur_ty = dydt / met;
             double a_tan = g_slide * cur_ty;
-            a->slide_speed = fmax(680.0, a->slide_speed + a_tan * h);
+            a->slide_speed = fmax(560.0, a->slide_speed + a_tan * h);
             a->slide_theta += (a->slide_speed / met) * h;
         }
 
         double ox = ecx + rx * cos(a->slide_theta);
         double oy = ecy - ry * sin(a->slide_theta);
         double lap = clamp01(a->slide_theta / LAUNCH_THETA);
-        double depth = -sin(a->slide_theta);
-        double persp = 780.0 / (780.0 - depth * 340.0);
-        double base_g = 0.30 + (0.62 - 0.30) * pow(lap, 0.72);
-        double os = dclamp(base_g * persp, 0.25, 1.48);
+        double depth = -sin(a->slide_theta); /* -1 far away at top, +1 super close at bottom */
+        double persp = 640.0 / (640.0 - depth * 330.0); /* 0.66x distant -> 2.06x dramatic close-up! */
+        double base_g = 0.28 + (0.64 - 0.28) * pow(lap, 0.70);
+        double os = dclamp(base_g * persp, 0.24, 1.62);
 
         rosie_spring_reset(&a->m_pos_x, ox);
         rosie_spring_reset(&a->m_pos_y, oy);
         rosie_spring_reset(&a->m_scale, os);
 
-        double rxt = (depth > 0.0) ? depth * 48.0 : depth * 22.0;
-        double ryt = -cos(a->slide_theta) * 38.0;
+        /* Bold 3D bowl tilt: pitches strongly OUTWARD toward viewer at bottom (+58 deg) & banks on curved walls! */
+        double rxt = (depth > 0.0) ? depth * 58.0 : depth * 28.0;
+        double ryt = -cos(a->slide_theta) * 48.0;
         spring_step_stable(&a->m_rot_x, rxt, dt);
         spring_step_stable(&a->m_rot_y, ryt, dt);
 
-        double sr = dclamp(a->slide_speed / a->slide_max_speed, 0.25, 1.15);
-        a->flight_vx = (cur_tx * a->slide_speed) / a->slide_max_speed;
-        a->flight_vy = (cur_ty * a->slide_speed) / a->slide_max_speed;
-        a->flight_stretch = 0.08 + 0.28 * sr * sr;
+        double sr = dclamp(a->slide_speed / a->slide_max_speed, 0.22, 1.25);
+        a->flight_vx = cur_tx * sr;
+        a->flight_vy = cur_ty * sr;
+        tgt_stretch  = 0.08 + 0.34 * sr * sr;
+        a->m_spin_rad += dt * (2.6 + 9.2 * sr);
 
         if (a->slide_theta >= LAUNCH_THETA) {
-            launch_mascot_parabola_to(a, home_x, home_y, 1.0, FLIGHT_LAUNCH);
+            launch_mascot_parabola_to(a, home_x, home_y, 1.0, 0.38, FLIGHT_LAUNCH);
         }
-    } else if (a->flight_mode == FLIGHT_LAUNCH || a->flight_mode == FLIGHT_TO_CENTER) {
+    } else if (a->flight_mode == FLIGHT_LAUNCH ||
+               a->flight_mode == FLIGHT_TO_CENTER ||
+               a->flight_mode == FLIGHT_TO_HOME) {
         a->air_age += dt;
         a->air_vy  += a->air_g * dt;
         a->air_x   += a->air_vx * dt;
         a->air_y   += a->air_vy * dt;
 
         double u = clamp01(a->air_age / a->air_dur);
-        double sc = a->launch_start_scale + (a->air_target_scale - a->launch_start_scale) * (1.0 - pow(1.0 - u, 1.85));
+        double sc = a->launch_start_scale + (a->air_target_scale - a->launch_start_scale) * (1.0 - pow(1.0 - u, 1.9));
         rosie_spring_reset(&a->m_pos_x, a->air_x);
         rosie_spring_reset(&a->m_pos_y, a->air_y);
         rosie_spring_reset(&a->m_scale, sc);
 
-        spring_step_stable(&a->m_rot_x, -12.0 * sin(u * M_PI), dt);
-        spring_step_stable(&a->m_rot_y, 0.0, dt);
+        /* Expressive mid-air 3D pitch & yaw bank following horizontal direction */
+        double dir_sign = (a->air_vx >= 0.0) ? 1.0 : -1.0;
+        spring_step_stable(&a->m_rot_x, -18.0 * sin(u * M_PI), dt);
+        spring_step_stable(&a->m_rot_y, dir_sign * 28.0 * sin(u * M_PI), dt);
 
         double spd = hypot(a->air_vx, a->air_vy);
-        double ref = fmax(1200.0, a->slide_max_speed * 0.85);
-        double sn  = dclamp(spd / ref, 0.0, 1.2);
+        double ref = fmax(1150.0, a->slide_max_speed * 0.72);
+        double sn  = dclamp(spd / ref, 0.0, 1.25);
         a->flight_vx = a->air_vx / ref;
         a->flight_vy = a->air_vy / ref;
-        a->flight_stretch = 0.04 + 0.24 * sn * sn;
+        tgt_stretch  = 0.05 + 0.30 * sn * sn;
+        a->m_spin_rad += dt * (3.2 + 8.0 * sn) * dir_sign;
 
         if (a->air_age >= a->air_dur) {
             bool was_opening = (a->flight_mode == FLIGHT_LAUNCH);
             a->flight_mode = FLIGHT_DONE;
             a->impact_settle_age = 0.0;
 
-            a->m_pos_x.stiffness = 240.0; a->m_pos_x.damping = 18.0;
+            /* Authentic `TravelingMascot.tsx` splashdown: real 2D momentum handoff + perpendicular squash + 3D pitch-nod! */
+            a->m_pos_x.stiffness = 280.0; a->m_pos_x.damping = 17.0;
             a->m_pos_x.value = a->air_target_x;
-            a->m_pos_x.velocity = dclamp(a->air_vx * 0.30, -420.0, 420.0);
+            a->m_pos_x.velocity = dclamp(a->air_vx * 0.34, -520.0, 520.0);
 
-            a->m_pos_y.stiffness = 260.0; a->m_pos_y.damping = 17.5;
+            a->m_pos_y.stiffness = 300.0; a->m_pos_y.damping = 16.5;
             a->m_pos_y.value = a->air_target_y;
-            a->m_pos_y.velocity = dclamp(a->air_vy * 0.36, -420.0, 520.0);
+            a->m_pos_y.velocity = dclamp(a->air_vy * 0.42, -520.0, 660.0);
 
             a->m_scale.value = a->air_target_scale;
-            a->m_scale.velocity = 1.6;
-            a->m_rot_x.velocity += 200.0;
-            a->m_rot_y.velocity -= 95.0;
+            a->m_scale.velocity = 2.4;
+            a->m_rot_x.velocity += 290.0;
+            a->m_rot_y.velocity -= dir_sign * 150.0;
+
+            /* Directional impact squash perpendicular to entry vector! */
+            a->m_impact_angle    = atan2(a->air_vy, a->air_vx);
+            a->m_vel_angle       = a->m_impact_angle;
+            a->m_vel_stretch.velocity -= 5.2;
+            a->m_landing_active  = true;
+            a->m_landing_age     = 0.0;
+            a->m_landing_blinked = false;
 
             a->mascot_wake_pulse  = true;
             a->mascot_blink_pulse = true;
             if (was_opening) {
                 a->intro_finished = true;
                 rosie_spring_reset(&a->sp_ui_reveal, 0.0);
-                rosie_spring_reset(&a->sp_ui_y, 12.0);
+                rosie_spring_reset(&a->sp_ui_y, 10.0);
             }
         }
     } else {
-        if (a->impact_settle_age < 0.70) {
+        if (a->impact_settle_age < 0.55) {
             a->impact_settle_age += dt;
-            double b = clamp01(a->impact_settle_age / 0.70);
-            a->m_pos_x.stiffness = 240.0 + (165.0 - 240.0) * b;
-            a->m_pos_x.damping   = 18.0  + (25.6  - 18.0)  * b;
-            a->m_pos_y.stiffness = 260.0 + (165.0 - 260.0) * b;
-            a->m_pos_y.damping   = 17.5  + (25.6  - 17.5)  * b;
+            double b = clamp01(a->impact_settle_age / 0.55);
+            a->m_pos_x.stiffness = 280.0 + (210.0 - 280.0) * b;
+            a->m_pos_x.damping   = 17.0  + (27.0  - 17.0)  * b;
+            a->m_pos_y.stiffness = 300.0 + (210.0 - 300.0) * b;
+            a->m_pos_y.damping   = 16.5  + (27.0  - 16.5)  * b;
         }
+        if (a->m_landing_active) {
+            a->m_landing_age += dt;
+            if (a->m_landing_age >= 0.42 && !a->m_landing_blinked) {
+                a->m_landing_blinked = true;
+                a->mascot_blink_pulse = true;
+            }
+            if (a->m_landing_age >= 0.95) a->m_landing_active = false;
+        }
+
+        /* Smoothly unwind flight spin back to nearest multiple of 2*pi/5 (72 deg symmetry!) */
+        const double sym = (2.0 * M_PI) / 5.0;
+        double nearest = round(a->m_spin_rad / sym) * sym;
+        a->m_spin_rad += (nearest - a->m_spin_rad) * (1.0 - exp(-dt * 12.0));
+
         /* Subtle curiosity tilt toward cursor once settled */
         double dx = (double)a->mouse_x_dip - a->m_pos_x.value;
         double dy = (double)a->mouse_y_dip - a->m_pos_y.value;
@@ -1852,41 +1898,51 @@ static void step_mascot_director(SetupApp *a, double dt) {
         spring_step_stable(&a->m_pos_x, tgt_x + gaze_x * 4.5, dt);
         spring_step_stable(&a->m_pos_y, tgt_y + gaze_y * 4.5, dt);
         spring_step_stable(&a->m_scale, tgt_s, dt);
-        spring_step_stable(&a->m_rot_x, -gaze_y * 10.0, dt);
-        spring_step_stable(&a->m_rot_y,  gaze_x * 12.0, dt);
+        spring_step_stable(&a->m_rot_x, -gaze_y * 12.0, dt);
+        spring_step_stable(&a->m_rot_y,  gaze_x * 14.0, dt);
     }
+
+    /* Track shortest-arc velocity angle during flight & step dynamic stretch/squash spring */
+    if (in_flight && hypot(a->flight_vx, a->flight_vy) > 0.05) {
+        double want = atan2(a->flight_vy, a->flight_vx);
+        double diff = want - a->m_vel_angle;
+        while (diff >  M_PI) diff -= 2.0 * M_PI;
+        while (diff < -M_PI) diff += 2.0 * M_PI;
+        a->m_vel_angle += diff * (1.0 - exp(-dt * 24.0));
+    }
+    spring_step_stable(&a->m_vel_stretch, tgt_stretch, dt);
+    a->flight_stretch = dclamp(a->m_vel_stretch.value, -0.32, 0.42);
 }
 
-/* Project a 2D petal point through 3D rotateY -> rotateX -> perspective + velocity-axis stretch! */
+/* Project a 2D petal point through spin -> velocity-axis stretch/squash -> bold 3D perspective (`focal = 280`)! */
 static void project_mascot_pt(double x, double y, double radius,
-                              double rot_x_deg, double rot_y_deg,
-                              double fvx, double fvy, double fstretch,
+                              double spin_rad, double rot_x_deg, double rot_y_deg,
+                              double vel_angle, double fstretch,
                               float cx, float cy, float *out_x, float *out_y) {
-    double px = x * radius;
-    double py = y * radius;
+    /* 1. Speed-driven joyful spin */
+    double cs = cos(spin_rad), sn = sin(spin_rad);
+    double px = (x * cs - y * sn) * radius;
+    double py = (x * sn + y * cs) * radius;
 
-    /* Velocity-axis kinetic stretch & perpendicular squash during flight */
-    if (fstretch > 0.002) {
-        double vlen = hypot(fvx, fvy);
-        if (vlen > 1e-4) {
-            double ux = fvx / vlen, uy = fvy / vlen;
-            double par = px * ux + py * uy;
-            double prp = -px * uy + py * ux;
-            double s_par = 1.0 + fstretch;
-            double s_prp = 1.0 / sqrt(s_par);
-            px = ux * (par * s_par) - uy * (prp * s_prp);
-            py = uy * (par * s_par) + ux * (prp * s_prp);
-        }
+    /* 2. Area-preserving directional stretch (flight > 0) OR impact splashdown squash (< 0) */
+    if (fabs(fstretch) > 0.002) {
+        double ux = cos(vel_angle), uy = sin(vel_angle);
+        double par = px * ux + py * uy;
+        double prp = -px * uy + py * ux;
+        double s_par = fmax(0.62, 1.0 + fstretch);
+        double s_prp = 1.0 / sqrt(s_par);
+        px = ux * (par * s_par) - uy * (prp * s_prp);
+        py = uy * (par * s_par) + ux * (prp * s_prp);
     }
 
-    /* 3D rotation around Y then X + perspective projection (`focal = 880`) */
+    /* 3. True 3D rotation around Y then X + bold perspective foreshortening (`focal = 280`) */
     double ry = rot_y_deg * (M_PI / 180.0);
     double rx = rot_x_deg * (M_PI / 180.0);
     double x1 =  px * cos(ry);
     double z1 = -px * sin(ry);
     double y2 =  py * cos(rx) - z1 * sin(rx);
     double z2 =  py * sin(rx) + z1 * cos(rx);
-    double p  = 880.0 / (880.0 - z2);
+    double p  = 280.0 / fmax(90.0, 280.0 - z2);
 
     *out_x = cx + (float)(x1 * p);
     *out_y = cy + (float)(y2 * p);
@@ -2060,17 +2116,17 @@ static void draw_living_mascot(SetupApp *a, double dt) {
 
         if (gm > 0.86) {
             float x0, y0, x1, y1;
-            project_mascot_pt(pt->bar_p0.x, pt->bar_p0.y, radius, a->m_rot_x.value, a->m_rot_y.value,
-                              a->flight_vx, a->flight_vy, a->flight_stretch, mcx, mcy, &x0, &y0);
-            project_mascot_pt(pt->bar_p1.x, pt->bar_p1.y, radius, a->m_rot_x.value, a->m_rot_y.value,
-                              a->flight_vx, a->flight_vy, a->flight_stretch, mcx, mcy, &x1, &y1);
+            project_mascot_pt(pt->bar_p0.x, pt->bar_p0.y, radius, a->m_spin_rad, a->m_rot_x.value, a->m_rot_y.value,
+                              a->m_vel_angle, a->flight_stretch, mcx, mcy, &x0, &y0);
+            project_mascot_pt(pt->bar_p1.x, pt->bar_p1.y, radius, a->m_spin_rad, a->m_rot_x.value, a->m_rot_y.value,
+                              a->m_vel_angle, a->flight_stretch, mcx, mcy, &x1, &y1);
             float br = (float)fmax(1.2, pt->bar_radius * radius);
             raster_capsule_aa(a->mascot_bgra, MASCOT_TEX_SZ, x0, y0, x1, y1, br, pr, pg, pb, pa);
         } else {
             float px[ROSIE_PETAL_PTS], py[ROSIE_PETAL_PTS];
             for (int k = 0; k < ROSIE_PETAL_PTS; k++) {
-                project_mascot_pt(pt->pts[k].x, pt->pts[k].y, radius, a->m_rot_x.value, a->m_rot_y.value,
-                                  a->flight_vx, a->flight_vy, a->flight_stretch, mcx, mcy, &px[k], &py[k]);
+                project_mascot_pt(pt->pts[k].x, pt->pts[k].y, radius, a->m_spin_rad, a->m_rot_x.value, a->m_rot_y.value,
+                                  a->m_vel_angle, a->flight_stretch, mcx, mcy, &px[k], &py[k]);
             }
             float tension = (float)(0.20 - 0.06 * gm);
             static constexpr int kSub = 10;
@@ -2440,9 +2496,9 @@ static void render_setup(SetupApp *a) {
         const float rw = WIN_DIP_W - (LEFT_COL_W + 38.0f) - 38.0f;
 
         if (a->page == PAGE_OVERVIEW) {
-            float y = 50.0f + ui_y;
+            float y = 48.0f + ui_y;
             draw_text(a, "Overview", snap_rect(a, rx, y, rx + rw, y + 30.0f), a->fmt_title, hex_col(COL_INK_STRONG, pa));
-            y += 32.0f;
+            y += 38.0f;
             draw_text(a, "Choose a starting setup profile. Full Suite includes local voice and AI; Stream Host installs only the lightweight streaming server.",
                       snap_rect(a, rx, y, rx + rw, y + 40.0f), a->fmt_body, hex_col(COL_MUTED, pa));
             y += 54.0f;
@@ -2475,12 +2531,12 @@ static void render_setup(SetupApp *a) {
             draw_button(a, snap_rect(a, rx + rw - 118.0f, WIN_DIP_H - 64.0f, rx + rw, WIN_DIP_H - 28.0f),
                         "Next", HIT_NEXT, true, pa);
         } else if (a->page == PAGE_SPEECH) {
-            float y = 50.0f + ui_y;
+            float y = 48.0f + ui_y;
             draw_text(a, "Speech", snap_rect(a, rx, y, rx + rw, y + 30.0f), a->fmt_title, hex_col(COL_INK_STRONG, pa));
-            y += 32.0f;
+            y += 38.0f;
             draw_text(a, "Dictation transcribes your voice locally. Voice replies let Rosie speak back aloud. Pick existing local files or let Rosie fetch them later.",
                       snap_rect(a, rx, y, rx + rw, y + 40.0f), a->fmt_body, hex_col(COL_MUTED, pa));
-            y += 58.0f;
+            y += 56.0f;
 
             draw_text(a, "Dictation model", snap_rect(a, rx, y, rx + rw, y + 20.0f), a->fmt_label, hex_col(COL_INK, pa));
             y += 26.0f;
@@ -2511,12 +2567,12 @@ static void render_setup(SetupApp *a) {
             draw_button(a, snap_rect(a, rx, WIN_DIP_H - 64.0f, rx + 106.0f, WIN_DIP_H - 28.0f), "Previous", HIT_PREV, false, pa);
             draw_button(a, snap_rect(a, rx + rw - 118.0f, WIN_DIP_H - 64.0f, rx + rw, WIN_DIP_H - 28.0f), "Next", HIT_NEXT, true, pa);
         } else if (a->page == PAGE_MODELS) {
-            float y = 50.0f + ui_y;
+            float y = 48.0f + ui_y;
             draw_text(a, "Models", snap_rect(a, rx, y, rx + rw, y + 30.0f), a->fmt_title, hex_col(COL_INK_STRONG, pa));
-            y += 32.0f;
+            y += 38.0f;
             draw_text(a, "Select optional local models for assistant chat and screen reading. Specialist slots load on demand and share VRAM cleanly.",
                       snap_rect(a, rx, y, rx + rw, y + 40.0f), a->fmt_body, hex_col(COL_MUTED, pa));
-            y += 58.0f;
+            y += 56.0f;
 
             draw_text(a, "Chat model", snap_rect(a, rx, y, rx + rw, y + 20.0f), a->fmt_label, hex_col(COL_INK, pa));
             y += 26.0f;
@@ -2547,12 +2603,12 @@ static void render_setup(SetupApp *a) {
             draw_button(a, snap_rect(a, rx, WIN_DIP_H - 64.0f, rx + 106.0f, WIN_DIP_H - 28.0f), "Previous", HIT_PREV, false, pa);
             draw_button(a, snap_rect(a, rx + rw - 118.0f, WIN_DIP_H - 64.0f, rx + rw, WIN_DIP_H - 28.0f), "Next", HIT_NEXT, true, pa);
         } else if (a->page == PAGE_SYSTEM) {
-            float y = 46.0f + ui_y;
-            draw_text(a, "System", snap_rect(a, rx, y, rx + rw, y + 28.0f), a->fmt_title, hex_col(COL_INK_STRONG, pa));
-            y += 30.0f;
+            float y = 42.0f + ui_y;
+            draw_text(a, "System", snap_rect(a, rx, y, rx + rw, y + 30.0f), a->fmt_title, hex_col(COL_INK_STRONG, pa));
+            y += 36.0f;
             draw_text(a, "Optional drivers for virtual 2nd monitors, gamepads, and local network pairing. Drivers already present on this PC are skipped.",
                       snap_rect(a, rx, y, rx + rw, y + 36.0f), a->fmt_body, hex_col(COL_MUTED, pa));
-            y += 44.0f;
+            y += 46.0f;
 
             D2D1_RECT_F grp = snap_rect(a, rx, y, rx + rw, y + 39.0f * 8.0f);
             draw_sdf_rrect(a, grp, 14.0f, SDF_GROUP, pa);
