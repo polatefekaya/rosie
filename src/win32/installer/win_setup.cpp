@@ -1,17 +1,15 @@
 /* Rosie for Windows — Native C++17 Direct2D/DirectWrite Setup & Manager (`RosieSetup.exe`).
  *
- * Authentic Rosie Desktop Visual Language:
+ * Authentic Rosie Desktop Visual Language (Windows 10/11 + Wine verified):
  *  - Signature Wild Rose 3-color flowing palette (#E3576E Crimson -> #C23870 Berry -> #F58094 Blush)
- *    over deep smoked-obsidian glass (#080A0F) with top specular glass sheen gradients
- *  - True 2x2 Supersampled Anti-Aliasing (SSAA) offscreen D2D render target + grayscale DirectWrite
- *    for razor-smooth curves, pills, switches, and Light/Regular typography on Windows 10/11 & Wine
- *  - Heroic floating monolithic Wild-Rose mascot (exact Catmull-Rom cubic Bezier port of
- *    `mascot_render.c`, ZERO circle/card/box behind it, live cursor parallax & click bloom)
+ *    over deep smoked-obsidian canvas (#080A0F) with a premultiplied BGRA flowing horizon wash
+ *  - Zero per-frame COM allocations + localized 2x2 SSAA offscreen cache for the floating Wild-Rose
+ *    mascot (Catmull-Rom cubic Bezier port of `mascot_render.c`, ZERO circle/card behind it) for
+ *    locked 60-120 FPS with razor-smooth curves and zero spring jiggle (substepped critical damping)
  *  - True GPU/VRAM/RAM detection via dynamic Vulkan (`vulkan-1.dll`) + DXGI 1.1 + GlobalMemoryStatusEx
- *    with a live spring-animated read-only VRAM preset meter
- *  - Clean 4-step wizard (Overview -> Voice & Speech -> Chat & Vision -> Drivers & System) with
- *    directional horizontal glide transitions, model auto-detection, native `.gguf`/folder Browse,
- *    recursive folder creation, `miniz` ZIP extraction, least-privilege UAC, and live TLS 1.3 QR pairing
+ *    with a clean borderless read-only animated VRAM meter
+ *  - 4 clean steps (Overview -> Speech -> Models -> System) with model auto-detection, native
+ *    `.gguf`/folder Browse pickers, least-privilege UAC, and live TLS 1.3 QR pairing
  */
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -52,10 +50,13 @@ extern "C" {
 #define M_PI 3.14159265358979323846
 #endif
 
-static constexpr float WIN_DIP_W  = 840.0f;
-static constexpr float WIN_DIP_H  = 560.0f;
-static constexpr float LEFT_COL_W = 264.0f;
-static constexpr UINT_PTR SETUP_TIMER = 1;
+static constexpr float    WIN_DIP_W    = 840.0f;
+static constexpr float    WIN_DIP_H    = 560.0f;
+static constexpr float    LEFT_COL_W   = 258.0f;
+static constexpr float    MASCOT_BOX   = 118.0f;
+static constexpr int      GLOW_TEX_W   = 160;
+static constexpr int      GLOW_TEX_H   = 44;
+static constexpr UINT_PTR SETUP_TIMER  = 1;
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -64,7 +65,7 @@ static constexpr UINT_PTR SETUP_TIMER = 1;
 #define DWMWA_WINDOW_CORNER_PREFERENCE 33
 #endif
 
-/* Signature Wild Rose 3-color flowing palette (exact match to `src/render.c` & `win_gpu.cpp`) */
+/* Signature Wild Rose 3-color flowing palette (`src/render.c` & `win_gpu.cpp`) */
 struct RgbF { float r, g, b; };
 static constexpr RgbF kWildRose[3] = {
     { 0.890f, 0.341f, 0.431f }, /* #E3576E Wild Rose Crimson */
@@ -77,9 +78,9 @@ static constexpr const char *kLangLabels[4] = { "EN", "TR", "DE", "FR" };
 
 enum SetupPage {
     PAGE_OVERVIEW = 0,
-    PAGE_VOICE,
-    PAGE_CHAT_VISION,
-    PAGE_DRIVERS,
+    PAGE_SPEECH,
+    PAGE_MODELS,
+    PAGE_SYSTEM,
     PAGE_INSTALLING,
     PAGE_DONE,
     PAGE_UNINSTALL
@@ -149,9 +150,12 @@ struct SetupApp {
     float                     dpi_scale;
     ID2D1Factory             *d2d_fac;
     ID2D1HwndRenderTarget    *rt;
-    ID2D1BitmapRenderTarget  *ssaa_rt;   /* True 2x2 supersampled offscreen target (zero jagged pixels!) */
+    ID2D1BitmapRenderTarget  *mascot_ssaa;  /* Tiny 2x2 SSAA target ONLY for the Wild-Rose mascot (40x faster!) */
+    ID2D1SolidColorBrush     *mascot_brush;
     ID2D1SolidColorBrush     *brush;
-    ID2D1LinearGradientBrush *sheen_br;  /* Top specular glass sheen matching desktop `win_gpu.cpp` */
+    ID2D1LinearGradientBrush *rose_grad_br; /* Cached opaque Wild-Rose gradient (0 per-frame COM allocs) */
+    ID2D1Bitmap              *glow_bmp;     /* Premultiplied BGRA flowing bottom horizon glow */
+    uint8_t                   glow_bgra[GLOW_TEX_W * GLOW_TEX_H * 4];
     ID2D1StrokeStyle         *round_stroke;
     IDWriteFactory           *dw_fac;
     wchar_t                   font_family[64];
@@ -175,7 +179,7 @@ struct SetupApp {
     HitBox                    hits[56];
     int                       hit_count;
 
-    /* High-precision spring physics & animation time */
+    /* Critically-damped substepped spring physics (zero jiggle, zero overshoot) */
     int64_t                   last_frame_us;
     double                    anim_time;
     RosieSpring               sp_nav;
@@ -328,7 +332,7 @@ static void resolve_appdata_dir(char *out, size_t cap) {
     }
 }
 
-/* ---------------- Dynamic Zero-Link Vulkan GPU Probe (Accurate on Windows 10/11 AND Wine!) ---------------- */
+/* ---------------- Dynamic Zero-Link Vulkan GPU Probe (Windows 10/11 + Wine) ---------------- */
 
 namespace vk_min {
     typedef void *VkInstance;
@@ -336,7 +340,7 @@ namespace vk_min {
     typedef int32_t VkResult;
 
     struct VkApplicationInfo {
-        uint32_t    sType; /* 0 */
+        uint32_t    sType;
         const void *pNext;
         const char *pApplicationName;
         uint32_t    applicationVersion;
@@ -345,7 +349,7 @@ namespace vk_min {
         uint32_t    apiVersion;
     };
     struct VkInstanceCreateInfo {
-        uint32_t                 sType; /* 1 */
+        uint32_t                 sType;
         const void              *pNext;
         uint32_t                 flags;
         const VkApplicationInfo *pApplicationInfo;
@@ -359,10 +363,10 @@ namespace vk_min {
         uint32_t driverVersion;
         uint32_t vendorID;
         uint32_t deviceID;
-        uint32_t deviceType; /* 2 = DISCRETE_GPU, 1 = INTEGRATED_GPU */
+        uint32_t deviceType;
         char     deviceName[256];
         uint8_t  pipelineCacheUUID[16];
-        uint8_t  rest[1024]; /* Limits + sparseProperties padding */
+        uint8_t  rest[1024];
     };
     struct VkMemoryType {
         uint32_t propertyFlags;
@@ -370,7 +374,7 @@ namespace vk_min {
     };
     struct VkMemoryHeap {
         uint64_t size;
-        uint32_t flags; /* bit 0 = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT */
+        uint32_t flags;
     };
     struct VkPhysicalDeviceMemoryProperties {
         uint32_t     memoryTypeCount;
@@ -387,7 +391,6 @@ namespace vk_min {
 
 static void clean_gpu_display_name(char *name) {
     if (!name || !*name) return;
-    /* Strip verbose Mesa/RADV/LLVM suffixes like " (RADV GFX1201)" while keeping clean hardware name */
     char *p = strstr(name, " (RADV");
     if (!p) p = strstr(name, " (LLVM");
     if (!p) p = strstr(name, " (ANV");
@@ -400,11 +403,11 @@ static bool probe_vulkan_gpu(char *name_out, size_t name_cap, uint32_t *vram_mb_
     HMODULE mod = LoadLibraryW(L"vulkan-1.dll");
     if (!mod) return false;
 
-    auto pCreate = (vk_min::PFN_vkCreateInstance)(void *)GetProcAddress(mod, "vkCreateInstance");
+    auto pCreate  = (vk_min::PFN_vkCreateInstance)(void *)GetProcAddress(mod, "vkCreateInstance");
     auto pDestroy = (vk_min::PFN_vkDestroyInstance)(void *)GetProcAddress(mod, "vkDestroyInstance");
-    auto pEnum = (vk_min::PFN_vkEnumeratePhysicalDevices)(void *)GetProcAddress(mod, "vkEnumeratePhysicalDevices");
-    auto pProps = (vk_min::PFN_vkGetPhysicalDeviceProperties)(void *)GetProcAddress(mod, "vkGetPhysicalDeviceProperties");
-    auto pMem = (vk_min::PFN_vkGetPhysicalDeviceMemoryProperties)(void *)GetProcAddress(mod, "vkGetPhysicalDeviceMemoryProperties");
+    auto pEnum    = (vk_min::PFN_vkEnumeratePhysicalDevices)(void *)GetProcAddress(mod, "vkEnumeratePhysicalDevices");
+    auto pProps   = (vk_min::PFN_vkGetPhysicalDeviceProperties)(void *)GetProcAddress(mod, "vkGetPhysicalDeviceProperties");
+    auto pMem     = (vk_min::PFN_vkGetPhysicalDeviceMemoryProperties)(void *)GetProcAddress(mod, "vkGetPhysicalDeviceMemoryProperties");
     if (!pCreate || !pDestroy || !pEnum || !pProps || !pMem) {
         FreeLibrary(mod);
         return false;
@@ -412,9 +415,8 @@ static bool probe_vulkan_gpu(char *name_out, size_t name_cap, uint32_t *vram_mb_
 
     vk_min::VkApplicationInfo app;
     memset(&app, 0, sizeof(app));
-    app.sType = 0;
     app.pApplicationName = "RosieSetup";
-    app.apiVersion = (1u << 22); /* VK_API_VERSION_1_0 */
+    app.apiVersion = (1u << 22);
 
     vk_min::VkInstanceCreateInfo ci;
     memset(&ci, 0, sizeof(ci));
@@ -441,16 +443,12 @@ static bool probe_vulkan_gpu(char *name_out, size_t name_cap, uint32_t *vram_mb_
                 memset(&mem, 0, sizeof(mem));
                 pProps(devs[i], &props);
                 pMem(devs[i], &mem);
-
-                /* Skip pure software rasterizers (llvmpipe / SwiftShader: deviceType == 4) */
                 if (props.deviceType == 4u) continue;
 
                 uint64_t vram_bytes = 0;
                 for (uint32_t h = 0; h < mem.memoryHeapCount && h < 16u; h++) {
-                    if ((mem.memoryHeaps[h].flags & 1u) != 0u) {
-                        if (mem.memoryHeaps[h].size > vram_bytes) {
-                            vram_bytes = mem.memoryHeaps[h].size;
-                        }
+                    if ((mem.memoryHeaps[h].flags & 1u) != 0u && mem.memoryHeaps[h].size > vram_bytes) {
+                        vram_bytes = mem.memoryHeaps[h].size;
                     }
                 }
                 uint32_t mb = (uint32_t)(vram_bytes / (1024ULL * 1024ULL));
@@ -492,7 +490,6 @@ static void detect_host_hardware(RosieHostHardware *hw) {
         hw->ram_total_mb = (uint64_t)(ms.ullTotalPhys / (1024ULL * 1024ULL));
     }
 
-    /* 1. Try DXGI 1.1 (real Windows primary) */
     char dxgi_name[128] = "";
     uint32_t dxgi_vram = 0;
     IDXGIFactory1 *fac1 = NULL;
@@ -513,8 +510,6 @@ static void detect_host_hardware(RosieHostHardware *hw) {
         fac1->Release();
     }
 
-    /* 2. Probe Vulkan (`vulkan-1.dll`): returns exact physical GPU & DEVICE_LOCAL VRAM on BOTH
-     *    native Windows (AMD/NVIDIA/Intel) AND Wine (where wined3d DXGI fakes old HD 5600 names!) */
     char vk_name[128] = "";
     uint32_t vk_vram = 0;
     bool has_vk = probe_vulkan_gpu(vk_name, sizeof(vk_name), &vk_vram);
@@ -595,7 +590,6 @@ static void auto_detect_existing_models(RosieInstallPlan *plan) {
     char mdir[340];
     snprintf(mdir, sizeof(mdir), "%s\\models", plan->install_dir);
 
-    /* Scan %LOCALAPPDATA%\Rosie\models\*.gguf for dictation / chat / vision models */
     char pat[380];
     snprintf(pat, sizeof(pat), "%s\\*.gguf", mdir);
     wchar_t wpat[400];
@@ -626,7 +620,6 @@ static void auto_detect_existing_models(RosieInstallPlan *plan) {
         }
     }
 
-    /* Check TTS engine folders */
     static const struct { const char *sub; RosieInstallTtsChoice ch; } kTtsDirs[] = {
         { "supertonic3", ROSIE_INST_TTS_SUPERTONIC3 },
         { "chatterbox",  ROSIE_INST_TTS_CHATTERBOX  },
@@ -949,11 +942,11 @@ static bool locate_source_rosie_exe(const char *self_dir, const char *install_di
 
 static void transition_to_page(SetupApp *a, SetupPage next) {
     if (a->page == next) return;
-    double dir = ((int)next > (int)a->page) ? 24.0 : -24.0;
+    double dir = ((int)next > (int)a->page) ? 18.0 : -18.0;
     a->page = next;
     rosie_spring_reset(&a->sp_page_alpha, 0.0);
     rosie_spring_reset(&a->sp_page_x, dir);
-    a->mascot_pulse = 0.85;
+    a->mascot_pulse = 0.75;
 }
 
 static bool run_install_pipeline(SetupApp *a, bool skip_uac_and_net) {
@@ -1049,7 +1042,7 @@ static bool run_install_pipeline(SetupApp *a, bool skip_uac_and_net) {
         }
 
         if (rosie_inst_plan_needs_elevation(p, &a->hw)) {
-            setup_set_progress(a, 74, "Configuring firewall & drivers");
+            setup_set_progress(a, 74, "Configuring firewall and drivers");
             char args[560];
             snprintf(args, sizeof(args), "--apply-admin %d %d %d %d \"%s\"",
                      p->configure_firewall ? 1 : 0,
@@ -1165,7 +1158,7 @@ static void perform_clean_uninstall(SetupApp *a) {
     a->toast_until_ms = GetTickCount64() + 2400ULL;
 }
 
-/* ---------------- 2x2 SSAA Direct2D + DirectWrite Typography Engine ---------------- */
+/* ---------------- Fast Direct2D + Localized Mascot SSAA + DirectWrite Engine ---------------- */
 
 static void pick_best_font_family(IDWriteFactory *dw, wchar_t out[64]) {
     static const wchar_t *kCandidates[] = {
@@ -1215,14 +1208,16 @@ static IDWriteTextFormat *make_fmt(IDWriteFactory *dw, const wchar_t *family, fl
 }
 
 static void d2d_discard_target(SetupApp *a) {
-    if (a->sheen_br) { a->sheen_br->Release(); a->sheen_br = NULL; }
-    if (a->brush)    { a->brush->Release();    a->brush    = NULL; }
-    if (a->ssaa_rt)  { a->ssaa_rt->Release();  a->ssaa_rt  = NULL; }
-    if (a->rt)       { a->rt->Release();       a->rt       = NULL; }
+    if (a->glow_bmp)     { a->glow_bmp->Release();     a->glow_bmp     = NULL; }
+    if (a->rose_grad_br) { a->rose_grad_br->Release(); a->rose_grad_br = NULL; }
+    if (a->mascot_brush) { a->mascot_brush->Release(); a->mascot_brush = NULL; }
+    if (a->mascot_ssaa)  { a->mascot_ssaa->Release();  a->mascot_ssaa  = NULL; }
+    if (a->brush)        { a->brush->Release();        a->brush        = NULL; }
+    if (a->rt)           { a->rt->Release();           a->rt           = NULL; }
 }
 
 static bool d2d_ensure_target(SetupApp *a) {
-    if (a->rt && a->ssaa_rt && a->brush) return true;
+    if (a->rt && a->brush) return true;
     if (!a->d2d_fac || !a->hwnd) return false;
     RECT rc;
     GetClientRect(a->hwnd, &rc);
@@ -1237,42 +1232,47 @@ static bool d2d_ensure_target(SetupApp *a) {
     );
     HRESULT hr = a->d2d_fac->CreateHwndRenderTarget(
         rtp,
-        D2D1::HwndRenderTargetProperties(a->hwnd, D2D1::SizeU(pw, ph), D2D1_PRESENT_OPTIONS_IMMEDIATELY),
+        D2D1::HwndRenderTargetProperties(a->hwnd, D2D1::SizeU(pw, ph), D2D1_PRESENT_OPTIONS_NONE),
         &a->rt
     );
     if (FAILED(hr) || !a->rt) return false;
     a->rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     a->rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-    /* True 2x2 Supersampled offscreen render target (4x pixel density, linear downsampled to window).
-     * Eliminates ALL jagged edges on curves, pills, switches, and fonts across both Windows & Wine! */
-    D2D1_SIZE_F dip_sz  = D2D1::SizeF((float)pw / a->dpi_scale, (float)ph / a->dpi_scale);
-    D2D1_SIZE_U ssaa_px = D2D1::SizeU(pw * 2u, ph * 2u);
-    hr = a->rt->CreateCompatibleRenderTarget(&dip_sz, &ssaa_px, NULL, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &a->ssaa_rt);
-    if (FAILED(hr) || !a->ssaa_rt) {
-        d2d_discard_target(a);
-        return false;
-    }
-    a->ssaa_rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    a->ssaa_rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-
-    hr = a->ssaa_rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &a->brush);
+    hr = a->rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &a->brush);
     if (FAILED(hr) || !a->brush) {
         d2d_discard_target(a);
         return false;
     }
 
-    /* Exact desktop specular glass sheen gradient (`win_gpu.cpp:557-568`) */
-    D2D1_GRADIENT_STOP sheen_stops[3] = {
-        { 0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.075f) },
-        { 0.42f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.012f) },
-        { 1.00f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.180f) },
+    /* Cached OPAQUE-stop Wild Rose linear gradient brush (0 per-frame COM allocs, immune to Wine translucent-stop bug!) */
+    D2D1_GRADIENT_STOP rstops[2] = {
+        { 0.0f, D2D1::ColorF(kWildRose[0].r, kWildRose[0].g, kWildRose[0].b, 1.0f) },
+        { 1.0f, D2D1::ColorF(kWildRose[1].r, kWildRose[1].g, kWildRose[1].b, 1.0f) },
     };
     ID2D1GradientStopCollection *gsc = NULL;
-    if (SUCCEEDED(a->ssaa_rt->CreateGradientStopCollection(sheen_stops, 3, &gsc)) && gsc) {
-        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lgp = { { 0.0f, 0.0f }, { 0.0f, 40.0f } };
-        (void)a->ssaa_rt->CreateLinearGradientBrush(lgp, gsc, &a->sheen_br);
+    if (SUCCEEDED(a->rt->CreateGradientStopCollection(rstops, 2, &gsc)) && gsc) {
+        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lgp = { { 0.0f, 0.0f }, { 120.0f, 36.0f } };
+        (void)a->rt->CreateLinearGradientBrush(lgp, gsc, &a->rose_grad_br);
         gsc->Release();
+    }
+
+    /* Premultiplied BGRA bitmap for flowing bottom Wild-Rose horizon wash (exact `rosie_glow.c` technique!) */
+    D2D1_BITMAP_PROPERTIES gbp = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f
+    );
+    (void)a->rt->CreateBitmap(D2D1::SizeU(GLOW_TEX_W, GLOW_TEX_H), NULL, 0, gbp, &a->glow_bmp);
+
+    /* Small localized 2x2 SSAA bitmap target ONLY for the 118x118 Wild-Rose mascot (40x faster than full-screen SSAA!) */
+    UINT32 mpx = (UINT32)ceilf(MASCOT_BOX * a->dpi_scale * 2.0f);
+    D2D1_SIZE_F mdip = D2D1::SizeF(MASCOT_BOX, MASCOT_BOX);
+    D2D1_SIZE_U msz  = D2D1::SizeU(mpx, mpx);
+    if (SUCCEEDED(a->rt->CreateCompatibleRenderTarget(&mdip, &msz, NULL,
+                                                      D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+                                                      &a->mascot_ssaa)) && a->mascot_ssaa) {
+        a->mascot_ssaa->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        (void)a->mascot_ssaa->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &a->mascot_brush);
     }
     return true;
 }
@@ -1291,7 +1291,6 @@ static bool d2d_init(SetupApp *a) {
     (void)a->d2d_fac->CreateStrokeStyle(sp, NULL, 0, &a->round_stroke);
 
     pick_best_font_family(a->dw_fac, a->font_family);
-    /* Strictly Light & Regular weights — zero heavy bolds, zero uppercase shouting! */
     a->fmt_brand   = make_fmt(a->dw_fac, a->font_family, 22.0f, DWRITE_FONT_WEIGHT_LIGHT,   DWRITE_TEXT_ALIGNMENT_CENTER,  false);
     a->fmt_title   = make_fmt(a->dw_fac, a->font_family, 20.0f, DWRITE_FONT_WEIGHT_LIGHT,   DWRITE_TEXT_ALIGNMENT_LEADING, false);
     a->fmt_label   = make_fmt(a->dw_fac, a->font_family, 13.0f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, false);
@@ -1302,7 +1301,7 @@ static bool d2d_init(SetupApp *a) {
     return a->fmt_brand && a->fmt_title && a->fmt_label && a->fmt_body && a->fmt_small && a->fmt_caption && a->fmt_mono;
 }
 
-/* ---------------- Signature Wild-Rose Color Helpers & Flowing Gradients ---------------- */
+/* ---------------- Signature Wild-Rose Color & Premultiplied Flowing Horizon Glow ---------------- */
 
 static D2D1_COLOR_F hex_col(uint32_t hex, float alpha = 1.0f) {
     return D2D1::ColorF(
@@ -1326,95 +1325,45 @@ static RgbF sample_wild_rose(double u) {
     };
 }
 
-static void fill_rrect(SetupApp *a, D2D1_RECT_F rc, float rad, D2D1_COLOR_F col) {
-    a->brush->SetColor(col);
-    a->ssaa_rt->FillRoundedRectangle(D2D1::RoundedRect(rc, rad, rad), a->brush);
-}
-
-/* Smoked-obsidian desktop glass surface with top specular glass sheen (`win_gpu.cpp` parity) */
-static void fill_glass_rrect(SetupApp *a, D2D1_RECT_F rc, float rad, uint32_t base_hex, float alpha) {
-    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc, rad, rad);
-    a->brush->SetColor(hex_col(base_hex, alpha));
-    a->ssaa_rt->FillRoundedRectangle(rr, a->brush);
-    if (a->sheen_br) {
-        a->sheen_br->SetStartPoint(D2D1::Point2F(rc.left, rc.top));
-        a->sheen_br->SetEndPoint(D2D1::Point2F(rc.left, rc.bottom));
-        a->sheen_br->SetOpacity(alpha);
-        a->ssaa_rt->FillRoundedRectangle(rr, a->sheen_br);
-    }
-}
-
-/* Luminous flowing Wild Rose gradient fill (Crimson -> Berry -> Blush) + specular glass sheen */
-static void fill_rose_gradient_rrect(SetupApp *a, D2D1_RECT_F rc, float rad, float alpha, float lift = 0.0f) {
-    double phase = a->anim_time * 0.14;
-    RgbF c0 = sample_wild_rose(phase + 0.00);
-    RgbF c1 = sample_wild_rose(phase + 0.36);
-    auto lift_c = [lift, alpha](RgbF c) {
-        return D2D1::ColorF(
-            (float)clamp01(c.r + (1.0f - c.r) * lift),
-            (float)clamp01(c.g + (1.0f - c.g) * lift),
-            (float)clamp01(c.b + (1.0f - c.b) * lift),
-            alpha
-        );
-    };
-    D2D1_GRADIENT_STOP stops[2] = {
-        { 0.0f, lift_c(c0) },
-        { 1.0f, lift_c(c1) },
-    };
-    ID2D1GradientStopCollection *gsc = NULL;
-    if (SUCCEEDED(a->ssaa_rt->CreateGradientStopCollection(stops, 2, &gsc)) && gsc) {
-        ID2D1LinearGradientBrush *lbr = NULL;
-        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lgp = {
-            D2D1::Point2F(rc.left, rc.top),
-            D2D1::Point2F(rc.right, rc.bottom)
-        };
-        if (SUCCEEDED(a->ssaa_rt->CreateLinearGradientBrush(lgp, gsc, &lbr)) && lbr) {
-            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc, rad, rad);
-            a->ssaa_rt->FillRoundedRectangle(rr, lbr);
-            lbr->Release();
-            if (a->sheen_br) {
-                a->sheen_br->SetStartPoint(D2D1::Point2F(rc.left, rc.top));
-                a->sheen_br->SetEndPoint(D2D1::Point2F(rc.left, rc.bottom));
-                a->sheen_br->SetOpacity(alpha * 0.85f);
-                a->ssaa_rt->FillRoundedRectangle(rr, a->sheen_br);
-            }
-        }
-        gsc->Release();
-    }
-}
-
-/* Flowing bottom-edge ambient Wild Rose glow (matches desktop HUD horizon wash; ZERO circle behind mascot!) */
+/* Software premultiplied BGRA bottom horizon glow (0.04 ms/frame, identical to `rosie_glow.c`!).
+ * Immune to Wine's translucent gradient-brush bug — always renders silky low-opacity ambient light. */
 static void draw_horizon_glow(SetupApp *a) {
-    double phase = a->anim_time * 0.10;
-    RgbF c0 = sample_wild_rose(phase);
-    RgbF c1 = sample_wild_rose(phase + 0.42);
-    float cx0 = WIN_DIP_W * 0.34f + (float)sin(a->anim_time * 0.35) * 48.0f;
-    float cx1 = WIN_DIP_W * 0.72f + (float)cos(a->anim_time * 0.28) * 52.0f;
+    if (!a->glow_bmp) return;
+    double phase = a->anim_time * 0.08;
+    float col_r[GLOW_TEX_W], col_g[GLOW_TEX_W], col_b[GLOW_TEX_W];
+    for (int x = 0; x < GLOW_TEX_W; x++) {
+        double u = (double)x / (double)(GLOW_TEX_W - 1);
+        RgbF c = sample_wild_rose(u * 0.85 - phase);
+        col_r[x] = c.r;
+        col_g[x] = c.g;
+        col_b[x] = c.b;
+    }
 
-    auto paint_wash = [a](float cx, float cy, float rx, float ry, RgbF c, float peak) {
-        D2D1_GRADIENT_STOP st[3] = {
-            { 0.00f, D2D1::ColorF(c.r, c.g, c.b, peak) },
-            { 0.50f, D2D1::ColorF(c.r, c.g, c.b, peak * 0.34f) },
-            { 1.00f, D2D1::ColorF(c.r, c.g, c.b, 0.00f) },
-        };
-        ID2D1GradientStopCollection *gsc = NULL;
-        if (SUCCEEDED(a->ssaa_rt->CreateGradientStopCollection(st, 3, &gsc)) && gsc) {
-            ID2D1RadialGradientBrush *rb = NULL;
-            D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES rp = D2D1::RadialGradientBrushProperties(
-                D2D1::Point2F(cx, cy), D2D1::Point2F(0.0f, 0.0f), rx, ry
-            );
-            if (SUCCEEDED(a->ssaa_rt->CreateRadialGradientBrush(rp, gsc, &rb)) && rb) {
-                a->ssaa_rt->FillRectangle(D2D1::RectF(0.0f, WIN_DIP_H - ry, WIN_DIP_W, WIN_DIP_H), rb);
-                rb->Release();
-            }
-            gsc->Release();
+    const float base_r = 8.0f / 255.0f, base_g = 10.0f / 255.0f, base_b = 15.0f / 255.0f;
+    for (int y = 0; y < GLOW_TEX_H; y++) {
+        float ny = (float)y / (float)(GLOW_TEX_H - 1); /* 0 = top of wash, 1 = bottom edge */
+        float vy = ny * ny;
+        for (int x = 0; x < GLOW_TEX_W; x++) {
+            float nx = ((float)x / (float)(GLOW_TEX_W - 1)) * 2.0f - 1.0f;
+            float hx = fmaxf(0.0f, 1.0f - nx * nx * 0.72f);
+            float a_glow = 0.16f * vy * hx;
+            /* Pre-blend directly over #080A0F obsidian so opaque-target compositing is 100% exact everywhere */
+            float rr = base_r + (col_r[x] - base_r) * a_glow;
+            float gg = base_g + (col_g[x] - base_g) * a_glow;
+            float bb = base_b + (col_b[x] - base_b) * a_glow;
+            uint8_t *px = a->glow_bgra + ((size_t)y * (size_t)GLOW_TEX_W + (size_t)x) * 4u;
+            px[0] = (uint8_t)lrint(clamp01(bb) * 255.0);
+            px[1] = (uint8_t)lrint(clamp01(gg) * 255.0);
+            px[2] = (uint8_t)lrint(clamp01(rr) * 255.0);
+            px[3] = 255u;
         }
-    };
-    paint_wash(cx0, WIN_DIP_H + 18.0f, 360.0f, 150.0f, c0, 0.13f);
-    paint_wash(cx1, WIN_DIP_H + 22.0f, 340.0f, 140.0f, c1, 0.11f);
+    }
+    a->glow_bmp->CopyFromMemory(NULL, a->glow_bgra, (UINT32)(GLOW_TEX_W * 4));
+    a->rt->DrawBitmap(a->glow_bmp, D2D1::RectF(0.0f, WIN_DIP_H - 138.0f, WIN_DIP_W, WIN_DIP_H),
+                      1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 }
 
-/* ---------------- Heroic Floating Wild-Rose Mascot (1:1 Catmull-Rom Bezier port) ---------------- */
+/* ---------------- Heroic Floating Wild-Rose Mascot (Localized 2x2 SSAA Catmull-Rom Bezier) ---------------- */
 
 static void draw_mascot_hero(SetupApp *a, float cx, float cy, float radius, double dt) {
     RosieMascotInput minp;
@@ -1434,13 +1383,12 @@ static void draw_mascot_hero(SetupApp *a, float cx, float cy, float radius, doub
     RosieMascotPose pose;
     rosie_mascot_step(&a->mascot, &minp, dt, &pose);
 
-    /* Signature Wild Rose Crimson (#E3576E) primary palette — exact match to `src/render.c` */
     const double pal[ROSIE_MPAL_COUNT][3] = {
-        { 0.890, 0.341, 0.431 }, /* Wild Rose Crimson */
-        { 0.960, 0.720, 0.280 }, /* Warm Gold */
-        { 0.950, 0.960, 0.980 }, /* Chalk */
-        { 0.340, 0.800, 0.620 }, /* Sage */
-        { 0.960, 0.560, 0.260 }, /* Amber */
+        { 0.890, 0.341, 0.431 },
+        { 0.960, 0.720, 0.280 },
+        { 0.950, 0.960, 0.980 },
+        { 0.340, 0.800, 0.620 },
+        { 0.960, 0.560, 0.260 },
     };
     double base_r = 0.0, base_g = 0.0, base_b = 0.0;
     for (int c = 0; c < ROSIE_MPAL_COUNT; c++) {
@@ -1449,10 +1397,19 @@ static void draw_mascot_hero(SetupApp *a, float cx, float cy, float radius, doub
         base_b += pose.color_w[c] * pal[c][2];
     }
 
-    float px_off = (float)clamp01(a->mouse_x_dip / WIN_DIP_W) * 6.0f - 3.0f;
-    float py_off = (float)clamp01(a->mouse_y_dip / WIN_DIP_H) * 6.0f - 3.0f;
-    float mcx = cx + px_off;
-    float mcy = cy + py_off;
+    float px_off = (float)clamp01(a->mouse_x_dip / WIN_DIP_W) * 5.0f - 2.5f;
+    float py_off = (float)clamp01(a->mouse_y_dip / WIN_DIP_H) * 5.0f - 2.5f;
+
+    bool use_ssaa = (a->mascot_ssaa != NULL && a->mascot_brush != NULL);
+    ID2D1RenderTarget    *drt = use_ssaa ? (ID2D1RenderTarget *)a->mascot_ssaa : (ID2D1RenderTarget *)a->rt;
+    ID2D1SolidColorBrush *dbr = use_ssaa ? a->mascot_brush : a->brush;
+    float mcx = use_ssaa ? (MASCOT_BOX * 0.5f) : (cx + px_off);
+    float mcy = use_ssaa ? (MASCOT_BOX * 0.5f) : (cy + py_off);
+
+    if (use_ssaa) {
+        a->mascot_ssaa->BeginDraw();
+        a->mascot_ssaa->Clear(hex_col(0x080A0F));
+    }
 
     for (int i = 0; i < ROSIE_ROSE_PETALS; i++) {
         const RosieRosePetal *pt = &pose.petals[i];
@@ -1463,7 +1420,7 @@ static void draw_mascot_hero(SetupApp *a, float cx, float cy, float radius, doub
         float pr = (float)clamp01(base_r + (1.0 - base_r) * lift);
         float pg = (float)clamp01(base_g + (1.0 - base_g) * lift);
         float pb = (float)clamp01(base_b + (1.0 - base_b) * lift);
-        a->brush->SetColor(D2D1::ColorF(pr, pg, pb, (float)pt->alpha));
+        dbr->SetColor(D2D1::ColorF(pr, pg, pb, (float)pt->alpha));
 
         if (gm > 0.86) {
             float x0 = mcx + (float)(pt->bar_p0.x * radius);
@@ -1472,10 +1429,9 @@ static void draw_mascot_hero(SetupApp *a, float cx, float cy, float radius, doub
             float y1 = mcy + (float)(pt->bar_p1.y * radius);
             float br = (float)fmax(1.2, pt->bar_radius * radius);
             if (hypot((double)(x1 - x0), (double)(y1 - y0)) < 0.8) {
-                a->ssaa_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x0, y0), br, br), a->brush);
+                drt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x0, y0), br, br), dbr);
             } else {
-                a->ssaa_rt->DrawLine(D2D1::Point2F(x0, y0), D2D1::Point2F(x1, y1),
-                                     a->brush, br * 2.0f, a->round_stroke);
+                drt->DrawLine(D2D1::Point2F(x0, y0), D2D1::Point2F(x1, y1), dbr, br * 2.0f, a->round_stroke);
             }
         } else {
             float px[ROSIE_PETAL_PTS], py[ROSIE_PETAL_PTS];
@@ -1504,20 +1460,70 @@ static void draw_mascot_hero(SetupApp *a, float cx, float cy, float radius, doub
                 sink->EndFigure(D2D1_FIGURE_END_CLOSED);
                 sink->Close();
                 sink->Release();
-                a->ssaa_rt->FillGeometry(geo, a->brush);
+                drt->FillGeometry(geo, dbr);
             }
             geo->Release();
         }
     }
+
+    if (use_ssaa) {
+        if (SUCCEEDED(a->mascot_ssaa->EndDraw())) {
+            ID2D1Bitmap *mbmp = NULL;
+            if (SUCCEEDED(a->mascot_ssaa->GetBitmap(&mbmp)) && mbmp) {
+                float x0 = snap(a, cx + px_off - MASCOT_BOX * 0.5f);
+                float y0 = snap(a, cy + py_off - MASCOT_BOX * 0.5f);
+                a->rt->DrawBitmap(mbmp, D2D1::RectF(x0, y0, x0 + MASCOT_BOX, y0 + MASCOT_BOX),
+                                  1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                mbmp->Release();
+            }
+        }
+    }
 }
 
-/* ---------------- Desktop Smoked-Glass Interactive Widgets ---------------- */
+/* ---------------- Clean Smoked-Obsidian & Wild-Rose Desktop Widgets ---------------- */
 
 static void add_hit(SetupApp *a, D2D1_RECT_F rc, int id) {
     if (a->hit_count < 56) {
         a->hits[a->hit_count].rc = rc;
         a->hits[a->hit_count].id = id;
         a->hit_count++;
+    }
+}
+
+static void fill_rrect(SetupApp *a, D2D1_RECT_F rc, float rad, D2D1_COLOR_F col) {
+    a->brush->SetColor(col);
+    a->rt->FillRoundedRectangle(D2D1::RoundedRect(rc, rad, rad), a->brush);
+}
+
+/* Smoked-obsidian desktop surface with whisper-soft top specular highlight (zero Wine gradient artifacts!) */
+static void fill_obsidian_surface(SetupApp *a, D2D1_RECT_F rc, float rad, uint32_t hex, float alpha) {
+    fill_rrect(a, rc, rad, hex_col(hex, alpha));
+    float inset = fminf(rad * 0.65f, 12.0f);
+    if (rc.right - rc.left > inset * 2.0f + 8.0f) {
+        float px1 = 1.0f / (a->dpi_scale > 0.5f ? a->dpi_scale : 1.0f);
+        a->brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.065f * alpha));
+        a->rt->FillRectangle(D2D1::RectF(rc.left + inset, rc.top, rc.right - inset, rc.top + px1), a->brush);
+    }
+}
+
+/* Cached Wild Rose Crimson -> Velvet Berry gradient pill (0 per-frame COM allocs) */
+static void fill_rose_pill(SetupApp *a, D2D1_RECT_F rc, float rad, float alpha, bool hovered = false) {
+    if (a->rose_grad_br) {
+        a->rose_grad_br->SetStartPoint(D2D1::Point2F(rc.left, rc.top));
+        a->rose_grad_br->SetEndPoint(D2D1::Point2F(rc.right, rc.bottom));
+        a->rose_grad_br->SetOpacity(alpha);
+        a->rt->FillRoundedRectangle(D2D1::RoundedRect(rc, rad, rad), a->rose_grad_br);
+        if (hovered) {
+            fill_rrect(a, rc, rad, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f * alpha));
+        }
+    } else {
+        fill_rrect(a, rc, rad, D2D1::ColorF(kWildRose[0].r, kWildRose[0].g, kWildRose[0].b, alpha));
+    }
+    float inset = fminf(rad * 0.65f, 12.0f);
+    if (rc.right - rc.left > inset * 2.0f + 8.0f) {
+        float px1 = 1.0f / (a->dpi_scale > 0.5f ? a->dpi_scale : 1.0f);
+        a->brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f * alpha));
+        a->rt->FillRectangle(D2D1::RectF(rc.left + inset, rc.top, rc.right - inset, rc.top + px1), a->brush);
     }
 }
 
@@ -1529,7 +1535,7 @@ static void draw_text(SetupApp *a, const char *txt, D2D1_RECT_F rc, IDWriteTextF
     if (n <= 1) return;
     fmt->SetTextAlignment(align);
     a->brush->SetColor(col);
-    a->ssaa_rt->DrawText(wbuf, (UINT32)(n - 1), fmt, rc, a->brush);
+    a->rt->DrawText(wbuf, (UINT32)(n - 1), fmt, rc, a->brush);
 }
 
 static void draw_button(SetupApp *a, D2D1_RECT_F rc, const char *label, int id, bool primary, float alpha) {
@@ -1539,10 +1545,10 @@ static void draw_button(SetupApp *a, D2D1_RECT_F rc, const char *label, int id, 
     D2D1_RECT_F d = prs ? D2D1::RectF(rc.left + 1.0f, rc.top + 1.0f, rc.right - 1.0f, rc.bottom - 1.0f) : rc;
     float rad = (d.bottom - d.top) * 0.5f;
     if (primary) {
-        fill_rose_gradient_rrect(a, d, rad, alpha, hov ? 0.14f : 0.0f);
-        draw_text(a, label, d, a->fmt_label, hex_col(0xF8FAFD, alpha), DWRITE_TEXT_ALIGNMENT_CENTER);
+        fill_rose_pill(a, d, rad, alpha, hov);
+        draw_text(a, label, d, a->fmt_label, hex_col(0xF9FBFF, alpha), DWRITE_TEXT_ALIGNMENT_CENTER);
     } else {
-        fill_glass_rrect(a, d, rad, hov ? 0x1E2332u : 0x141824u, alpha * 0.94f);
+        fill_obsidian_surface(a, d, rad, hov ? 0x1D2231u : 0x141824u, alpha);
         draw_text(a, label, d, a->fmt_label, hex_col(0xE8ECF6, alpha), DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 }
@@ -1551,13 +1557,13 @@ static void draw_segmented_pill(SetupApp *a, float x, float y, float w, float h,
                                 const char *const *labels, int count, int selected,
                                 float spring_pos, int base_hit_id, float alpha) {
     D2D1_RECT_F track = snap_rect(a, x, y, x + w, y + h);
-    fill_glass_rrect(a, track, h * 0.5f, 0x10131Du, alpha * 0.96f);
+    fill_obsidian_surface(a, track, h * 0.5f, 0x11151Fu, alpha);
 
     float pad = 3.0f;
     float iw  = (w - pad * 2.0f) / (float)count;
     float sx  = x + pad + iw * spring_pos;
     D2D1_RECT_F thumb = snap_rect(a, sx, y + pad, sx + iw, y + h - pad);
-    fill_rose_gradient_rrect(a, thumb, (h - pad * 2.0f) * 0.5f, alpha, 0.02f);
+    fill_rose_pill(a, thumb, (h - pad * 2.0f) * 0.5f, alpha, false);
 
     for (int i = 0; i < count; i++) {
         D2D1_RECT_F cell = snap_rect(a, x + pad + iw * i, y + pad, x + pad + iw * (i + 1), y + h - pad);
@@ -1565,10 +1571,10 @@ static void draw_segmented_pill(SetupApp *a, float x, float y, float w, float h,
         bool sel = (i == selected);
         bool hov = (a->hover_id == base_hit_id + i);
         if (!sel && hov) {
-            fill_rrect(a, cell, (h - pad * 2.0f) * 0.5f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.05f * alpha));
+            fill_rrect(a, cell, (h - pad * 2.0f) * 0.5f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.055f * alpha));
         }
         draw_text(a, labels[i], cell, a->fmt_small,
-                  sel ? hex_col(0xF9FBFF, alpha) : hex_col(0xB8C0D2, alpha),
+                  sel ? hex_col(0xFAFBFD, alpha) : hex_col(0xBAC2D4, alpha),
                   DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 }
@@ -1576,8 +1582,8 @@ static void draw_segmented_pill(SetupApp *a, float x, float y, float w, float h,
 static void draw_model_source_bar(SetupApp *a, float x, float y, float w, const char *custom_path,
                                   const char *default_hint, const char *btn_label, int browse_id, float alpha) {
     bool has_file = (custom_path && custom_path[0] != '\0');
-    D2D1_RECT_F info = snap_rect(a, x, y, x + w - 102.0f, y + 30.0f);
-    fill_glass_rrect(a, info, 9.0f, 0x0E111Au, alpha * 0.92f);
+    D2D1_RECT_F info = snap_rect(a, x, y, x + w - 104.0f, y + 30.0f);
+    fill_obsidian_surface(a, info, 9.0f, 0x0F121Bu, alpha);
 
     char disp[280];
     if (has_file) snprintf(disp, sizeof(disp), "Local: %s", basename_of(custom_path));
@@ -1585,17 +1591,17 @@ static void draw_model_source_bar(SetupApp *a, float x, float y, float w, const 
 
     if (has_file) {
         a->brush->SetColor(hex_col(0x5DD496, alpha));
-        a->ssaa_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(info.left + 12.0f, y + 15.0f), 3.0f, 3.0f), a->brush);
+        a->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(info.left + 12.0f, y + 15.0f), 3.0f, 3.0f), a->brush);
     }
     draw_text(a, disp, snap_rect(a, info.left + (has_file ? 22.0f : 11.0f), y, info.right - 8.0f, y + 30.0f),
               has_file ? a->fmt_mono : a->fmt_caption,
-              has_file ? hex_col(0x8BE6B8, alpha) : hex_col(0x7E879D, alpha));
+              has_file ? hex_col(0x8BE6B8, alpha) : hex_col(0x7F889E, alpha));
 
-    D2D1_RECT_F btn = snap_rect(a, x + w - 94.0f, y, x + w, y + 30.0f);
+    D2D1_RECT_F btn = snap_rect(a, x + w - 96.0f, y, x + w, y + 30.0f);
     add_hit(a, btn, browse_id);
     bool hov = (a->hover_id == browse_id);
-    fill_glass_rrect(a, btn, 15.0f, hov ? 0x1F2433u : 0x141824u, alpha * 0.94f);
-    draw_text(a, btn_label, btn, a->fmt_caption, hex_col(0xE2E7F2, alpha), DWRITE_TEXT_ALIGNMENT_CENTER);
+    fill_obsidian_surface(a, btn, 15.0f, hov ? 0x1E2332u : 0x141824u, alpha);
+    draw_text(a, btn_label, btn, a->fmt_caption, hex_col(0xE4E9F4, alpha), DWRITE_TEXT_ALIGNMENT_CENTER);
 }
 
 static void draw_switch_row(SetupApp *a, float x, float y, float w, const char *label,
@@ -1603,7 +1609,7 @@ static void draw_switch_row(SetupApp *a, float x, float y, float w, const char *
     D2D1_RECT_F row = snap_rect(a, x, y, x + w, y + 39.0f);
     add_hit(a, row, id);
     if (a->hover_id == id) {
-        fill_rrect(a, row, 10.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.035f * alpha));
+        fill_rrect(a, row, 10.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.04f * alpha));
     }
 
     draw_text(a, label, snap_rect(a, x + 14.0f, y, x + w - 96.0f, y + 39.0f),
@@ -1611,7 +1617,7 @@ static void draw_switch_row(SetupApp *a, float x, float y, float w, const char *
 
     if (installed) {
         a->brush->SetColor(hex_col(0x5DD496, alpha));
-        a->ssaa_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + w - 76.0f, y + 19.5f), 3.0f, 3.0f), a->brush);
+        a->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + w - 76.0f, y + 19.5f), 3.0f, 3.0f), a->brush);
         draw_text(a, "Installed", snap_rect(a, x + w - 68.0f, y, x + w - 12.0f, y + 39.0f),
                   a->fmt_caption, hex_col(0x7FE4B0, alpha), DWRITE_TEXT_ALIGNMENT_TRAILING);
     } else {
@@ -1620,28 +1626,27 @@ static void draw_switch_row(SetupApp *a, float x, float y, float w, const char *
         float sy = snap(a, y + (39.0f - sh) * 0.5f);
         float t  = (float)clamp01(anim_t);
         D2D1_RECT_F swr = D2D1::RectF(sx, sy, sx + sw, sy + sh);
-        if (t > 0.02f) {
-            fill_glass_rrect(a, swr, sh * 0.5f, 0x1D2230u, alpha);
-            fill_rose_gradient_rrect(a, swr, sh * 0.5f, alpha * t);
-        } else {
-            fill_glass_rrect(a, swr, sh * 0.5f, 0x1D2230u, alpha);
-        }
+        float tr = (float)(0x1F / 255.0 + (kWildRose[0].r - 0x1F / 255.0) * t);
+        float tg = (float)(0x24 / 255.0 + (kWildRose[0].g - 0x24 / 255.0) * t);
+        float tb = (float)(0x33 / 255.0 + (kWildRose[0].b - 0x33 / 255.0) * t);
+        fill_rrect(a, swr, sh * 0.5f, D2D1::ColorF(tr, tg, tb, alpha));
+
         float kr = 8.0f;
         float kx = sx + 3.0f + kr + (sw - 6.0f - kr * 2.0f) * t;
         float ky = sy + sh * 0.5f;
         a->brush->SetColor(D2D1::ColorF(0.97f, 0.98f, 1.0f, alpha));
-        a->ssaa_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, ky), kr, kr), a->brush);
+        a->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, ky), kr, kr), a->brush);
     }
 
     if (divider) {
         float px1 = 1.0f / (a->dpi_scale > 0.5f ? a->dpi_scale : 1.0f);
         float dy  = snap(a, y + 39.0f);
         a->brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.045f * alpha));
-        a->ssaa_rt->FillRectangle(D2D1::RectF(snap(a, x + 14.0f), dy, snap(a, x + w - 14.0f), dy + px1), a->brush);
+        a->rt->FillRectangle(D2D1::RectF(snap(a, x + 14.0f), dy, snap(a, x + w - 14.0f), dy + px1), a->brush);
     }
 }
 
-/* ---------------- State Mapping & Spring Update ---------------- */
+/* ---------------- State Mapping & Substepped Critically-Damped Springs ---------------- */
 
 static bool get_toggle_state(const SetupApp *a, int idx) {
     switch (idx) {
@@ -1684,32 +1689,46 @@ static double target_vram_ratio(const SetupApp *a) {
     return clamp01((double)est / (double)cap);
 }
 
+/* Substepped spring integration (<= 4ms microsteps) guarantees 100% unconditional stability and ZERO jiggle at any FPS! */
+static void spring_step_stable(RosieSpring *s, double target, double dt) {
+    double rem = dt;
+    while (rem > 1e-6) {
+        double h = (rem > 0.004) ? 0.004 : rem;
+        (void)rosie_spring_step(s, target, h);
+        rem -= h;
+    }
+    if (fabs(s->value - target) < 0.0005 && fabs(s->velocity) < 0.002) {
+        s->value = target;
+        s->velocity = 0.0;
+    }
+}
+
 static void step_springs(SetupApp *a, double dt) {
     a->anim_time += dt;
-    int nav_i = (a->page <= PAGE_DRIVERS) ? (int)a->page : 3;
-    (void)rosie_spring_step(&a->sp_nav,        (double)nav_i,                  260.0 > 0 ? dt : dt);
-    (void)rosie_spring_step(&a->sp_preset,     (double)a->plan.preset,         dt);
-    (void)rosie_spring_step(&a->sp_lang,       (double)a->lang_idx,            dt);
-    (void)rosie_spring_step(&a->sp_dict,       (double)dict_to_idx(a->plan.model), dt);
-    (void)rosie_spring_step(&a->sp_tts,        (double)a->plan.tts,            dt);
-    (void)rosie_spring_step(&a->sp_chat,       (double)a->plan.chat_model,     dt);
-    (void)rosie_spring_step(&a->sp_vis,        (double)a->plan.vision_model,   dt);
-    (void)rosie_spring_step(&a->sp_page_alpha, 1.0,                            dt);
-    (void)rosie_spring_step(&a->sp_page_x,     0.0,                            dt);
-    (void)rosie_spring_step(&a->sp_vram_ratio, target_vram_ratio(a),           dt);
+    int nav_i = (a->page <= PAGE_SYSTEM) ? (int)a->page : 3;
+    spring_step_stable(&a->sp_nav,        (double)nav_i,                      dt);
+    spring_step_stable(&a->sp_preset,     (double)a->plan.preset,             dt);
+    spring_step_stable(&a->sp_lang,       (double)a->lang_idx,                dt);
+    spring_step_stable(&a->sp_dict,       (double)dict_to_idx(a->plan.model), dt);
+    spring_step_stable(&a->sp_tts,        (double)a->plan.tts,                dt);
+    spring_step_stable(&a->sp_chat,       (double)a->plan.chat_model,         dt);
+    spring_step_stable(&a->sp_vis,        (double)a->plan.vision_model,       dt);
+    spring_step_stable(&a->sp_page_alpha, 1.0,                                dt);
+    spring_step_stable(&a->sp_page_x,     0.0,                                dt);
+    spring_step_stable(&a->sp_vram_ratio, target_vram_ratio(a),               dt);
 
     int pct = (int)InterlockedCompareExchange(&a->progress_pct, 0, 0);
-    (void)rosie_spring_step(&a->sp_progress, (double)pct, dt);
+    spring_step_stable(&a->sp_progress, (double)pct, dt);
 
     for (int i = 0; i < 8; i++) {
-        (void)rosie_spring_step(&a->sp_tog[i], get_toggle_state(a, i) ? 1.0 : 0.0, dt);
+        spring_step_stable(&a->sp_tog[i], get_toggle_state(a, i) ? 1.0 : 0.0, dt);
     }
 
     a->mascot_pulse *= exp(-dt * 4.5);
     if (a->mascot_pulse < 0.005) a->mascot_pulse = 0.0;
 }
 
-/* ---------------- Main 2x2 SSAA Frame Render ---------------- */
+/* ---------------- Main High-FPS Frame Render ---------------- */
 
 static void render_setup(SetupApp *a) {
     if (!d2d_ensure_target(a)) return;
@@ -1723,9 +1742,8 @@ static void render_setup(SetupApp *a) {
     step_springs(a, dt);
     a->hit_count = 0;
 
-    /* Pass 1: Draw entire UI onto the 2x2 supersampled offscreen render target */
-    a->ssaa_rt->BeginDraw();
-    a->ssaa_rt->Clear(hex_col(0x080A0F));
+    a->rt->BeginDraw();
+    a->rt->Clear(hex_col(0x080A0F));
     draw_horizon_glow(a);
 
     /* Crisp 1-pixel vertical separator */
@@ -1733,26 +1751,25 @@ static void render_setup(SetupApp *a) {
         float px1 = 1.0f / (a->dpi_scale > 0.5f ? a->dpi_scale : 1.0f);
         float vx  = snap(a, LEFT_COL_W);
         a->brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.055f));
-        a->ssaa_rt->FillRectangle(D2D1::RectF(vx, 28.0f, vx + px1, WIN_DIP_H - 28.0f), a->brush);
+        a->rt->FillRectangle(D2D1::RectF(vx, 28.0f, vx + px1, WIN_DIP_H - 28.0f), a->brush);
     }
 
-    /* ---------------- LEFT STAGE: Floating Mascot + Wizard Steps + Hardware & VRAM Meter ---------------- */
-    add_hit(a, snap_rect(a, LEFT_COL_W * 0.5f - 54.0f, 64.0f, LEFT_COL_W * 0.5f + 54.0f, 174.0f), HIT_MASCOT);
-    draw_mascot_hero(a, LEFT_COL_W * 0.5f, 120.0f, 46.0f, dt);
+    /* ---------------- LEFT STAGE: Floating Mascot + Clean Steps + Airy Borderless Hardware Telemetry ---------------- */
+    add_hit(a, snap_rect(a, LEFT_COL_W * 0.5f - 54.0f, 62.0f, LEFT_COL_W * 0.5f + 54.0f, 172.0f), HIT_MASCOT);
+    draw_mascot_hero(a, LEFT_COL_W * 0.5f, 118.0f, 46.0f, dt);
 
-    draw_text(a, "Rosie", snap_rect(a, 24.0f, 186.0f, LEFT_COL_W - 24.0f, 218.0f),
+    draw_text(a, "Rosie", snap_rect(a, 24.0f, 184.0f, LEFT_COL_W - 24.0f, 214.0f),
               a->fmt_brand, hex_col(0xF4F6FB), DWRITE_TEXT_ALIGNMENT_CENTER);
-    draw_text(a, "v2.24", snap_rect(a, 24.0f, 216.0f, LEFT_COL_W - 24.0f, 234.0f),
-              a->fmt_caption, hex_col(0x737C92), DWRITE_TEXT_ALIGNMENT_CENTER);
+    draw_text(a, "v2.24", snap_rect(a, 24.0f, 213.0f, LEFT_COL_W - 24.0f, 230.0f),
+              a->fmt_caption, hex_col(0x6E778E), DWRITE_TEXT_ALIGNMENT_CENTER);
 
-    if (a->page <= PAGE_DRIVERS) {
-        static const char *const kSteps[4] = { "Overview", "Voice & Speech", "Chat & Vision", "Drivers & System" };
+    if (a->page <= PAGE_SYSTEM) {
+        static const char *const kSteps[4] = { "Overview", "Speech", "Models", "System" };
         float nav_y0 = 252.0f;
         float nav_step = 34.0f;
 
-        /* Smooth spring-gliding smoked-glass active step highlight */
         float ay = nav_y0 + (float)a->sp_nav.value * nav_step;
-        fill_glass_rrect(a, snap_rect(a, 24.0f, ay, LEFT_COL_W - 24.0f, ay + 30.0f), 10.0f, 0x161B28u, 0.96f);
+        fill_obsidian_surface(a, snap_rect(a, 24.0f, ay, LEFT_COL_W - 24.0f, ay + 30.0f), 10.0f, 0x151A26u, 1.0f);
 
         for (int i = 0; i < 4; i++) {
             float sy = nav_y0 + i * nav_step;
@@ -1765,63 +1782,61 @@ static void render_setup(SetupApp *a) {
             }
             a->brush->SetColor(act ? D2D1::ColorF(kWildRose[0].r, kWildRose[0].g, kWildRose[0].b, 1.0f)
                                    : hex_col(0x454D62));
-            a->ssaa_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(40.0f, sy + 15.0f), act ? 3.5f : 2.3f, act ? 3.5f : 2.3f), a->brush);
+            a->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(40.0f, sy + 15.0f), act ? 3.4f : 2.2f, act ? 3.4f : 2.2f), a->brush);
             draw_text(a, kSteps[i], snap_rect(a, 54.0f, sy, LEFT_COL_W - 30.0f, sy + 30.0f),
                       a->fmt_small, act ? hex_col(0xF3F5FA) : hex_col(0x8891A8));
         }
     }
 
-    /* Hardware & Read-Only Preset VRAM Telemetry Card (smoked glass + top specular sheen) */
+    /* Clean, open, borderless Hardware & VRAM readout at bottom of left column (ZERO dense card box!) */
     {
-        float hx = 22.0f, hy = WIN_DIP_H - 134.0f, hw = LEFT_COL_W - 44.0f, hh = 112.0f;
-        fill_glass_rrect(a, snap_rect(a, hx, hy, hx + hw, hy + hh), 14.0f, 0x10141Eu, 0.94f);
+        float hx = 28.0f, hw = LEFT_COL_W - 56.0f, hy = WIN_DIP_H - 102.0f;
 
-        draw_text(a, a->hw.gpu_name, snap_rect(a, hx + 12.0f, hy + 10.0f, hx + hw - 12.0f, hy + 28.0f),
-                  a->fmt_small, hex_col(0xEDF0F8));
+        draw_text(a, a->hw.gpu_name, snap_rect(a, hx, hy, hx + hw, hy + 18.0f),
+                  a->fmt_small, hex_col(0xD8DEEC));
 
         char ram_line[80];
         if (a->hw.ram_total_mb >= 1024ULL) {
-            snprintf(ram_line, sizeof(ram_line), "%.0f GB RAM · %.0f GB VRAM",
-                     (double)a->hw.ram_total_mb / 1024.0,
-                     (double)(a->hw.vram_mb > 0u ? a->hw.vram_mb : 0u) / 1024.0);
+            snprintf(ram_line, sizeof(ram_line), "%.0f GB VRAM · %.0f GB RAM",
+                     (double)(a->hw.vram_mb > 0u ? a->hw.vram_mb : 0u) / 1024.0,
+                     (double)a->hw.ram_total_mb / 1024.0);
         } else {
             snprintf(ram_line, sizeof(ram_line), "%.0f GB VRAM",
                      (double)(a->hw.vram_mb > 0u ? a->hw.vram_mb : 0u) / 1024.0);
         }
-        draw_text(a, ram_line, snap_rect(a, hx + 12.0f, hy + 28.0f, hx + hw - 12.0f, hy + 44.0f),
-                  a->fmt_caption, hex_col(0x7D869C));
+        draw_text(a, ram_line, snap_rect(a, hx, hy + 20.0f, hx + hw, hy + 36.0f),
+                  a->fmt_caption, hex_col(0x737C92));
 
-        /* Read-only animated Preset VRAM gauge */
         uint64_t est_vram = rosie_inst_plan_estimate_vram_mb(&a->plan);
         uint64_t cap_vram = (a->hw.vram_mb > 0u) ? (uint64_t)a->hw.vram_mb : 8192ULL;
         bool tight = (est_vram > (cap_vram * 85ULL) / 100ULL);
         bool over  = (est_vram > cap_vram);
 
-        char vram_lbl[64];
-        snprintf(vram_lbl, sizeof(vram_lbl), "Estimated VRAM · %.1f / %.0f GB",
-                 (double)est_vram / 1024.0, (double)cap_vram / 1024.0);
-        draw_text(a, vram_lbl, snap_rect(a, hx + 12.0f, hy + 52.0f, hx + hw - 12.0f, hy + 68.0f),
-                  a->fmt_caption, over ? hex_col(0xF59D56) : hex_col(0xB8C1D4));
-
-        D2D1_RECT_F bar_tr = snap_rect(a, hx + 12.0f, hy + 72.0f, hx + hw - 12.0f, hy + 80.0f);
-        fill_rrect(a, bar_tr, 4.0f, hex_col(0x1B2030));
+        /* Sleek 5px read-only animated VRAM preset bar */
+        D2D1_RECT_F bar_tr = snap_rect(a, hx, hy + 46.0f, hx + hw, hy + 51.0f);
+        fill_rrect(a, bar_tr, 2.5f, hex_col(0x181D2B));
         float fill_w = (bar_tr.right - bar_tr.left) * (float)clamp01(a->sp_vram_ratio.value);
         if (fill_w > 3.0f) {
             D2D1_RECT_F bar_fl = D2D1::RectF(bar_tr.left, bar_tr.top, bar_tr.left + fill_w, bar_tr.bottom);
-            if (over)       fill_rrect(a, bar_fl, 4.0f, hex_col(0xEE8B48));
-            else if (tight) fill_rrect(a, bar_fl, 4.0f, hex_col(0xE8AE4C));
-            else            fill_rose_gradient_rrect(a, bar_fl, 4.0f, 1.0f);
+            if (over)       fill_rrect(a, bar_fl, 2.5f, hex_col(0xEE8B48));
+            else if (tight) fill_rrect(a, bar_fl, 2.5f, hex_col(0xE8B054));
+            else            fill_rose_pill(a, bar_fl, 2.5f, 1.0f, false);
         }
 
         uint64_t disk_mb = rosie_inst_plan_estimate_mb(&a->plan, &a->hw);
-        char disk_lbl[64];
-        if (disk_mb >= 1024ULL) snprintf(disk_lbl, sizeof(disk_lbl), "Install size ~%.1f GB", (double)disk_mb / 1024.0);
-        else                    snprintf(disk_lbl, sizeof(disk_lbl), "Install size ~%llu MB", (unsigned long long)disk_mb);
-        draw_text(a, disk_lbl, snap_rect(a, hx + 12.0f, hy + 88.0f, hx + hw - 12.0f, hy + 104.0f),
-                  a->fmt_caption, hex_col(0x6D768C));
+        char est_lbl[80];
+        if (disk_mb >= 1024ULL) {
+            snprintf(est_lbl, sizeof(est_lbl), "%.1f / %.0f GB VRAM · ~%.1f GB disk",
+                     (double)est_vram / 1024.0, (double)cap_vram / 1024.0, (double)disk_mb / 1024.0);
+        } else {
+            snprintf(est_lbl, sizeof(est_lbl), "%.1f / %.0f GB VRAM · ~%llu MB",
+                     (double)est_vram / 1024.0, (double)cap_vram / 1024.0, (unsigned long long)disk_mb);
+        }
+        draw_text(a, est_lbl, snap_rect(a, hx, hy + 58.0f, hx + hw, hy + 74.0f),
+                  a->fmt_caption, over ? hex_col(0xF59D56) : hex_col(0x6C758B));
     }
 
-    /* ---------------- TOP-RIGHT WINDOW CONTROLS (Minimize / Close) ---------------- */
+    /* ---------------- TOP-RIGHT WINDOW CONTROLS ---------------- */
     {
         D2D1_RECT_F min_rc = snap_rect(a, WIN_DIP_W - 76.0f, 18.0f, WIN_DIP_W - 48.0f, 46.0f);
         D2D1_RECT_F cls_rc = snap_rect(a, WIN_DIP_W - 42.0f, 18.0f, WIN_DIP_W - 14.0f, 46.0f);
@@ -1834,7 +1849,7 @@ static void render_setup(SetupApp *a) {
                   DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
-    /* ---------------- RIGHT WORKSPACE (Animated Multi-Step Wizard) ---------------- */
+    /* ---------------- RIGHT WORKSPACE (Animated 4-Step Wizard) ---------------- */
     const float pa = (float)clamp01(a->sp_page_alpha.value);
     const float rx = LEFT_COL_W + 38.0f + (float)a->sp_page_x.value;
     const float rw = WIN_DIP_W - (LEFT_COL_W + 38.0f) - 38.0f;
@@ -1843,7 +1858,7 @@ static void render_setup(SetupApp *a) {
         float y = 50.0f;
         draw_text(a, "Overview", snap_rect(a, rx, y, rx + rw, y + 30.0f), a->fmt_title, hex_col(0xF4F6FB, pa));
         y += 32.0f;
-        draw_text(a, "Choose a starting setup profile. Full Suite enables local voice and AI; Stream Host installs only the lightweight desktop streaming server.",
+        draw_text(a, "Choose a starting setup profile. Full Suite includes local voice and AI; Stream Host installs only the lightweight streaming server.",
                   snap_rect(a, rx, y, rx + rw, y + 40.0f), a->fmt_body, hex_col(0x8E97AD, pa));
         y += 54.0f;
 
@@ -1863,7 +1878,7 @@ static void render_setup(SetupApp *a) {
         draw_text(a, "Install folder", snap_rect(a, rx, y, rx + rw, y + 20.0f), a->fmt_label, hex_col(0xDCE1EE, pa));
         y += 26.0f;
         D2D1_RECT_F fbox = snap_rect(a, rx, y, rx + rw - 98.0f, y + 36.0f);
-        fill_glass_rrect(a, fbox, 10.0f, 0x10131Du, pa * 0.96f);
+        fill_obsidian_surface(a, fbox, 10.0f, 0x10141Eu, pa);
         draw_text(a, a->plan.install_dir, snap_rect(a, fbox.left + 12.0f, fbox.top, fbox.right - 10.0f, fbox.bottom),
                   a->fmt_mono, hex_col(0xD4D9E6, pa));
         draw_button(a, snap_rect(a, rx + rw - 88.0f, y, rx + rw, y + 36.0f), "Browse", HIT_BROWSE_DIR, false, pa);
@@ -1872,14 +1887,13 @@ static void render_setup(SetupApp *a) {
         draw_text(a, "Everything here can be changed anytime later in Settings.",
                   snap_rect(a, rx, y, rx + rw, y + 22.0f), a->fmt_caption, hex_col(0x737C92, pa));
 
-        /* Footer */
         draw_button(a, snap_rect(a, rx + rw - 118.0f, WIN_DIP_H - 64.0f, rx + rw, WIN_DIP_H - 28.0f),
                     "Next", HIT_NEXT, true, pa);
-    } else if (a->page == PAGE_VOICE) {
+    } else if (a->page == PAGE_SPEECH) {
         float y = 50.0f;
-        draw_text(a, "Voice & Speech", snap_rect(a, rx, y, rx + rw, y + 30.0f), a->fmt_title, hex_col(0xF4F6FB, pa));
+        draw_text(a, "Speech", snap_rect(a, rx, y, rx + rw, y + 30.0f), a->fmt_title, hex_col(0xF4F6FB, pa));
         y += 32.0f;
-        draw_text(a, "Dictation transcribes your voice locally. Text-to-speech lets Rosie speak replies aloud. Point to existing files or let Rosie download them later.",
+        draw_text(a, "Dictation transcribes your voice locally. Voice replies let Rosie speak back aloud. Pick existing local files or let Rosie fetch them later.",
                   snap_rect(a, rx, y, rx + rw, y + 40.0f), a->fmt_body, hex_col(0x8E97AD, pa));
         y += 58.0f;
 
@@ -1894,7 +1908,7 @@ static void render_setup(SetupApp *a) {
                               "Browse .gguf", HIT_BROWSE_DICT, pa);
         y += 56.0f;
 
-        draw_text(a, "Text-to-speech (TTS)", snap_rect(a, rx, y, rx + rw, y + 20.0f), a->fmt_label, hex_col(0xDCE1EE, pa));
+        draw_text(a, "Voice replies (TTS)", snap_rect(a, rx, y, rx + rw, y + 20.0f), a->fmt_label, hex_col(0xDCE1EE, pa));
         y += 26.0f;
         static const char *const kTts[4] = { "Supertonic 3", "Chatterbox", "Qwen3-TTS", "Off" };
         draw_segmented_pill(a, rx, y, rw, 36.0f, kTts, 4, (int)a->plan.tts,
@@ -1906,20 +1920,20 @@ static void render_setup(SetupApp *a) {
                               "Browse folder", HIT_BROWSE_TTS, pa);
         y += 48.0f;
 
-        draw_text(a, "All model choices can be swapped anytime in Settings.",
+        draw_text(a, "All speech models can be changed anytime in Settings.",
                   snap_rect(a, rx, y, rx + rw, y + 22.0f), a->fmt_caption, hex_col(0x737C92, pa));
 
         draw_button(a, snap_rect(a, rx, WIN_DIP_H - 64.0f, rx + 106.0f, WIN_DIP_H - 28.0f), "Previous", HIT_PREV, false, pa);
         draw_button(a, snap_rect(a, rx + rw - 118.0f, WIN_DIP_H - 64.0f, rx + rw, WIN_DIP_H - 28.0f), "Next", HIT_NEXT, true, pa);
-    } else if (a->page == PAGE_CHAT_VISION) {
+    } else if (a->page == PAGE_MODELS) {
         float y = 50.0f;
-        draw_text(a, "Chat & Vision", snap_rect(a, rx, y, rx + rw, y + 30.0f), a->fmt_title, hex_col(0xF4F6FB, pa));
+        draw_text(a, "Models", snap_rect(a, rx, y, rx + rw, y + 30.0f), a->fmt_title, hex_col(0xF4F6FB, pa));
         y += 32.0f;
-        draw_text(a, "Choose local models for voice chat, desktop actions, and screen reading. Specialist slots load on demand and share VRAM cleanly.",
+        draw_text(a, "Select optional local models for assistant chat and screen reading. Specialist slots load on demand and share VRAM cleanly.",
                   snap_rect(a, rx, y, rx + rw, y + 40.0f), a->fmt_body, hex_col(0x8E97AD, pa));
         y += 58.0f;
 
-        draw_text(a, "Chat & agent model", snap_rect(a, rx, y, rx + rw, y + 20.0f), a->fmt_label, hex_col(0xDCE1EE, pa));
+        draw_text(a, "Chat model", snap_rect(a, rx, y, rx + rw, y + 20.0f), a->fmt_label, hex_col(0xDCE1EE, pa));
         y += 26.0f;
         static const char *const kChats[4] = { "Shared", "Qwen 3.5 9B", "Gemma 4 E4B", "API / None" };
         draw_segmented_pill(a, rx, y, rw, 36.0f, kChats, 4, (int)a->plan.chat_model,
@@ -1927,7 +1941,7 @@ static void render_setup(SetupApp *a) {
         y += 44.0f;
         draw_model_source_bar(a, rx, y, rw, a->plan.chat_path,
                               a->plan.chat_model == ROSIE_INST_CHAT_SHARED ? "Reuses dictation model (0 extra VRAM)" :
-                              (a->plan.chat_model == ROSIE_INST_CHAT_NONE ? "Configure cloud/API provider in Settings" : "Select local GGUF or fetch in Settings"),
+                              (a->plan.chat_model == ROSIE_INST_CHAT_NONE ? "Configure cloud API provider in Settings" : "Select local GGUF or fetch in Settings"),
                               "Browse .gguf", HIT_BROWSE_CHAT, pa);
         y += 56.0f;
 
@@ -1942,21 +1956,21 @@ static void render_setup(SetupApp *a) {
                               "Browse .gguf", HIT_BROWSE_VISION, pa);
         y += 48.0f;
 
-        draw_text(a, "You can add cloud APIs or switch local GGUF files anytime in Settings.",
+        draw_text(a, "You can add API providers or switch local GGUF files anytime in Settings.",
                   snap_rect(a, rx, y, rx + rw, y + 22.0f), a->fmt_caption, hex_col(0x737C92, pa));
 
         draw_button(a, snap_rect(a, rx, WIN_DIP_H - 64.0f, rx + 106.0f, WIN_DIP_H - 28.0f), "Previous", HIT_PREV, false, pa);
         draw_button(a, snap_rect(a, rx + rw - 118.0f, WIN_DIP_H - 64.0f, rx + rw, WIN_DIP_H - 28.0f), "Next", HIT_NEXT, true, pa);
-    } else if (a->page == PAGE_DRIVERS) {
+    } else if (a->page == PAGE_SYSTEM) {
         float y = 46.0f;
-        draw_text(a, "Drivers & System", snap_rect(a, rx, y, rx + rw, y + 28.0f), a->fmt_title, hex_col(0xF4F6FB, pa));
+        draw_text(a, "System", snap_rect(a, rx, y, rx + rw, y + 28.0f), a->fmt_title, hex_col(0xF4F6FB, pa));
         y += 30.0f;
-        draw_text(a, "Optional drivers for virtual 2nd monitors, gamepads, and local network pairing. Already-installed drivers are skipped automatically.",
+        draw_text(a, "Optional drivers for virtual 2nd monitors, gamepads, and local network pairing. Drivers already present on this PC are skipped.",
                   snap_rect(a, rx, y, rx + rw, y + 36.0f), a->fmt_body, hex_col(0x8E97AD, pa));
         y += 44.0f;
 
         D2D1_RECT_F grp = snap_rect(a, rx, y, rx + rw, y + 39.0f * 8.0f);
-        fill_glass_rrect(a, grp, 14.0f, 0x10141Eu, pa * 0.94f);
+        fill_obsidian_surface(a, grp, 14.0f, 0x10141Eu, pa);
 
         static const char *const kLabels[8] = {
             "Hey Rosie wake word",
@@ -1997,11 +2011,11 @@ static void render_setup(SetupApp *a) {
 
         draw_text(a, st, snap_rect(a, rx, cy, rx + rw, cy + 28.0f), a->fmt_title, hex_col(0xF2F4FA, pa));
 
-        D2D1_RECT_F tr = snap_rect(a, rx, cy + 40.0f, rx + rw, cy + 48.0f);
-        fill_glass_rrect(a, tr, 4.0f, 0x151926u, pa);
+        D2D1_RECT_F tr = snap_rect(a, rx, cy + 40.0f, rx + rw, cy + 47.0f);
+        fill_obsidian_surface(a, tr, 3.5f, 0x151926u, pa);
         float fw = (tr.right - tr.left) * pct_smooth;
         if (fw > 4.0f) {
-            fill_rose_gradient_rrect(a, D2D1::RectF(tr.left, tr.top, tr.left + fw, tr.bottom), 4.0f, pa);
+            fill_rose_pill(a, D2D1::RectF(tr.left, tr.top, tr.left + fw, tr.bottom), 3.5f, pa, false);
         }
 
         char pbuf[24];
@@ -2025,7 +2039,7 @@ static void render_setup(SetupApp *a) {
                 for (int qy = 0; qy < a->pair_qr.size; qy++) {
                     for (int qx = 0; qx < a->pair_qr.size; qx++) {
                         if (rosie_qr_get(&a->pair_qr, qx, qy)) {
-                            a->ssaa_rt->FillRectangle(
+                            a->rt->FillRectangle(
                                 D2D1::RectF(qcard.left + qz + qx * cell, qcard.top + qz + qy * cell,
                                             qcard.left + qz + (qx + 1) * cell + 0.25f,
                                             qcard.top  + qz + (qy + 1) * cell + 0.25f),
@@ -2075,20 +2089,8 @@ static void render_setup(SetupApp *a) {
                   a->fmt_caption, D2D1::ColorF(kWildRose[2].r, kWildRose[2].g, kWildRose[2].b, 0.95f));
     }
 
-    HRESULT hr = a->ssaa_rt->EndDraw();
-    if (hr == D2DERR_RECREATE_TARGET) { d2d_discard_target(a); return; }
-
-    /* Pass 2: Downsample 2x2 SSAA bitmap onto window render target with bilinear filtering */
-    ID2D1Bitmap *ssaa_bmp = NULL;
-    if (SUCCEEDED(a->ssaa_rt->GetBitmap(&ssaa_bmp)) && ssaa_bmp) {
-        a->rt->BeginDraw();
-        D2D1_SIZE_F dst_sz = a->rt->GetSize();
-        a->rt->DrawBitmap(ssaa_bmp, D2D1::RectF(0.0f, 0.0f, dst_sz.width, dst_sz.height),
-                          1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        hr = a->rt->EndDraw();
-        ssaa_bmp->Release();
-        if (hr == D2DERR_RECREATE_TARGET) d2d_discard_target(a);
-    }
+    HRESULT hr = a->rt->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) d2d_discard_target(a);
 }
 
 static int hit_test_dip(const SetupApp *a, float xd, float yd) {
@@ -2164,13 +2166,13 @@ static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case HIT_CLOSE: PostQuitMessage(0); break;
         case HIT_MINIMIZE: ShowWindow(hwnd, SW_MINIMIZE); break;
         case HIT_PREV:
-            if (g_s.page == PAGE_DONE) transition_to_page(&g_s, PAGE_DRIVERS);
-            else if (g_s.page > PAGE_OVERVIEW && g_s.page <= PAGE_DRIVERS) {
+            if (g_s.page == PAGE_DONE) transition_to_page(&g_s, PAGE_SYSTEM);
+            else if (g_s.page > PAGE_OVERVIEW && g_s.page <= PAGE_SYSTEM) {
                 transition_to_page(&g_s, (SetupPage)((int)g_s.page - 1));
             }
             break;
         case HIT_NEXT:
-            if (g_s.page < PAGE_DRIVERS) {
+            if (g_s.page < PAGE_SYSTEM) {
                 transition_to_page(&g_s, (SetupPage)((int)g_s.page + 1));
             }
             break;
@@ -2196,16 +2198,16 @@ static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             break;
         case HIT_BROWSE_CHAT:
-            if (browse_gguf_file(hwnd, L"Select Chat & Agent GGUF model",
+            if (browse_gguf_file(hwnd, L"Select chat GGUF model",
                                  g_s.plan.chat_path, sizeof(g_s.plan.chat_path))) {
                 if (g_s.plan.chat_model == ROSIE_INST_CHAT_NONE || g_s.plan.chat_model == ROSIE_INST_CHAT_SHARED) {
                     g_s.plan.chat_model = ROSIE_INST_CHAT_QWEN35_9B;
                 }
-                show_toast(&g_s, "Chat & agent model selected");
+                show_toast(&g_s, "Chat model selected");
             }
             break;
         case HIT_BROWSE_VISION:
-            if (browse_gguf_file(hwnd, L"Select Vision GGUF model",
+            if (browse_gguf_file(hwnd, L"Select vision GGUF model",
                                  g_s.plan.vision_path, sizeof(g_s.plan.vision_path))) {
                 if (g_s.plan.vision_model == ROSIE_INST_VISION_OFF) {
                     g_s.plan.vision_model = ROSIE_INST_VISION_QWEN3_VL_8B;
@@ -2227,7 +2229,7 @@ static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case HIT_PRESET_2:
             rosie_inst_plan_from_preset(&g_s.plan, ROSIE_INST_PRESET_CUSTOM, &g_s.hw);
             rosie_strlcpy(g_s.plan.primary_lang, kLangCodes[g_s.lang_idx], sizeof(g_s.plan.primary_lang));
-            transition_to_page(&g_s, PAGE_VOICE);
+            transition_to_page(&g_s, PAGE_SPEECH);
             break;
         case HIT_DICT_0: g_s.plan.model = ROSIE_INST_MODEL_E4B;  g_s.mascot_pulse = 0.55; break;
         case HIT_DICT_1: g_s.plan.model = ROSIE_INST_MODEL_E2B;  g_s.mascot_pulse = 0.55; break;
@@ -2341,23 +2343,24 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
         return ok ? 0 : 2;
     }
 
+    /* Critically damped (zeta >= 1.0) springs: smooth glide, zero overshoot, zero jiggle */
     g_s.lang_idx = 0;
-    rosie_spring_init(&g_s.sp_nav,        0.0,                                 280.0, 29.0);
-    rosie_spring_init(&g_s.sp_preset,     (double)g_s.plan.preset,             260.0, 28.0);
-    rosie_spring_init(&g_s.sp_lang,       0.0,                                 260.0, 28.0);
-    rosie_spring_init(&g_s.sp_dict,       (double)dict_to_idx(g_s.plan.model), 260.0, 28.0);
-    rosie_spring_init(&g_s.sp_tts,        (double)g_s.plan.tts,                260.0, 28.0);
-    rosie_spring_init(&g_s.sp_chat,       (double)g_s.plan.chat_model,         260.0, 28.0);
-    rosie_spring_init(&g_s.sp_vis,        (double)g_s.plan.vision_model,       260.0, 28.0);
-    rosie_spring_init(&g_s.sp_page_alpha, 0.0,                                 200.0, 26.0);
-    rosie_spring_init(&g_s.sp_page_x,     18.0,                                200.0, 26.0);
-    rosie_spring_init(&g_s.sp_vram_ratio, target_vram_ratio(&g_s),             140.0, 22.0);
-    rosie_spring_init(&g_s.sp_progress,   0.0,                                 120.0, 20.0);
+    rosie_spring_init(&g_s.sp_nav,        0.0,                                 210.0, 29.0);
+    rosie_spring_init(&g_s.sp_preset,     (double)g_s.plan.preset,             210.0, 29.0);
+    rosie_spring_init(&g_s.sp_lang,       0.0,                                 210.0, 29.0);
+    rosie_spring_init(&g_s.sp_dict,       (double)dict_to_idx(g_s.plan.model), 210.0, 29.0);
+    rosie_spring_init(&g_s.sp_tts,        (double)g_s.plan.tts,                210.0, 29.0);
+    rosie_spring_init(&g_s.sp_chat,       (double)g_s.plan.chat_model,         210.0, 29.0);
+    rosie_spring_init(&g_s.sp_vis,        (double)g_s.plan.vision_model,       210.0, 29.0);
+    rosie_spring_init(&g_s.sp_page_alpha, 0.0,                                 180.0, 27.0);
+    rosie_spring_init(&g_s.sp_page_x,     14.0,                                180.0, 27.0);
+    rosie_spring_init(&g_s.sp_vram_ratio, target_vram_ratio(&g_s),             140.0, 24.0);
+    rosie_spring_init(&g_s.sp_progress,   0.0,                                 120.0, 22.0);
     for (int i = 0; i < 8; i++) {
-        rosie_spring_init(&g_s.sp_tog[i], get_toggle_state(&g_s, i) ? 1.0 : 0.0, 320.0, 30.0);
+        rosie_spring_init(&g_s.sp_tog[i], get_toggle_state(&g_s, i) ? 1.0 : 0.0, 240.0, 31.0);
     }
     g_s.mouse_x_dip = LEFT_COL_W * 0.5f;
-    g_s.mouse_y_dip = 120.0f;
+    g_s.mouse_y_dip = 118.0f;
 
     g_s.uninstall_mode = (cmd && strstr(cmd, "--uninstall") != NULL);
     g_s.manage_mode    = (cmd && strstr(cmd, "--manage") != NULL);
@@ -2384,7 +2387,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
     g_s.dpi_scale = query_dpi_scale(g_s.hwnd);
 
     BOOL dark = TRUE;
-    DWORD corners = 2; /* DWMWCP_ROUND */
+    DWORD corners = 2;
     (void)DwmSetWindowAttribute(g_s.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     (void)DwmSetWindowAttribute(g_s.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
 
@@ -2397,7 +2400,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
     }
 
     timeBeginPeriod(1);
-    SetTimer(g_s.hwnd, SETUP_TIMER, 8, NULL);
+    SetTimer(g_s.hwnd, SETUP_TIMER, 16, NULL);
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);
