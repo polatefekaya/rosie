@@ -1262,4 +1262,74 @@ class RosieScreenStreamTest {
         assertFalse(defCfg.chroma444)
         assertEquals(FramePacingMode.ULTRA_LOW, defCfg.framePacingMode)
     }
+
+    @Test
+    fun `Slice 4 USB classifier, 3-tier sticky promotion, Dynamic PMTUD PPPoE-1492 & VWP1_8 usbIp torture`() {
+        // 1. USB NIC classifier
+        assertTrue(UsbNetClassifier.isUsbInterfaceName("usb0"))
+        assertTrue(UsbNetClassifier.isUsbInterfaceName("rndis0"))
+        assertTrue(UsbNetClassifier.isUsbInterfaceName("ncm0"))
+        assertTrue(UsbNetClassifier.isUsbInterfaceName("enp0s20f0u2"))
+        assertFalse(UsbNetClassifier.isUsbInterfaceName("wlan0"))
+        assertFalse(UsbNetClassifier.isUsbInterfaceName("tun0"))
+        assertFalse(UsbNetClassifier.isUsbInterfaceName("tailscale0"))
+        assertFalse(UsbNetClassifier.isUsbInterfaceName("enp4s0"))
+
+        assertTrue(UsbNetClassifier.isUsbSubnet("192.168.42.129"))
+        assertTrue(UsbNetClassifier.isUsbSubnet("192.168.137.1"))
+        assertTrue(UsbNetClassifier.isUsbSubnet("172.20.10.2"))
+        assertFalse(UsbNetClassifier.isUsbSubnet("192.168.1.50"))
+        assertFalse(UsbNetClassifier.isUsbSubnet("100.77.198.115"))
+
+        // 2. 3-tier sticky promotion: USB > LAN > WAN
+        assertTrue(UsbNetClassifier.shouldSwitchPath(UdpPathTier.WAN, UdpPathTier.LAN, 1000L, 999L))
+        assertTrue(UsbNetClassifier.shouldSwitchPath(UdpPathTier.LAN, UdpPathTier.USB, 1000L, 999L))
+        assertFalse(UsbNetClassifier.shouldSwitchPath(UdpPathTier.USB, UdpPathTier.LAN, 3999L, 1000L))
+        assertTrue(UsbNetClassifier.shouldSwitchPath(UdpPathTier.USB, UdpPathTier.LAN, 4000L, 1000L))
+
+        // 3. Dynamic PMTUD: Turkish PPPoE 1492 MTU locks cleanly at 1360 B without black-hole!
+        val pm = PathMtuDiscovery(UdpPathTier.WAN)
+        assertEquals(1160, pm.bestChunk)
+        val p1 = pm.nextProbe(1000L)!!
+        assertEquals(1280, p1.chunkBytes)
+        assertFalse(pm.onAck(p1.token + 99, 1280, 1010L)) // spoofed token ignored
+        assertTrue(pm.onAck(p1.token, 1280, 1010L))
+
+        val p2 = pm.nextProbe(1020L)!!
+        assertEquals(1360, p2.chunkBytes)
+        assertTrue(pm.onAck(p2.token, 1360, 1030L))
+
+        // 1400 B dropped twice on PPPoE 1492 -> converges at 1360 B!
+        val p3a = pm.nextProbe(1040L)!!
+        assertEquals(1400, p3a.chunkBytes)
+        assertNull(pm.nextProbe(1200L)) // inside 350 ms retry wait
+        val p3b = pm.nextProbe(1400L)!!
+        assertEquals(1400, p3b.chunkBytes)
+        assertNull(pm.nextProbe(1800L))
+        assertTrue(pm.converged)
+        assertEquals(1360, pm.effectiveChunk(1400))
+
+        // Path upgrade to USB re-arms probing immediately!
+        pm.onPathChange(UdpPathTier.USB)
+        assertFalse(pm.converged)
+        assertEquals(1280, pm.nextProbe(1900L)!!.chunkBytes)
+
+        // 4. VWP1.8 MEDIA_SETUP usbIp round-trip (airplane mode USB-only with empty lanIp!) + SCTRL_PAUSE
+        val msWire = VwpProtocol.encodeMediaSetup(
+            seq = 5,
+            m = VwpProtocol.MediaSetupMsg(
+                codecMask = VwpProtocol.SCODEC_BIT_HEVC,
+                codecPref = VwpProtocol.SCODEC_HEVC,
+                flags = VwpProtocol.MSETUP_FLAG_IS_REPLY or VwpProtocol.MSETUP_FLAG_WANT_UDP,
+                udpPort = 7878,
+                udpSessionId = 99,
+                lanIp = "",
+                usbIp = "192.168.42.10",
+            ),
+        )
+        val msDec = VwpProtocol.decodeMediaSetup(msWire)!!
+        assertEquals("", msDec.lanIp)
+        assertEquals("192.168.42.10", msDec.usbIp)
+        assertEquals(7, VwpProtocol.SCTRL_PAUSE)
+    }
 }

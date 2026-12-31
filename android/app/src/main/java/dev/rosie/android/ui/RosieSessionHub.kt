@@ -208,8 +208,12 @@ class RosieSessionHub(context: Context) {
         private set
     var isDirectLanUdp: Boolean = false
         private set
+    var udpTransportTier: dev.rosie.android.core.UdpPathTier = dev.rosie.android.core.UdpPathTier.WAN
+        private set
     var desktopAudioEnabled: Boolean = false
         private set
+    private var warmPaused: Boolean = false
+    private var warmPauseExpiryRunnable: Runnable? = null
     private val clientHwCodecMask: Int by lazy { HardwareVideoDecoder.probeHardwareCodecMask() }
     @Volatile private var udpClient: RosieUdpMediaClient? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -684,7 +688,7 @@ class RosieSessionHub(context: Context) {
                 val chosen = if (msg.codecPref != VwpProtocol.SCODEC_AUTO) msg.codecPref else VwpProtocol.SCODEC_JPEG
                 negotiatedScreenCodec = chosen
                 if (msg.wantUdp && msg.udpPort > 0 && msg.udpSessionId != 0 && isScreenStreaming) {
-                    startUdpClient(cfg.host, msg.udpPort, msg.udpSessionId, msg.udpKey, msg.lanIp)
+                    startUdpClient(cfg.host, msg.udpPort, msg.udpSessionId, msg.udpKey, msg.lanIp, msg.usbIp)
                 } else {
                     closeUdpClient()
                 }
@@ -1343,6 +1347,7 @@ class RosieSessionHub(context: Context) {
         sessionId: Int,
         key: ByteArray,
         lanIp: String = "",
+        usbIp: String = "",
     ) {
         val preBound = pendingUdpSocket
         pendingUdpSocket = null
@@ -1357,19 +1362,29 @@ class RosieSessionHub(context: Context) {
             sessionId = sessionId,
             key = key,
             lanHost = lanIp,
+            usbHost = usbIp,
             preBoundSocket = preBound,
             onVideoFrame = { msg -> routeIncomingScreenFrame(msg) },
             onAudioPacket = { msg -> routeIncomingScreenAudio(msg) },
             onUdpStateChanged = { ready ->
                 mainHandler.post {
                     isUdpMediaActive = ready
-                    if (!ready) isDirectLanUdp = false
+                    if (!ready) {
+                        isDirectLanUdp = false
+                        udpTransportTier = dev.rosie.android.core.UdpPathTier.WAN
+                    }
                     for (o in observers) o.onScreenStreamChanged()
                 }
             },
             onDirectLanChanged = { directLan ->
                 mainHandler.post {
                     isDirectLanUdp = directLan
+                    for (o in observers) o.onScreenStreamChanged()
+                }
+            },
+            onTransportTierChanged = { tier ->
+                mainHandler.post {
+                    udpTransportTier = tier
                     for (o in observers) o.onScreenStreamChanged()
                 }
             },
@@ -1642,7 +1657,42 @@ class RosieSessionHub(context: Context) {
         return ok
     }
 
+    fun pauseScreenStreamWarm() {
+        if (!isScreenStreaming || warmPaused) return
+        warmPaused = true
+        warmPauseExpiryRunnable?.let { mainHandler.removeCallbacks(it) }
+        if (connected) {
+            client.sendScreenCtrl(op = VwpProtocol.SCTRL_PAUSE)
+            client.sendRemoteInput(kind = VwpProtocol.RINPUT_RELEASE_ALL)
+        }
+        val exp = Runnable {
+            if (warmPaused) {
+                warmPaused = false
+                stopScreenStream()
+            }
+        }
+        warmPauseExpiryRunnable = exp
+        mainHandler.postDelayed(exp, 20_000L)
+    }
+
+    fun resumeScreenStreamWarm() {
+        if (!warmPaused) return
+        warmPaused = false
+        warmPauseExpiryRunnable?.let { mainHandler.removeCallbacks(it) }
+        warmPauseExpiryRunnable = null
+        if (!wantScreenStream) return
+        if (connected && isScreenStreaming) {
+            client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
+            for (o in observers) o.onScreenStreamChanged()
+        } else {
+            startScreenStream(screenPreset, activeScreenWinId)
+        }
+    }
+
     fun stopScreenStream() {
+        warmPaused = false
+        warmPauseExpiryRunnable?.let { mainHandler.removeCallbacks(it) }
+        warmPauseExpiryRunnable = null
         val wasStreaming = isScreenStreaming
         wantScreenStream = false
         isScreenStreaming = false

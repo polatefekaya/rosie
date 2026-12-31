@@ -144,6 +144,7 @@ typedef enum {
     VWP_SCTRL_CONFIG        = 4,
     VWP_SCTRL_LIST_WINDOWS  = 5,
     VWP_SCTRL_SELECT_WINDOW = 6,
+    VWP_SCTRL_PAUSE         = 7, /* Warm 20s app-switch pause (0% encode CPU, keeps vdisplay & UDP warm!) */
 } VwpScreenCtrlOp;
 
 #define VWP_SCTRL_FLAG_AUTO_QUALITY (1u << 0)
@@ -605,6 +606,7 @@ typedef struct {
     uint32_t udp_session_id; /* Server reply: non-zero session identifier in UDP header */
     uint8_t  udp_key[32];    /* Server reply: 256-bit AEAD key (ChaCha20-Poly1305 / AES-256-GCM) */
     char     lan_ip[48];     /* Optional VWP1.5 server reply: direct LAN IPv4 for Tailscale bypass */
+    char     usb_ip[48];     /* Optional VWP1.8 server reply: direct wired USB-NCM/RNDIS IPv4 */
 } VwpMediaSetupMsg;
 
 /* VWP_MSG_SCREEN_AUDIO (0x2B): live desktop Opus audio packet (TCP fallback or mirrored) */

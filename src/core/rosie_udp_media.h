@@ -39,7 +39,7 @@ extern "C" {
 #define ROSIE_UDP_VERSION          1u
 #define ROSIE_UDP_HDR_BYTES        16u
 #define ROSIE_UDP_TAG_BYTES        16u
-#define ROSIE_UDP_MAX_PAYLOAD      1416u /* 16 + 1416 + 16 = 1448 B (<= 1472 Ethernet/Wi-Fi 1500 MTU) */
+#define ROSIE_UDP_MAX_PAYLOAD      1440u /* 16 + 1440 + 16 = 1472 B (exact 1500 Ethernet/Wi-Fi/USB MTU) */
 #define ROSIE_UDP_MAX_PACKET       (ROSIE_UDP_HDR_BYTES + ROSIE_UDP_MAX_PAYLOAD + ROSIE_UDP_TAG_BYTES)
 #define ROSIE_UDP_VIDEO_FRAG_HDR    34u
 #define ROSIE_UDP_VIDEO_FEC_HDR     36u  /* 34B frag hdr + u16 last_chunk_len (small frames <= 16 frags) */
@@ -68,6 +68,7 @@ typedef enum {
     ROSIE_UDP_PKT_INPUT_REL_MSE = 12, /* Client -> Server raw unbuffered relative mouse (dx, dy) + buttons */
     ROSIE_UDP_PKT_GAMEPAD       = 13, /* Client -> Server multi-controller Xbox360/DS4 state (20 B) */
     ROSIE_UDP_PKT_RUMBLE        = 14, /* Server -> Client haptic force-feedback rumble (8 B) */
+    ROSIE_UDP_PKT_MTU_PROBE     = 15, /* Bidirectional padded PMTUD probe + confirmed MTU chunk report */
 } RosieUdpPktType;
 
 #define ROSIE_UDP_NACK_MAX_INDICES 32u /* Max missing fragment indices per sub-frame NACK */

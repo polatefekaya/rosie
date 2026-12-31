@@ -107,6 +107,7 @@ object VwpProtocol {
     const val SCTRL_CONFIG: Int = 4
     const val SCTRL_LIST_WINDOWS: Int = 5
     const val SCTRL_SELECT_WINDOW: Int = 6
+    const val SCTRL_PAUSE: Int = 7
 
     const val SCTRL_FLAG_AUTO_QUALITY: Int = 1 shl 0
     const val SCTRL_FLAG_WANT_AUDIO: Int = 1 shl 1
@@ -551,6 +552,7 @@ object VwpProtocol {
         val udpSessionId: Int = 0,
         val udpKey: ByteArray = ByteArray(32),
         val lanIp: String = "",
+        val usbIp: String = "",
     ) {
         val wantUdp: Boolean get() = (flags and MSETUP_FLAG_WANT_UDP) != 0
         val wantAudio: Boolean get() = (flags and MSETUP_FLAG_WANT_AUDIO) != 0
@@ -1034,7 +1036,9 @@ object VwpProtocol {
             System.arraycopy(m.udpKey, 0, key, 0, minOf(m.udpKey.size, 32))
         }
         val lanBytes = if (m.lanIp.isNotBlank()) utf8Max(m.lanIp, 47) else ByteArray(0)
-        val extra = if (lanBytes.isNotEmpty()) 1 + lanBytes.size else 0
+        val usbBytes = if (m.usbIp.isNotBlank()) utf8Max(m.usbIp, 47) else ByteArray(0)
+        val hasTail = lanBytes.isNotEmpty() || usbBytes.isNotEmpty()
+        val extra = if (hasTail) (1 + lanBytes.size) + (if (usbBytes.isNotEmpty()) 1 + usbBytes.size else 0) else 0
         val bb = alloc(MSG_MEDIA_SETUP, 0, seq, 42 + extra)
         bb.put(m.codecMask.toByte())
         bb.put(m.codecPref.toByte())
@@ -1043,8 +1047,12 @@ object VwpProtocol {
         bb.putShort(m.udpPort.toShort())
         bb.putInt(m.udpSessionId)
         bb.put(key)
-        if (lanBytes.isNotEmpty()) {
-            bb.put(lanBytes.size.toByte()).put(lanBytes)
+        if (hasTail) {
+            bb.put(lanBytes.size.toByte())
+            if (lanBytes.isNotEmpty()) bb.put(lanBytes)
+            if (usbBytes.isNotEmpty()) {
+                bb.put(usbBytes.size.toByte()).put(usbBytes)
+            }
         }
         return bb.array()
     }
@@ -1546,6 +1554,7 @@ object VwpProtocol {
         val key = ByteArray(32)
         bb.get(key)
         val lanIp = if (bb.hasRemaining()) readStrU8(bb).orEmpty() else ""
+        val usbIp = if (bb.hasRemaining()) readStrU8(bb).orEmpty() else ""
         return MediaSetupMsg(
             codecMask = codecMask,
             codecPref = codecPref,
@@ -1555,6 +1564,7 @@ object VwpProtocol {
             udpSessionId = udpSid,
             udpKey = key,
             lanIp = lanIp,
+            usbIp = usbIp,
         )
     }
 

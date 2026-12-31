@@ -280,6 +280,8 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_net_profile.c \
              src/core/rosie_installer_plan.c \
              src/core/rosie_cursor_plane.c \
+             src/core/rosie_net_usb.c \
+             src/core/rosie_pmtud.c \
              src/core/rosie_game_input.c \
              src/core/rosie_screen_stream.c \
              src/core/rosie_iot.c \

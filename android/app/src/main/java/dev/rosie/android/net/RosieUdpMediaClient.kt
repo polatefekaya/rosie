@@ -1,5 +1,8 @@
 package dev.rosie.android.net
 
+import dev.rosie.android.core.PathMtuDiscovery
+import dev.rosie.android.core.UdpPathTier
+import dev.rosie.android.core.UsbNetClassifier
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
@@ -31,7 +34,7 @@ object RosieUdpCrypto {
     const val VERSION: Byte = 1
     const val HDR_BYTES: Int = 16
     const val TAG_BYTES: Int = 16
-    const val MAX_PAYLOAD: Int = 1416
+    const val MAX_PAYLOAD: Int = 1440
     const val VIDEO_FRAG_HDR: Int = 34
     const val VIDEO_FEC_HDR: Int = 36
     const val VIDEO_FEC_BLK_HDR: Int = 38
@@ -57,7 +60,30 @@ object RosieUdpCrypto {
     const val PKT_INPUT_REL_MSE: Int = 12
     const val PKT_GAMEPAD: Int = 13
     const val PKT_RUMBLE: Int = 14
+    const val PKT_MTU_PROBE: Int = 15
     const val NACK_MAX_INDICES: Int = 32
+
+    /** Discover active wired USB-NCM / RNDIS IPv4 address (`rndis0`, `ncm0`, `usb0`). */
+    fun detectLocalUsbIpv4(): String {
+        return try {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return ""
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
+                if (!UsbNetClassifier.isUsbInterfaceName(iface.name)) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr !is Inet4Address || addr.isLoopbackAddress) continue
+                    val host = addr.hostAddress ?: continue
+                    if (host.isNotBlank()) return host
+                }
+            }
+            ""
+        } catch (_: Throwable) {
+            ""
+        }
+    }
 
     /** Discover active RFC 1918 local Wi-Fi/Ethernet IPv4 (excludes loopback & Tailscale 100.64/10). */
     fun detectLocalLanIpv4(): String {
@@ -334,6 +360,8 @@ data class UdpMediaTelemetry(
     val droppedFramesCount: Long = 0L,
     val udpRttMs: Float = 0f,
     val udpJitterMs: Float = 0f,
+    val mtuChunk: Int = PathMtuDiscovery.MIN_CHUNK,
+    val transportTier: UdpPathTier = UdpPathTier.WAN,
 )
 
 /**
@@ -895,11 +923,13 @@ class RosieUdpMediaClient(
     private val sessionId: Int,
     key: ByteArray,
     private val lanHost: String = "",
+    private val usbHost: String = "",
     private val preBoundSocket: DatagramSocket? = null,
     private val onVideoFrame: (VwpProtocol.ScreenFrameMsg) -> Unit,
     private val onAudioPacket: (VwpProtocol.ScreenAudioMsg) -> Unit,
     private val onUdpStateChanged: (ready: Boolean) -> Unit,
     private val onDirectLanChanged: (isDirectLan: Boolean) -> Unit = {},
+    private val onTransportTierChanged: (UdpPathTier) -> Unit = {},
     private val onUnrecoverableVideoLoss: (droppedSeq: Int) -> Unit = {},
     private val onGamepadRumble: (padId: Int, lowFreq: Int, highFreq: Int, durationMs: Int) -> Unit = { _, _, _, _ -> },
 ) {
@@ -924,14 +954,18 @@ class RosieUdpMediaClient(
     @Volatile private var smoothUdpRttMs: Float = 0f
     @Volatile private var smoothUdpJitterMs: Float = 0f
 
-    // TX scratch buffers guarded by `sendLock` (0 per-packet heap allocs!)
-    private val txPlainBuf = ByteArray(300)
-    private val txWireBuf = ByteArray(RosieUdpCrypto.HDR_BYTES + 300 + RosieUdpCrypto.TAG_BYTES)
+    // TX scratch buffers guarded by `sendLock` (sized for full 1440B PMTUD probes, 0 heap allocs!)
+    private val txPlainBuf = ByteArray(RosieUdpCrypto.MAX_PAYLOAD)
+    private val txWireBuf = ByteArray(RosieUdpCrypto.HDR_BYTES + RosieUdpCrypto.MAX_PAYLOAD + RosieUdpCrypto.TAG_BYTES)
 
     @Volatile private var socket: DatagramSocket? = null
     @Volatile private var primaryAddr: InetAddress? = null
     @Volatile private var lanAddr: InetAddress? = null
+    @Volatile private var usbAddr: InetAddress? = null
     @Volatile private var activePeerAddr: InetAddress? = null
+    @Volatile private var activeTier: UdpPathTier = UdpPathTier.WAN
+    @Volatile private var lastTierRxMs: Long = 0L
+    private val pmtud = PathMtuDiscovery(UdpPathTier.WAN)
     private var rxThread: Thread? = null
     private var probeThread: Thread? = null
     private var lastNackMs: Long = 0L
@@ -970,6 +1004,8 @@ class RosieUdpMediaClient(
         droppedFramesCount = droppedFramesCounter.get(),
         udpRttMs = smoothUdpRttMs,
         udpJitterMs = smoothUdpJitterMs,
+        mtuChunk = pmtud.bestChunk,
+        transportTier = activeTier,
     )
 
     fun start() {
@@ -985,6 +1021,11 @@ class RosieUdpMediaClient(
                 } else {
                     null
                 }
+                val uAddr = if (usbHost.isNotBlank() && usbHost != "127.0.0.1") {
+                    try { InetAddress.getByName(usbHost) } catch (_: Throwable) { null }
+                } else {
+                    null
+                }
                 val ds = preBoundSocket?.takeIf { !it.isClosed } ?: DatagramSocket()
                 ds.soTimeout = 15 // 15ms timeout drives out-of-order grace expiration cleanly!
                 try {
@@ -995,13 +1036,13 @@ class RosieUdpMediaClient(
                 }
                 primaryAddr = pAddr
                 lanAddr = lAddr
-                activePeerAddr = pAddr
+                usbAddr = uAddr
+                activePeerAddr = uAddr ?: lAddr ?: pAddr
                 socket = ds
 
                 startProbeLoop()
-                // LAN-first: probe direct LAN IP FIRST for 180ms so home Wi-Fi locks directly onto
-                // LAN-UDP without a Tailscale probe ever racing or overwriting the peer!
-                sendProbes(allowPrimaryFallback = (lAddr == null))
+                // 3-Tier Fast Start: probe USB-UDP & LAN-UDP first for 180ms before falling back to WAN/TS!
+                sendProbes(allowPrimaryFallback = (uAddr == null && lAddr == null))
 
                 val rxWireBuf = ByteArray(1600)
                 val rxPlainBuf = ByteArray(RosieUdpCrypto.MAX_PAYLOAD + 32)
@@ -1025,14 +1066,40 @@ class RosieUdpMediaClient(
                         outPlaintext = rxPlainBuf,
                     ) ?: continue
 
+                    val nowMs = System.currentTimeMillis()
+                    val fromUsb = uAddr != null && pkt.address == uAddr
                     val fromLan = lAddr != null && pkt.address == lAddr
-                    if (fromLan && directLanFlag.compareAndSet(false, true)) {
-                        activePeerAddr = lAddr
-                        onDirectLanChanged(true)
+                    val candTier = when {
+                        fromUsb -> UdpPathTier.USB
+                        fromLan -> UdpPathTier.LAN
+                        else -> UdpPathTier.WAN
+                    }
+                    if (!readyFlag.get() ||
+                        UsbNetClassifier.shouldSwitchPath(activeTier, candTier, nowMs, lastTierRxMs)
+                    ) {
+                        val prevTier = activeTier
+                        activeTier = candTier
+                        lastTierRxMs = nowMs
+                        activePeerAddr = when (candTier) {
+                            UdpPathTier.USB -> uAddr ?: activePeerAddr
+                            UdpPathTier.LAN -> lAddr ?: activePeerAddr
+                            UdpPathTier.WAN -> pAddr
+                        }
+                        if (prevTier != candTier) {
+                            synchronized(sendLock) { pmtud.onPathChange(candTier) }
+                            val isLocal = candTier.wireRank >= UdpPathTier.LAN.wireRank
+                            if (directLanFlag.getAndSet(isLocal) != isLocal) {
+                                onDirectLanChanged(isLocal)
+                            }
+                            onTransportTierChanged(candTier)
+                        }
+                    } else if (candTier == activeTier) {
+                        lastTierRxMs = nowMs
                     }
 
                     if (readyFlag.compareAndSet(false, true)) {
                         onUdpStateChanged(true)
+                        onTransportTierChanged(activeTier)
                     }
 
                     when (opened.pktType) {
@@ -1053,6 +1120,20 @@ class RosieUdpMediaClient(
                                         val pj = smoothUdpJitterMs
                                         smoothUdpJitterMs = if (pj <= 0.01f) diff else (pj * 0.75f + diff * 0.25f)
                                     }
+                                }
+                            }
+                        }
+                        RosieUdpCrypto.PKT_MTU_PROBE -> {
+                            if (opened.payloadLen >= 8) {
+                                val mbb = ByteBuffer.wrap(opened.payload, 0, 8).order(ByteOrder.LITTLE_ENDIAN)
+                                val tok = mbb.int
+                                val chunk = mbb.short.toInt() and 0xFFFF
+                                val improved = synchronized(sendLock) {
+                                    pmtud.onAck(tok, chunk, System.currentTimeMillis())
+                                }
+                                if (improved) {
+                                    // Immediately trigger next PMTUD rung or report final confirmed MTU to server
+                                    sendNextMtuProbeIfDue()
                                 }
                             }
                         }
@@ -1121,8 +1202,25 @@ class RosieUdpMediaClient(
                 if (!running.get()) break
                 probes++
                 sendProbes(allowPrimaryFallback = (probes >= 2 || readyFlag.get()))
+                if (readyFlag.get()) {
+                    sendNextMtuProbeIfDue()
+                }
             }
         }, "rosie-udp-probe").apply { isDaemon = true; start() }
+    }
+
+    private fun sendNextMtuProbeIfDue() {
+        val addr = activePeerAddr ?: return
+        synchronized(sendLock) {
+            val req = pmtud.nextProbe(System.currentTimeMillis()) ?: return
+            val padLen = (req.chunkBytes + 40).coerceIn(8, RosieUdpCrypto.MAX_PAYLOAD)
+            val bb = ByteBuffer.wrap(txPlainBuf, 0, 8).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(req.token)
+            bb.putShort(req.chunkBytes.toShort())
+            bb.putShort(req.confirmedBest.toShort())
+            java.util.Arrays.fill(txPlainBuf, 8, padLen, 0.toByte())
+            sendSealedToLocked(addr, RosieUdpCrypto.PKT_MTU_PROBE, padLen)
+        }
     }
 
     private fun sendSealedToLocked(addr: InetAddress, pktType: Int, payloadLen: Int): Boolean {
@@ -1148,10 +1246,22 @@ class RosieUdpMediaClient(
 
     private fun sendProbes(allowPrimaryFallback: Boolean = true) {
         val nowNs = System.nanoTime()
+        val uAddr = usbAddr
         val lAddr = lanAddr
         val pAddr = primaryAddr
         synchronized(sendLock) {
-            if (directLanFlag.get() && lAddr != null) {
+            if (activeTier == UdpPathTier.USB && readyFlag.get() && uAddr != null) {
+                ByteBuffer.wrap(txPlainBuf, 0, 9).order(ByteOrder.LITTLE_ENDIAN)
+                    .putLong(nowNs).put(3.toByte())
+                sendSealedToLocked(uAddr, RosieUdpCrypto.PKT_PROBE, 9)
+                return
+            }
+            if (uAddr != null) {
+                ByteBuffer.wrap(txPlainBuf, 0, 9).order(ByteOrder.LITTLE_ENDIAN)
+                    .putLong(nowNs).put(3.toByte())
+                sendSealedToLocked(uAddr, RosieUdpCrypto.PKT_PROBE, 9)
+            }
+            if (activeTier == UdpPathTier.LAN && readyFlag.get() && lAddr != null) {
                 ByteBuffer.wrap(txPlainBuf, 0, 9).order(ByteOrder.LITTLE_ENDIAN)
                     .putLong(nowNs).put(1.toByte())
                 sendSealedToLocked(lAddr, RosieUdpCrypto.PKT_PROBE, 9)

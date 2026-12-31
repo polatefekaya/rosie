@@ -834,8 +834,11 @@ bool vwp_encode_media_setup(VwpBuf *out, uint32_t seq, const VwpMediaSetupMsg *m
               put_u16(out, m->udp_port) &&
               put_u32(out, m->udp_session_id) &&
               put_bytes(out, m->udp_key, 32u);
-    if (ok && m->lan_ip[0] != '\0') {
+    if (ok && (m->lan_ip[0] != '\0' || m->usb_ip[0] != '\0')) {
         ok = put_str_u8(out, m->lan_ip);
+        if (ok && m->usb_ip[0] != '\0') {
+            ok = put_str_u8(out, m->usb_ip);
+        }
     }
     return ok;
 }
@@ -1504,6 +1507,9 @@ bool vwp_decode_media_setup(const uint8_t *payload, size_t len, VwpMediaSetupMsg
     r.pos += 32u;
     if (r.pos < r.len) {
         (void)get_str_u8_fixed(&r, out->lan_ip, sizeof(out->lan_ip));
+    }
+    if (r.pos < r.len) {
+        (void)get_str_u8_fixed(&r, out->usb_ip, sizeof(out->usb_ip));
     }
     return true;
 }

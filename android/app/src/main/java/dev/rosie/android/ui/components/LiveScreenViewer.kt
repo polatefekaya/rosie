@@ -3,9 +3,11 @@ package dev.rosie.android.ui.components
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -97,6 +99,9 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -204,6 +209,22 @@ fun LiveScreenWorkspace(
     val keepAwake = state.liveStreamConfig.keepScreenAwake
     val targetFps = state.liveStreamConfig.targetFps
     val hostActivity = LocalContext.current.findHostActivity()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    // Warm Session Keep-Alive: switching to another app pauses capture at 0% host CPU for 20s while
+    // keeping virtual 2nd monitor + MediaCodec warm -> instant <50ms resume with ZERO black screen!
+    DisposableEffect(lifecycleOwner, isScreenActive) {
+        val obs = LifecycleEventObserver { _, ev ->
+            if (!isScreenActive) return@LifecycleEventObserver
+            when (ev) {
+                Lifecycle.Event.ON_PAUSE -> controller.hub.pauseScreenStreamWarm()
+                Lifecycle.Event.ON_RESUME -> controller.hub.resumeScreenStreamWarm()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
 
     // Keep display awake, hide top status bar & bottom navigation pill (true immersive fullscreen),
     // and request exact native high-refresh Display.Mode (e.g. 120/144 Hz) while Live Desktop is active!
@@ -755,6 +776,22 @@ fun LiveScreenWorkspace(
                         onClick = {
                             controller.hub.requestScreenWindows()
                             showWindowPicker = true
+                        },
+                    )
+                    RosieChip(
+                        text = "USB Cable",
+                        icon = RosieIconId.LINK,
+                        selected = state.udpTransportTier == dev.rosie.android.core.UdpPathTier.USB,
+                        onClick = {
+                            val act = hostActivity
+                            if (act != null) {
+                                runCatching {
+                                    act.startActivity(Intent("android.settings.TETHER_SETTINGS"))
+                                }.onFailure {
+                                    runCatching { act.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) }
+                                }
+                                controller.showToast("Turn on USB Tethering for <0.3 ms USB-UDP!")
+                            }
                         },
                     )
                     RosieChip(
@@ -1732,14 +1769,17 @@ private fun LivePerformanceDebugHud(
     }
 
     val basePath = when {
-        isUdpActive && isDirectLanUdp -> "LAN-UDP"
+        isUdpActive && udpStats.transportTier == dev.rosie.android.core.UdpPathTier.USB -> "USB-UDP"
+        isUdpActive && (isDirectLanUdp || udpStats.transportTier == dev.rosie.android.core.UdpPathTier.LAN) -> "LAN-UDP"
         isUdpActive -> "TS-UDP"
         else -> "TCP"
     }
     val profTag = if (liveConfig.netProfile != StreamNetProfile.LAN) "·${liveConfig.netProfile.badge}" else ""
     val extTag = if (liveConfig.displayMode != StreamDisplayMode.MIRROR_AUTO) "·2nd" else ""
-    val pathLabel = "$basePath$profTag$extTag"
+    val mtuTag = if (isUdpActive && udpStats.mtuChunk > 0) "·${udpStats.mtuChunk}B" else ""
+    val pathLabel = "$basePath$profTag$extTag$mtuTag"
     val pathTint = when {
+        isUdpActive && udpStats.transportTier == dev.rosie.android.core.UdpPathTier.USB -> c.sage
         isUdpActive && isDirectLanUdp -> c.sage
         isUdpActive -> c.accent
         else -> c.amber

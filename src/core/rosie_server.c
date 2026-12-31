@@ -6,6 +6,8 @@
 #include "rosie_cursor_plane.h"
 #include "rosie_history.h"
 #include "rosie_net_profile.h"
+#include "rosie_net_usb.h"
+#include "rosie_pmtud.h"
 #include "rosie_pq_session.h"
 #include "rosie_pqc.h"
 #include "rosie_privacy.h"
@@ -358,6 +360,8 @@ typedef struct {
     size_t                 tx_queued_frames;
     /* Slice 4/5: Per-client on-demand live screen, audio & AEAD-UDP fast lane (guarded by srv->screen_mu) */
     bool                   screen_active;
+    bool                   screen_paused;
+    int64_t                screen_pause_deadline_us;
     bool                   screen_initialized;
     bool                   screen_audio_active;
     bool                   cursor_plane_active;
@@ -376,6 +380,9 @@ typedef struct {
     RosieUdpFecAdapt       udp_fec_adapt;
     RosieUdpAddr           udp_peer;
     bool                   udp_peer_is_lan;
+    RosieUdpPathTier       udp_path_tier;
+    int64_t                udp_last_tier_us;
+    uint32_t               udp_mtu_chunk;   /* PMTUD-verified chunk bytes (0 = use path default) */
     uint8_t                udp_net_profile; /* RosieNetProfileId (0=LAN, 1=Remote Wi-Fi, 2=Hotspot/5G) */
     int64_t                udp_last_lan_us;
     /* Automatic zero-config symmetric LAN-UDP hole-punching (opens ufw/firewalld/Windows/macOS!) */
@@ -1789,7 +1796,9 @@ static void close_client_slot(RosieServer *srv, int idx) {
     c->is_satellite = false;
     c->sat_room[0]  = '\0';
     rosie_mutex_lock(&srv->screen_mu);
-    bool had_screen = c->screen_active;
+    bool had_screen = c->screen_active || c->screen_paused;
+    c->screen_paused = false;
+    c->screen_pause_deadline_us = 0;
     if (c->screen_active) {
         c->screen_active = false;
         atomic_fetch_sub(&srv->screen_subs, 1);
@@ -2830,7 +2839,11 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                     cli->screen_active = false;
                     vd_do_stop = true;
                     atomic_fetch_sub(&srv->screen_subs, 1);
+                } else if (cli->screen_paused) {
+                    vd_do_stop = true;
                 }
+                cli->screen_paused = false;
+                cli->screen_pause_deadline_us = 0;
                 if (cli->screen_audio_active) {
                     cli->screen_audio_active = false;
                     if (atomic_fetch_sub(&srv->audio_subs, 1) == 1) stop_audio_hw = true;
@@ -2841,6 +2854,9 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                 }
                 cli->udp_peer_ready  = false;
                 cli->udp_peer_is_lan = false;
+                cli->udp_path_tier   = ROSIE_UDP_PATH_WAN;
+                cli->udp_last_tier_us = 0;
+                cli->udp_mtu_chunk   = 0u;
                 cli->udp_net_profile = 0u;
                 cli->udp_last_lan_us = 0;
                 cli->udp_punch_left  = 0;
@@ -2853,6 +2869,18 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                 rosie_udp_replay_reset(&cli->udp_input_dedup);
                 rosie_udp_replay_reset(&cli->udp_game_key_dedup);
                 rosie_secure_zero(cli->udp_key, sizeof(cli->udp_key));
+                server_push_game_release_all(srv);
+            } else if (sc.op == (uint8_t)VWP_SCTRL_PAUSE) {
+                /* Warm Session Keep-Alive: pause capture/encode at 0% CPU for up to 20 s
+                 * while keeping virtual 2nd monitor + AEAD-UDP session ready for <50 ms resume! */
+                if (cli->screen_active) {
+                    cli->screen_active = false;
+                    atomic_fetch_sub(&srv->screen_subs, 1);
+                }
+                if (cli->screen_initialized) {
+                    cli->screen_paused = true;
+                    cli->screen_pause_deadline_us = rosie_time_monotonic_us() + 20000000LL;
+                }
                 server_push_game_release_all(srv);
             } else {
                 if (!cli->screen_initialized) {
@@ -2884,6 +2912,8 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                     }
                     if (sc.op == (uint8_t)VWP_SCTRL_START) {
                         cli->screen_win_id = sc.win_id;
+                        cli->screen_paused = false;
+                        cli->screen_pause_deadline_us = 0;
                         rosie_screen_stream_request_keyframe(&cli->screen_stream);
                         if (!cli->screen_active) {
                             cli->screen_active = true;
@@ -2901,6 +2931,14 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                         }
                     }
                 } else if (sc.op == (uint8_t)VWP_SCTRL_KEYFRAME) {
+                    if (cli->screen_paused && cli->screen_initialized) {
+                        cli->screen_paused = false;
+                        cli->screen_pause_deadline_us = 0;
+                        if (!cli->screen_active) {
+                            cli->screen_active = true;
+                            atomic_fetch_add(&srv->screen_subs, 1);
+                        }
+                    }
                     rosie_screen_stream_request_keyframe(&cli->screen_stream);
                 } else if (sc.op == (uint8_t)VWP_SCTRL_SELECT_WINDOW) {
                     cli->screen_win_id = sc.win_id;
@@ -3025,6 +3063,9 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                     cli->udp_tx_seq      = 0u;
                     cli->udp_peer_ready  = false;
                     cli->udp_peer_is_lan = false;
+                    cli->udp_path_tier   = ROSIE_UDP_PATH_WAN;
+                    cli->udp_last_tier_us = 0;
+                    cli->udp_mtu_chunk   = 0u;
                     cli->udp_last_lan_us = 0;
                     cli->udp_punch_left  = 0;
                     memset(&cli->udp_punch_addr, 0, sizeof(cli->udp_punch_addr));
@@ -3041,6 +3082,7 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                     if (srv->local_ip[0] != '\0' && strcmp(srv->local_ip, "127.0.0.1") != 0) {
                         rosie_strlcpy(rep.lan_ip, srv->local_ip, sizeof(rep.lan_ip));
                     }
+                    (void)rosie_net_host_usb_ipv4(rep.usb_ip, sizeof(rep.usb_ip));
                     /* Automatic Symmetric LAN-UDP Hole-Punching (ICE-Lite):
                      * If client announced a private RFC1918 LAN IP + pre-bound UDP port, punch
                      * outbound from srv->udp_fd so stateful firewalls (ufw/firewalld/Windows/macOS)
@@ -3367,19 +3409,28 @@ static void pump_udp_rx(RosieServer *srv) {
                 break;
             }
             matched = true;
-            /* Sticky LAN-UDP upgrade: NEVER downgrade a live direct-LAN peer back to Tailscale
-             * when parallel probes arrive out of order (only fall back if LAN silent > 3s)! */
+            /* 3-Tier Sticky Transport Promotion: USB-UDP (2) > LAN-UDP (1) > TS-UDP (0).
+             * Upgrades immediately; never downgrades while higher tier was active within 3s! */
             bool from_is_lan = rosie_udp_addr_is_lan(&from);
+            bool probe_says_usb = (auth_h.pkt_type == (uint8_t)ROSIE_UDP_PKT_PROBE &&
+                                   pt_len >= 9u && pt[8] == 3u);
+            RosieUdpPathTier cand_tier = probe_says_usb ? ROSIE_UDP_PATH_USB :
+                                         (from_is_lan ? ROSIE_UDP_PATH_LAN : ROSIE_UDP_PATH_WAN);
             int64_t rx_now = rosie_time_monotonic_us();
-            if (from_is_lan) {
-                c->udp_peer        = from;
-                c->udp_peer_is_lan = true;
-                c->udp_last_lan_us = rx_now;
-                c->udp_punch_left  = 0;
-            } else if (!c->udp_peer_ready || !c->udp_peer_is_lan ||
-                       (rx_now - c->udp_last_lan_us) > 3000000LL) {
-                c->udp_peer        = from;
-                c->udp_peer_is_lan = false;
+            if (!c->udp_peer_ready ||
+                rosie_net_should_switch_path(c->udp_path_tier, cand_tier, rx_now,
+                                             c->udp_last_tier_us, 3000000LL)) {
+                if (cand_tier != c->udp_path_tier) {
+                    c->udp_mtu_chunk = 0u; /* Re-discover optimal MTU on path tier change! */
+                }
+                c->udp_peer         = from;
+                c->udp_path_tier    = cand_tier;
+                c->udp_last_tier_us = rx_now;
+                c->udp_peer_is_lan  = (cand_tier >= ROSIE_UDP_PATH_LAN);
+                if (c->udp_peer_is_lan) {
+                    c->udp_last_lan_us = rx_now;
+                    c->udp_punch_left  = 0;
+                }
             }
             c->udp_peer_ready = true;
 
@@ -3390,6 +3441,20 @@ static void pump_udp_rx(RosieServer *srv) {
                                          c->udp_session_id, nseq, pt, pt_len,
                                          reply_pkt, sizeof(reply_pkt))
                     : rosie_udp_seal(c->udp_key, ROSIE_UDP_DIR_S2C, ROSIE_UDP_PKT_PROBE,
+                                     c->udp_session_id, nseq, pt, pt_len,
+                                     reply_pkt, sizeof(reply_pkt));
+            } else if (auth_h.pkt_type == (uint8_t)ROSIE_UDP_PKT_MTU_PROBE && pt_len >= 8u) {
+                /* Bidirectional Dynamic PMTUD echo: adopt client-verified MTU chunk & echo exact padded size */
+                uint16_t confirmed = (uint16_t)((uint16_t)pt[6] | ((uint16_t)pt[7] << 8));
+                if (confirmed >= ROSIE_PMTUD_MIN_CHUNK && confirmed <= ROSIE_PMTUD_MAX_CHUNK) {
+                    c->udp_mtu_chunk = (uint32_t)confirmed;
+                }
+                uint64_t nseq = ++c->udp_tx_seq;
+                reply_len = c->udp_aead
+                    ? rosie_udp_seal_ctx(c->udp_aead, ROSIE_UDP_DIR_S2C, ROSIE_UDP_PKT_MTU_PROBE,
+                                         c->udp_session_id, nseq, pt, pt_len,
+                                         reply_pkt, sizeof(reply_pkt))
+                    : rosie_udp_seal(c->udp_key, ROSIE_UDP_DIR_S2C, ROSIE_UDP_PKT_MTU_PROBE,
                                      c->udp_session_id, nseq, pt, pt_len,
                                      reply_pkt, sizeof(reply_pkt));
             } else if (auth_h.pkt_type == (uint8_t)ROSIE_UDP_PKT_INPUT_MOVE && pt_len >= 6u) {
@@ -3599,7 +3664,32 @@ static void server_io_main(void *arg) {
                 rosie_mutex_unlock(&srv->mu);
                 if (plen > 0u) (void)rosie_udp_sendto(srv->udp_fd, &pdst, ppkt, plen);
             }
-            if (srv->clients[i].sess.active || srv->clients[i].udp_punch_left > 0) any_active = true;
+            /* Warm Session Keep-Alive expiry: auto-release paused virtual display after 20 s grace! */
+            if (srv->clients[i].screen_paused &&
+                srv->clients[i].screen_pause_deadline_us > 0 &&
+                now_us >= srv->clients[i].screen_pause_deadline_us) {
+                rosie_mutex_lock(&srv->screen_mu);
+                if (srv->clients[i].screen_paused && now_us >= srv->clients[i].screen_pause_deadline_us) {
+                    srv->clients[i].screen_paused = false;
+                    srv->clients[i].screen_pause_deadline_us = 0;
+                    if (srv->clients[i].screen_initialized) {
+                        rosie_screen_stream_clear(&srv->clients[i].screen_stream);
+                        srv->clients[i].screen_initialized = false;
+                    }
+                    srv->clients[i].udp_peer_ready = false;
+                    srv->clients[i].udp_configured = false;
+                }
+                rosie_mutex_unlock(&srv->screen_mu);
+                if (srv->hooks.virtual_display) {
+                    rosie_mutex_lock(&srv->vdisplay_mu);
+                    rosie_vdisplay_mgr_release(&srv->vdisplay_mgr);
+                    server_apply_vdisplay_output(srv, rosie_vdisplay_mgr_active_output(&srv->vdisplay_mgr));
+                    rosie_mutex_unlock(&srv->vdisplay_mu);
+                }
+            }
+            if (srv->clients[i].sess.active || srv->clients[i].udp_punch_left > 0 || srv->clients[i].screen_paused) {
+                any_active = true;
+            }
             /* If mbedTLS already decrypted bytes sitting in its internal buffer, pump immediately! */
             if (rosie_tls_has_pending(srv->clients[i].tls)) {
                 pump_client(srv, i);
@@ -3947,8 +4037,11 @@ static void server_screen_main(void *ud) {
                             c->udp_configured && c->udp_peer_ready) {
                             const RosieNetProfileSpec *prof = rosie_net_profile_get(c->udp_net_profile);
                             udp_net_prof  = (uint8_t)prof->id;
-                            uint32_t mtu_chunk = rosie_udp_addr_is_lan(&c->udp_peer)
-                                               ? ROSIE_UDP_VIDEO_MAX_CHUNK : ROSIE_UDP_VIDEO_WAN_CHUNK;
+                            uint32_t mtu_chunk = (c->udp_mtu_chunk >= ROSIE_PMTUD_MIN_CHUNK &&
+                                                  c->udp_mtu_chunk <= ROSIE_PMTUD_MAX_CHUNK)
+                                               ? c->udp_mtu_chunk
+                                               : (rosie_udp_addr_is_lan(&c->udp_peer)
+                                                  ? ROSIE_UDP_VIDEO_MAX_CHUNK : ROSIE_UDP_VIDEO_WAN_CHUNK);
                             udp_chunk_sz  = (prof->chunk_bytes < mtu_chunk) ? prof->chunk_bytes : mtu_chunk;
                             udp_target_br = c->screen_stream.video_bitrate_kbps > 0
                                           ? (uint32_t)c->screen_stream.video_bitrate_kbps : 40000u;

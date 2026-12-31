@@ -12,6 +12,8 @@
 #include "core/rosie_installer_plan.h"
 #include "core/rosie_jpeg.h"
 #include "core/rosie_keymap.h"
+#include "core/rosie_net_usb.h"
+#include "core/rosie_pmtud.h"
 #include "core/rosie_screen_stream.h"
 #include "core/rosie_server.h"
 #include "core/rosie_spsc_ring.h"
@@ -2616,6 +2618,147 @@ static void test_slice3_spsc_cursor_multislice_torture(void) {
     vwp_buf_clear(&buf);
 }
 
+static void test_slice4_usb_pmtud_warm_pause_torture(void) {
+    /* 1. Cross-OS USB-NCM / RNDIS interface classifier torture */
+    ASSERT_TRUE(rosie_net_iface_is_usb("usb0", NULL));
+    ASSERT_TRUE(rosie_net_iface_is_usb("rndis0", NULL));
+    ASSERT_TRUE(rosie_net_iface_is_usb("ncm0", NULL));
+    ASSERT_TRUE(rosie_net_iface_is_usb("enp0s20f0u2", NULL));
+    ASSERT_TRUE(rosie_net_iface_is_usb("enp5s0u1c2", NULL));
+    ASSERT_TRUE(rosie_net_iface_is_usb("Ethernet 4", "Remote NDIS based Internet Sharing Device"));
+    ASSERT_TRUE(rosie_net_iface_is_usb("Ethernet 5", "USB NCM Host Device"));
+    ASSERT_TRUE(rosie_net_iface_is_usb("en9", "Apple Mobile Device Ethernet"));
+    ASSERT_TRUE(rosie_net_iface_is_usb("en8", "iPad USB"));
+
+    ASSERT_TRUE(!rosie_net_iface_is_usb(NULL, NULL));
+    ASSERT_TRUE(!rosie_net_iface_is_usb("", ""));
+    ASSERT_TRUE(!rosie_net_iface_is_usb("lo", NULL));
+    ASSERT_TRUE(!rosie_net_iface_is_usb("tun0", NULL));
+    ASSERT_TRUE(!rosie_net_iface_is_usb("wg0", NULL));
+    ASSERT_TRUE(!rosie_net_iface_is_usb("tailscale0", NULL));
+    ASSERT_TRUE(!rosie_net_iface_is_usb("docker0", NULL));
+    ASSERT_TRUE(!rosie_net_iface_is_usb("veth9a3f1", NULL));
+    ASSERT_TRUE(!rosie_net_iface_is_usb("wlan0", NULL));
+    ASSERT_TRUE(!rosie_net_iface_is_usb("wlp3s0", NULL));
+    ASSERT_TRUE(!rosie_net_iface_is_usb("enp4s0", NULL)); /* PCIe ethernet, NO 'u<digit>'! */
+    ASSERT_TRUE(!rosie_net_iface_is_usb("Ethernet", "VMware Virtual Ethernet Adapter"));
+    ASSERT_TRUE(!rosie_net_iface_is_usb("Ethernet", "Tailscale Tunnel"));
+
+    /* USB tethering subnet detector */
+    ASSERT_TRUE(rosie_net_ipv4_is_usb_subnet("192.168.42.129"));
+    ASSERT_TRUE(rosie_net_ipv4_is_usb_subnet("192.168.137.4"));
+    ASSERT_TRUE(rosie_net_ipv4_is_usb_subnet("172.20.10.2"));
+    ASSERT_TRUE(rosie_net_ipv4_is_usb_subnet("10.42.0.15"));
+    ASSERT_TRUE(!rosie_net_ipv4_is_usb_subnet("192.168.1.50"));
+    ASSERT_TRUE(!rosie_net_ipv4_is_usb_subnet("100.77.198.115"));
+    ASSERT_TRUE(!rosie_net_ipv4_is_usb_subnet("999.168.42.1"));
+    ASSERT_TRUE(!rosie_net_ipv4_is_usb_subnet("192.168.42.1.extra"));
+    ASSERT_TRUE(!rosie_net_ipv4_is_usb_subnet(NULL));
+
+    /* 3-tier sticky path promotion: USB > LAN > WAN */
+    ASSERT_TRUE(rosie_net_should_switch_path(ROSIE_UDP_PATH_WAN, ROSIE_UDP_PATH_LAN, 1000LL, 999LL, 3000000LL));
+    ASSERT_TRUE(rosie_net_should_switch_path(ROSIE_UDP_PATH_LAN, ROSIE_UDP_PATH_USB, 1000LL, 999LL, 3000000LL));
+    ASSERT_TRUE(!rosie_net_should_switch_path(ROSIE_UDP_PATH_USB, ROSIE_UDP_PATH_LAN, 3999999LL, 1000000LL, 3000000LL));
+    ASSERT_TRUE(rosie_net_should_switch_path(ROSIE_UDP_PATH_USB, ROSIE_UDP_PATH_LAN, 4000000LL, 1000000LL, 3000000LL));
+    ASSERT_TRUE(strcmp(rosie_net_path_tier_label(ROSIE_UDP_PATH_USB), "USB-UDP") == 0);
+    ASSERT_TRUE(strcmp(rosie_net_path_tier_label(ROSIE_UDP_PATH_LAN), "LAN-UDP") == 0);
+    ASSERT_TRUE(strcmp(rosie_net_path_tier_label(ROSIE_UDP_PATH_WAN), "TS-UDP") == 0);
+
+    /* 2. Dynamic PMTUD State Machine Torture */
+    RosiePmtud pm;
+    uint32_t cbytes = 0u, tok = 0u;
+    int64_t t = 1000000LL;
+
+    /* Scenario A: Full 1500 MTU Ethernet / USB-NCM climbs 1160 -> 1280 -> 1360 -> 1400 and stops */
+    rosie_pmtud_init(&pm, (uint8_t)ROSIE_UDP_PATH_USB);
+    ASSERT_EQ_INT((int)pm.best_chunk, 1160);
+    ASSERT_TRUE(rosie_pmtud_next_probe(&pm, t, &cbytes, &tok));
+    ASSERT_EQ_INT((int)cbytes, 1280);
+    /* Spoofed wrong token / wrong size rejected! */
+    ASSERT_TRUE(!rosie_pmtud_on_ack(&pm, tok + 1u, 1280u, t));
+    ASSERT_TRUE(!rosie_pmtud_on_ack(&pm, tok, 1400u, t));
+    ASSERT_TRUE(rosie_pmtud_on_ack(&pm, tok, 1280u, t + 1000LL));
+    ASSERT_EQ_INT((int)pm.best_chunk, 1280);
+
+    ASSERT_TRUE(rosie_pmtud_next_probe(&pm, t + 2000LL, &cbytes, &tok));
+    ASSERT_EQ_INT((int)cbytes, 1360);
+    ASSERT_TRUE(rosie_pmtud_on_ack(&pm, tok, 1360u, t + 3000LL));
+    ASSERT_EQ_INT((int)pm.best_chunk, 1360);
+
+    ASSERT_TRUE(rosie_pmtud_next_probe(&pm, t + 4000LL, &cbytes, &tok));
+    ASSERT_EQ_INT((int)cbytes, 1400);
+    ASSERT_TRUE(rosie_pmtud_on_ack(&pm, tok, 1400u, t + 5000LL));
+    ASSERT_EQ_INT((int)pm.best_chunk, 1400);
+    ASSERT_TRUE(pm.converged);
+    /* At ceiling 1400 B -> ZERO further probes even 100 seconds later! */
+    ASSERT_TRUE(!rosie_pmtud_next_probe(&pm, t + 100000000LL, &cbytes, &tok));
+
+    /* Scenario B: Turkish PPPoE 1492 MTU -> 1280 OK, 1360 OK, 1400 black-holed 2x -> locks at 1360! */
+    rosie_pmtud_init(&pm, (uint8_t)ROSIE_UDP_PATH_WAN);
+    t = 5000000LL;
+    ASSERT_TRUE(rosie_pmtud_next_probe(&pm, t, &cbytes, &tok) && cbytes == 1280u);
+    ASSERT_TRUE(rosie_pmtud_on_ack(&pm, tok, 1280u, t + 5000LL));
+    ASSERT_TRUE(rosie_pmtud_next_probe(&pm, t + 6000LL, &cbytes, &tok) && cbytes == 1360u);
+    ASSERT_TRUE(rosie_pmtud_on_ack(&pm, tok, 1360u, t + 10000LL));
+    /* 1400 B attempt 1 dropped */
+    ASSERT_TRUE(rosie_pmtud_next_probe(&pm, t + 11000LL, &cbytes, &tok) && cbytes == 1400u);
+    /* Before 350ms retry timeout -> must NOT spam! */
+    ASSERT_TRUE(!rosie_pmtud_next_probe(&pm, t + 100000LL, &cbytes, &tok));
+    /* 1400 B attempt 2 dropped */
+    ASSERT_TRUE(rosie_pmtud_next_probe(&pm, t + 400000LL, &cbytes, &tok) && cbytes == 1400u);
+    /* After 2nd timeout -> converges cleanly at 1360 B! */
+    ASSERT_TRUE(!rosie_pmtud_next_probe(&pm, t + 800000LL, &cbytes, &tok));
+    ASSERT_TRUE(pm.converged);
+    ASSERT_EQ_INT((int)rosie_pmtud_effective_chunk(&pm, 1400u), 1360);
+    ASSERT_EQ_INT((int)rosie_pmtud_effective_chunk(&pm, 1200u), 1200); /* profile cap still respected */
+
+    /* Scenario C: Tailscale 1280 MTU total drop -> safely locks at 1160 B floor + re-probes on USB switch */
+    rosie_pmtud_on_path_change(&pm, (uint8_t)ROSIE_UDP_PATH_WAN);
+    t = 20000000LL;
+    ASSERT_TRUE(rosie_pmtud_next_probe(&pm, t, &cbytes, &tok) && cbytes == 1280u);
+    ASSERT_TRUE(rosie_pmtud_next_probe(&pm, t + 400000LL, &cbytes, &tok) && cbytes == 1280u);
+    ASSERT_TRUE(!rosie_pmtud_next_probe(&pm, t + 800000LL, &cbytes, &tok));
+    ASSERT_TRUE(pm.converged);
+    ASSERT_EQ_INT((int)pm.best_chunk, 1160);
+    /* Switching to USB tier immediately re-arms upward probing! */
+    rosie_pmtud_on_path_change(&pm, (uint8_t)ROSIE_UDP_PATH_USB);
+    ASSERT_TRUE(!pm.converged);
+    ASSERT_TRUE(rosie_pmtud_next_probe(&pm, t + 900000LL, &cbytes, &tok) && cbytes == 1280u);
+
+    /* 3. VWP1.8 MEDIA_SETUP usb_ip round-trip (with & without lan_ip) + VWP_SCTRL_PAUSE */
+    VwpBuf buf;
+    vwp_buf_init(&buf, 256u);
+    VwpMediaSetupMsg ms = {
+        .codec_mask     = VWP_SCODEC_BIT_HEVC,
+        .codec_pref     = (uint8_t)VWP_SCODEC_HEVC,
+        .flags          = VWP_MSETUP_FLAG_IS_REPLY | VWP_MSETUP_FLAG_WANT_UDP,
+        .audio_codec    = 1u,
+        .udp_port       = 7878u,
+        .udp_session_id = 0x52004242u,
+        .lan_ip         = "192.168.1.42",
+        .usb_ip         = "192.168.42.10",
+    };
+    ASSERT_TRUE(vwp_encode_media_setup(&buf, 1u, &ms));
+    VwpMediaSetupMsg ms_dec;
+    ASSERT_TRUE(vwp_decode_media_setup(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &ms_dec));
+    ASSERT_TRUE(strcmp(ms_dec.lan_ip, "192.168.1.42") == 0);
+    ASSERT_TRUE(strcmp(ms_dec.usb_ip, "192.168.42.10") == 0);
+
+    /* Empty lan_ip + non-empty usb_ip (airplane mode USB-only cable!) MUST preserve usb_ip! */
+    ms.lan_ip[0] = '\0';
+    ASSERT_TRUE(vwp_encode_media_setup(&buf, 2u, &ms));
+    ASSERT_TRUE(vwp_decode_media_setup(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &ms_dec));
+    ASSERT_TRUE(ms_dec.lan_ip[0] == '\0');
+    ASSERT_TRUE(strcmp(ms_dec.usb_ip, "192.168.42.10") == 0);
+
+    VwpScreenCtrlMsg pause_sc = { .op = (uint8_t)VWP_SCTRL_PAUSE };
+    ASSERT_TRUE(vwp_encode_screen_ctrl(&buf, 3u, &pause_sc));
+    VwpScreenCtrlMsg pause_dec;
+    ASSERT_TRUE(vwp_decode_screen_ctrl(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &pause_dec));
+    ASSERT_EQ_INT((int)pause_dec.op, (int)VWP_SCTRL_PAUSE);
+    vwp_buf_clear(&buf);
+}
+
 int main(void) {
     printf("=== Rosie Slice 4/5/6/7/8/9 Screen Codec, DMA-BUF Zero-Copy, Cauchy RS-FEC, HW-AEAD, VWP1.5 & TLS 1.3 Suite ===\n");
     test_universal_keymap();
@@ -2625,6 +2768,7 @@ int main(void) {
     test_net_profiles_and_extend_vdisplay_torture();
     test_installer_plan_and_pairing_torture();
     test_slice3_spsc_cursor_multislice_torture();
+    test_slice4_usb_pmtud_warm_pause_torture();
     test_jpeg_codec_and_downscaler();
     test_vwp13_wire_and_fuzz();
     test_vwp14_frames_and_negotiation();
