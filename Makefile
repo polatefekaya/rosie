@@ -282,6 +282,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_cursor_plane.c \
              src/core/rosie_net_usb.c \
              src/core/rosie_pmtud.c \
+             src/core/rosie_mic_bridge.c \
              src/core/rosie_game_input.c \
              src/core/rosie_screen_stream.c \
              src/core/rosie_iot.c \
@@ -298,6 +299,7 @@ CORE_SRCS := src/core/rosie_base.c \
 
 SOUND_SRC    := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/sound_pipewire.c,src/audio/sound_none.c)
 LOOPBACK_SRC := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/loopback_pipewire.c,src/audio/loopback_none.c)
+VMIC_SRC     := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/vmic_pipewire.c,src/audio/vmic_none.c)
 
 # Linux shell + compile-time selected backend implementations (zero #ifdef soup)
 SRCS := $(CORE_SRCS) \
@@ -330,6 +332,7 @@ SRCS := $(CORE_SRCS) \
         src/audio/audio_$(AUDIO_BACKEND).c \
         $(SOUND_SRC) \
         $(LOOPBACK_SRC) \
+        $(VMIC_SRC) \
         $(VIDEO_ENC_SRC) \
         src/screen/screen_wayland.c \
         src/cu/retina_vk.c \
@@ -862,7 +865,8 @@ win32-check: $(TP_WIN_LIB)
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_video_mf.cpp -o build/win32/win_video_mf.o
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_capture_dxgi.cpp -o build/win32/win_capture_dxgi.o
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_loopback.cpp -o build/win32/win_loopback.o
-	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o build/win32/win_uia.o build/win32/win_video_mf.o build/win32/win_capture_dxgi.o build/win32/win_loopback.o $(TP_WIN_LIB) -o build/win32/rosie.exe $(WIN_LIBS)
+	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_vmic.cpp -o build/win32/win_vmic.o
+	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o build/win32/win_uia.o build/win32/win_video_mf.o build/win32/win_capture_dxgi.o build/win32/win_loopback.o build/win32/win_vmic.o $(TP_WIN_LIB) -o build/win32/rosie.exe $(WIN_LIBS)
 	$(MINGW_CC) $(WIN_CFLAGS) src/win32/installer/win_setup.c src/core/rosie_installer_plan.c src/core/rosie_cursor_plane.c src/core/rosie_base.c src/core/rosie_shortcuts.c src/core/rosie_config.c src/core/rosie_physics.c src/core/rosie_mascot.c src/core/rosie_qr.c src/core/rosie_pqc.c src/core/rosie_pq_session.c src/core/rosie_tls.c src/core/rosie_ws.c src/core/rosie_codec.c src/core/rosie_remote.c src/core/rosie_vwp.c src/core/rosie_vdisplay.c -o build/win32/RosieSetup.exe -mwindows -static-libgcc $(WIN_NET_LIBS) -luser32 -lgdi32 -lshell32 -lole32 -luuid -ldxgi -ld2d1 -ldwrite -ldwmapi -lwinmm -lm
 	@echo "Cross-compiled Windows GPU+UIA+MF+WASAPI binaries + RosieSetup.exe cleanly!"
 

@@ -69,6 +69,7 @@ typedef enum {
     ROSIE_UDP_PKT_GAMEPAD       = 13, /* Client -> Server multi-controller Xbox360/DS4 state (20 B) */
     ROSIE_UDP_PKT_RUMBLE        = 14, /* Server -> Client haptic force-feedback rumble (8 B) */
     ROSIE_UDP_PKT_MTU_PROBE     = 15, /* Bidirectional padded PMTUD probe + confirmed MTU chunk report */
+    ROSIE_UDP_PKT_MIC_AUDIO     = 16, /* Client -> Server wireless/wired PC microphone stream (Opus/PCM16) */
 } RosieUdpPktType;
 
 #define ROSIE_UDP_NACK_MAX_INDICES 32u /* Max missing fragment indices per sub-frame NACK */

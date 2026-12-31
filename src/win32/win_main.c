@@ -359,6 +359,7 @@ static void sync_network_server(void) {
         .deliver_to_desktop  = win_srv_deliver_to_desktop,
         .screen_capture      = g_app.win_agent ? rosie_win_agent_screen_capture_backend(g_app.win_agent) : NULL,
         .virtual_display     = g_app.win_vdisplay ? rosie_win_vdisplay_backend(g_app.win_vdisplay) : NULL,
+        .virtual_mic         = rosie_virtual_mic_backend(),
         .game_input          = g_app.win_game_input ? rosie_win_game_input_backend(g_app.win_game_input) : NULL,
         .remote_input        = win_srv_remote_input,
         .desktop_audio_toggle = win_srv_desktop_audio_toggle,

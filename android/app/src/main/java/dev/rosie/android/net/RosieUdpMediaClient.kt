@@ -61,6 +61,7 @@ object RosieUdpCrypto {
     const val PKT_GAMEPAD: Int = 13
     const val PKT_RUMBLE: Int = 14
     const val PKT_MTU_PROBE: Int = 15
+    const val PKT_MIC_AUDIO: Int = 16
     const val NACK_MAX_INDICES: Int = 32
 
     /** Discover active wired USB-NCM / RNDIS IPv4 address (`rndis0`, `ncm0`, `usb0`). */
@@ -1427,6 +1428,29 @@ class RosieUdpMediaClient(
             bb.put(rt.coerceIn(0, 255).toByte())
             bb.putShort(0)
             return sendSealedToLocked(addr, RosieUdpCrypto.PKT_GAMEPAD, 20)
+        }
+    }
+
+    /** Bidirectional Audio: stream 10 ms companion microphone frame to host virtual PC mic! */
+    fun sendMicAudioPacket(
+        seq: Int,
+        codec: Int,
+        muted: Boolean,
+        sampleRate: Int,
+        payload: ByteArray,
+        payloadLen: Int = payload.size,
+    ): Boolean {
+        if (!readyFlag.get() || seq <= 0 || payloadLen < 0 || payloadLen > 1024) return false
+        val addr = activePeerAddr ?: return false
+        val total = 8 + payloadLen
+        synchronized(sendLock) {
+            val bb = ByteBuffer.wrap(txPlainBuf, 0, total).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(seq)
+            bb.put(codec.toByte())
+            bb.put((if (muted) 1 else 0).toByte())
+            bb.putShort(sampleRate.coerceIn(8000, 48000).toShort())
+            if (payloadLen > 0) bb.put(payload, 0, payloadLen)
+            return sendSealedToLocked(addr, RosieUdpCrypto.PKT_MIC_AUDIO, total)
         }
     }
 

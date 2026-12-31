@@ -737,6 +737,22 @@ fun LiveScreenWorkspace(
                             onClick = { controller.hub.toggleDesktopAudio() },
                         )
                     }
+                    RosieChip(
+                        text = if (state.pcMicBridgeEnabled) "PC Mic On" else "PC Mic",
+                        icon = RosieIconId.MIC,
+                        selected = state.pcMicBridgeEnabled,
+                        onClick = {
+                            if (state.pcMicBridgeEnabled) {
+                                controller.hub.togglePcMicBridge()
+                            } else {
+                                onRequestMicAndRun {
+                                    if (controller.hub.togglePcMicBridge()) {
+                                        controller.showToast("PC Mic streaming to Rosie Companion Mic!")
+                                    }
+                                }
+                            }
+                        },
+                    )
                     if (state.supportsClipboard) {
                         RosieChip(
                             text = "Copy PC",

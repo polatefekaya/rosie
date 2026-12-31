@@ -212,6 +212,11 @@ class RosieSessionHub(context: Context) {
         private set
     var desktopAudioEnabled: Boolean = false
         private set
+    var pcMicBridgeEnabled: Boolean = false
+        private set
+    private val pcMicSender = dev.rosie.android.data.RosieMicSender { seq, codec, muted, rate, pay, len ->
+        udpClient?.sendMicAudioPacket(seq, codec, muted, rate, pay, len) ?: false
+    }
     private var warmPaused: Boolean = false
     private var warmPauseExpiryRunnable: Runnable? = null
     private val clientHwCodecMask: Int by lazy { HardwareVideoDecoder.probeHardwareCodecMask() }
@@ -1657,6 +1662,18 @@ class RosieSessionHub(context: Context) {
         return ok
     }
 
+    fun togglePcMicBridge(): Boolean {
+        if (pcMicBridgeEnabled) {
+            pcMicBridgeEnabled = false
+            pcMicSender.stop()
+        } else {
+            if (!isScreenStreaming || !connected) return false
+            pcMicBridgeEnabled = pcMicSender.start()
+        }
+        for (o in observers) o.onScreenStreamChanged()
+        return pcMicBridgeEnabled
+    }
+
     fun pauseScreenStreamWarm() {
         if (!isScreenStreaming || warmPaused) return
         warmPaused = true
@@ -1703,6 +1720,10 @@ class RosieSessionHub(context: Context) {
         releaseLowLatencyWifiLock()
         desktopAudio.setEnabled(false)
         desktopAudioEnabled = false
+        if (pcMicBridgeEnabled) {
+            pcMicBridgeEnabled = false
+            pcMicSender.stop()
+        }
         if (connected && wasStreaming) {
             client.sendScreenCtrl(op = VwpProtocol.SCTRL_STOP)
             client.sendRemoteInput(kind = VwpProtocol.RINPUT_RELEASE_ALL)

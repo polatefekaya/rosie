@@ -524,6 +524,7 @@ struct RosieServer {
     RosieMutex                 screen_mu;
     RosieMutex                 vdisplay_mu;
     RosieVirtualDisplayManager vdisplay_mgr;
+    RosieMicBridge             mic_bridge; /* Owned exclusively by server_io_main -> 0 mutex contention! */
     SrvEvent                   screen_ev;
     atomic_int         screen_subs;
     atomic_int         audio_subs;
@@ -3457,6 +3458,9 @@ static void pump_udp_rx(RosieServer *srv) {
                     : rosie_udp_seal(c->udp_key, ROSIE_UDP_DIR_S2C, ROSIE_UDP_PKT_MTU_PROBE,
                                      c->udp_session_id, nseq, pt, pt_len,
                                      reply_pkt, sizeof(reply_pkt));
+            } else if (auth_h.pkt_type == (uint8_t)ROSIE_UDP_PKT_MIC_AUDIO && pt_len >= ROSIE_VMIC_WIRE_HDR_BYTES) {
+                /* Bidirectional Audio: feed wireless/wired companion microphone into host virtual mic! */
+                (void)rosie_mic_bridge_on_packet(&srv->mic_bridge, pt, pt_len, rx_now);
             } else if (auth_h.pkt_type == (uint8_t)ROSIE_UDP_PKT_INPUT_MOVE && pt_len >= 6u) {
                 ri.kind   = pt[0];
                 ri.button = pt[1];
@@ -3622,6 +3626,7 @@ static void server_io_main(void *arg) {
 #endif
 
         int64_t now_us = rosie_time_monotonic_us();
+        rosie_mic_bridge_poll_idle(&srv->mic_bridge, now_us);
         for (int i = 0; i < ROSIE_SERVER_MAX_CLIENTS; i++) {
             if (!srv->clients[i].in_use || !srv->clients[i].tls) continue;
             /* Enforce 10-second handshake/auth deadline to prevent Slowloris slot exhaustion. */
@@ -4271,6 +4276,7 @@ RosieServer *rosie_server_start(
     rosie_mutex_init(&srv->screen_mu);
     rosie_mutex_init(&srv->vdisplay_mu);
     rosie_vdisplay_mgr_init(&srv->vdisplay_mgr, srv->hooks.virtual_display);
+    rosie_mic_bridge_init(&srv->mic_bridge, srv->hooks.virtual_mic);
     SrvUdpTxRing_init(&srv->udp_tx_ring);
     SrvUdpRetxRing_init(&srv->udp_retx_ring);
     SrvInputRing_init(&srv->input_ring);
@@ -4647,6 +4653,7 @@ void rosie_server_stop(RosieServer *srv) {
         srv->desk_opus_enc = NULL;
     }
 #endif
+    rosie_mic_bridge_clear(&srv->mic_bridge);
     rosie_vdisplay_mgr_clear(&srv->vdisplay_mgr);
     rosie_mutex_destroy(&srv->vdisplay_mu);
     rosie_mutex_destroy(&srv->audio_enc_mu);

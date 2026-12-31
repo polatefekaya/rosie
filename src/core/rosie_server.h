@@ -17,6 +17,7 @@
 #include "rosie_chat.h"
 #include "rosie_config.h"
 #include "rosie_game_input.h"
+#include "rosie_mic_bridge.h"
 #include "rosie_pipeline.h"
 #include "rosie_screen_stream.h"
 #include "rosie_vdisplay.h"
@@ -156,6 +157,8 @@ typedef struct {
     /* Optional (v2.17): headless virtual display backend (creates high-res virtual output when
      * physical monitors are asleep/headless without waking them, and tears down cleanly on stop). */
     const RosieVirtualDisplayBackend *virtual_display;
+    /* Optional (v2.24): bidirectional audio virtual PC microphone backend (Linux PipeWire / Win32 WASAPI). */
+    const RosieVirtualMicBackend     *virtual_mic;
     void (*on_target_output_changed)(const char *output_name, void *userdata);
 
     /* Optional (v2.19): universal low-latency gaming input backend (raw HID key hold, relative

@@ -1332,4 +1332,39 @@ class RosieScreenStreamTest {
         assertEquals("192.168.42.10", msDec.usbIp)
         assertEquals(7, VwpProtocol.SCTRL_PAUSE)
     }
+
+    @Test
+    fun `Slice 5 PKT_MIC_AUDIO AEAD-UDP bidirectional audio wire parity`() {
+        assertEquals(16, RosieUdpCrypto.PKT_MIC_AUDIO)
+        assertEquals(1, dev.rosie.android.data.RosieMicSender.CODEC_OPUS)
+        assertEquals(2, dev.rosie.android.data.RosieMicSender.CODEC_PCM16)
+
+        val key = ByteArray(32) { (0x41 + it).toByte() }
+        val tx = RosieUdpCrypto.SessionCrypto(key)
+        val rx = RosieUdpCrypto.SessionCrypto(key)
+        val replay = RosieUdpCrypto.ReplayWindow()
+
+        // Pack 10 ms @ 48 kHz mono PCM16 (8B hdr + 960B audio = 968B, fits 1 UDP datagram!)
+        val plain = ByteArray(8 + 960)
+        val bb = ByteBuffer.wrap(plain).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(42)
+        bb.put(dev.rosie.android.data.RosieMicSender.CODEC_PCM16.toByte())
+        bb.put(0.toByte())
+        bb.putShort(48000.toShort())
+        for (i in 0 until 960) plain[8 + i] = (i and 0xFF).toByte()
+
+        val wire = ByteArray(RosieUdpCrypto.HDR_BYTES + plain.size + RosieUdpCrypto.TAG_BYTES)
+        val wlen = tx.sealInto(RosieUdpCrypto.DIR_C2S, RosieUdpCrypto.PKT_MIC_AUDIO, 0x52007777, 1L, plain, plain.size, wire)
+        assertTrue(wlen == wire.size)
+
+        val outPlain = ByteArray(RosieUdpCrypto.MAX_PAYLOAD)
+        val opened = rx.openInto(RosieUdpCrypto.DIR_C2S, 0x52007777, replay, wire, wlen, outPlain)!!
+        assertEquals(RosieUdpCrypto.PKT_MIC_AUDIO, opened.pktType)
+        assertEquals(968, opened.payloadLen)
+        val rbb = ByteBuffer.wrap(outPlain, 0, 8).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(42, rbb.int)
+        assertEquals(2, rbb.get().toInt() and 0xFF)
+        assertEquals(0, rbb.get().toInt() and 0xFF)
+        assertEquals(48000, rbb.short.toInt() and 0xFFFF)
+    }
 }

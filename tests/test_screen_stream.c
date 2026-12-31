@@ -12,6 +12,7 @@
 #include "core/rosie_installer_plan.h"
 #include "core/rosie_jpeg.h"
 #include "core/rosie_keymap.h"
+#include "core/rosie_mic_bridge.h"
 #include "core/rosie_net_usb.h"
 #include "core/rosie_pmtud.h"
 #include "core/rosie_screen_stream.h"
@@ -51,6 +52,9 @@
 
 #ifdef ROSIE_HAS_TURBOJPEG
 #include <turbojpeg.h>
+#endif
+#ifdef ROSIE_HAS_OPUS
+#include <opus/opus.h>
 #endif
 
 static int g_pass = 0;
@@ -2759,6 +2763,154 @@ static void test_slice4_usb_pmtud_warm_pause_torture(void) {
     vwp_buf_clear(&buf);
 }
 
+typedef struct {
+    int    open_calls;
+    int    close_calls;
+    int    write_calls;
+    int    last_rate;
+    int    last_ch;
+    bool   all_finite_bounded;
+    float  last_sample;
+    float  peak_abs;
+} MockVmicSpy;
+
+static bool spy_vmic_open(void *ctx, int rate, int ch, const char *label) {
+    MockVmicSpy *s = (MockVmicSpy *)ctx;
+    s->open_calls++;
+    s->last_rate = rate;
+    s->last_ch   = ch;
+    (void)label;
+    return true;
+}
+
+static bool spy_vmic_write(void *ctx, const float *samples, size_t n) {
+    MockVmicSpy *s = (MockVmicSpy *)ctx;
+    s->write_calls++;
+    for (size_t i = 0u; i < n; i++) {
+        float v = samples[i];
+        if (!isfinite(v) || v < -1.0001f || v > 1.0001f) s->all_finite_bounded = false;
+        float av = fabsf(v);
+        if (av > s->peak_abs) s->peak_abs = av;
+    }
+    if (n > 0u) s->last_sample = samples[n - 1u];
+    return true;
+}
+
+static void spy_vmic_close(void *ctx) {
+    MockVmicSpy *s = (MockVmicSpy *)ctx;
+    s->close_calls++;
+}
+
+static void test_slice5_bidirectional_mic_bridge_torture(void) {
+    MockVmicSpy spy = { .all_finite_bounded = true };
+    RosieVirtualMicBackend vbe = {
+        .name          = "mock-vmic-spy",
+        .open          = spy_vmic_open,
+        .write_pcm_f32 = spy_vmic_write,
+        .close         = spy_vmic_close,
+        .ctx           = &spy,
+    };
+    RosieMicBridge br;
+    rosie_mic_bridge_init(&br, &vbe);
+    /* Strictly lazy open: 0 backend handles opened while idle! */
+    ASSERT_EQ_INT(spy.open_calls, 0);
+
+    uint8_t pcm16_48k[ROSIE_VMIC_FRAME_SAMPLES * 2u];
+    for (size_t i = 0u; i < ROSIE_VMIC_FRAME_SAMPLES; i++) {
+        int16_t v = (int16_t)(16000.0 * sin(2.0 * 3.14159265 * (double)i / 48.0));
+        pcm16_48k[i * 2u + 0u] = (uint8_t)(v & 0xFF);
+        pcm16_48k[i * 2u + 1u] = (uint8_t)((v >> 8) & 0xFF);
+    }
+    uint8_t pcm16_16k[160u * 2u];
+    for (size_t i = 0u; i < 160u; i++) {
+        int16_t v = 12000;
+        pcm16_16k[i * 2u + 0u] = (uint8_t)(v & 0xFF);
+        pcm16_16k[i * 2u + 1u] = (uint8_t)((v >> 8) & 0xFF);
+    }
+
+    /* 1. Out-of-order (1, 3, 2), duplicate (2), late (1) + 16kHz upsampling */
+    uint8_t pkt[ROSIE_VMIC_WIRE_HDR_BYTES + ROSIE_VMIC_MAX_PAYLOAD];
+    size_t n1 = rosie_mic_packet_pack(1u, ROSIE_VMIC_CODEC_PCM16, 0u, 48000u, pcm16_48k, sizeof(pcm16_48k), pkt, sizeof(pkt));
+    ASSERT_EQ_INT((int)n1, (int)(ROSIE_VMIC_WIRE_HDR_BYTES + sizeof(pcm16_48k)));
+    ASSERT_TRUE(rosie_mic_bridge_on_packet(&br, pkt, n1, 1000000LL));
+    ASSERT_EQ_INT(spy.open_calls, 1);
+    ASSERT_EQ_INT(spy.last_rate, 48000);
+    ASSERT_EQ_INT(spy.last_ch, 1);
+
+    size_t n3 = rosie_mic_packet_pack(3u, ROSIE_VMIC_CODEC_PCM16, 0u, 16000u, pcm16_16k, sizeof(pcm16_16k), pkt, sizeof(pkt));
+    ASSERT_TRUE(rosie_mic_bridge_on_packet(&br, pkt, n3, 1010000LL));
+    size_t n2 = rosie_mic_packet_pack(2u, ROSIE_VMIC_CODEC_PCM16, 0u, 48000u, pcm16_48k, sizeof(pcm16_48k), pkt, sizeof(pkt));
+    ASSERT_TRUE(rosie_mic_bridge_on_packet(&br, pkt, n2, 1015000LL));
+    /* Duplicate seq 2 & late seq 1 MUST be rejected cleanly! */
+    ASSERT_TRUE(!rosie_mic_bridge_on_packet(&br, pkt, n2, 1016000LL));
+    ASSERT_TRUE(!rosie_mic_bridge_on_packet(&br, pkt, n1, 1017000LL));
+    ASSERT_TRUE(br.stats.packets_dup_or_late >= 2ULL);
+
+    /* 2. Burst drop (skip seq 4, 5) -> send seq 6, 7 -> triggers smooth PLC! */
+    size_t n6 = rosie_mic_packet_pack(6u, ROSIE_VMIC_CODEC_PCM16, 0u, 48000u, pcm16_48k, sizeof(pcm16_48k), pkt, sizeof(pkt));
+    ASSERT_TRUE(rosie_mic_bridge_on_packet(&br, pkt, n6, 1050000LL));
+    size_t n7 = rosie_mic_packet_pack(7u, ROSIE_VMIC_CODEC_PCM16, 0u, 48000u, pcm16_48k, sizeof(pcm16_48k), pkt, sizeof(pkt));
+    ASSERT_TRUE(rosie_mic_bridge_on_packet(&br, pkt, n7, 1060000LL));
+    ASSERT_TRUE(br.stats.frames_plc >= 2ULL);
+
+    /* 3. Smooth anti-click mute ramp -> muted frames converge cleanly to 0.0f */
+    for (uint32_t s = 8u; s <= 11u; s++) {
+        size_t nm = rosie_mic_packet_pack(s, ROSIE_VMIC_CODEC_PCM16, ROSIE_VMIC_FLAG_MUTED, 48000u, NULL, 0u, pkt, sizeof(pkt));
+        ASSERT_TRUE(rosie_mic_bridge_on_packet(&br, pkt, nm, 1070000LL + (int64_t)(s * 10000u)));
+    }
+    ASSERT_TRUE(fabsf(spy.last_sample) < 0.001f);
+
+    /* 4. Massive seq jump (client restarted mic -> seq 50000): resyncs WITHOUT PLC storm! */
+    uint64_t plc_before = br.stats.frames_plc;
+    size_t n50k = rosie_mic_packet_pack(50000u, ROSIE_VMIC_CODEC_PCM16, 0u, 48000u, pcm16_48k, sizeof(pcm16_48k), pkt, sizeof(pkt));
+    ASSERT_TRUE(rosie_mic_bridge_on_packet(&br, pkt, n50k, 1200000LL));
+    ASSERT_TRUE(br.stats.frames_plc - plc_before <= 8ULL);
+
+    /* 5. Real Opus encode -> wire pack -> bridge decode (when ROSIE_HAS_OPUS) */
+#ifdef ROSIE_HAS_OPUS
+    {
+        int oerr = 0;
+        OpusEncoder *enc = opus_encoder_create(48000, 1, OPUS_APPLICATION_VOIP, &oerr);
+        ASSERT_TRUE(oerr == OPUS_OK && enc != NULL);
+        float in_f[ROSIE_VMIC_FRAME_SAMPLES];
+        for (size_t i = 0u; i < ROSIE_VMIC_FRAME_SAMPLES; i++) {
+            in_f[i] = 0.4f * sinf(2.0f * 3.14159265f * (float)i / 48.0f);
+        }
+        uint8_t opay[256];
+        int olen = opus_encode_float(enc, in_f, (int)ROSIE_VMIC_FRAME_SAMPLES, opay, (opus_int32)sizeof(opay));
+        ASSERT_TRUE(olen > 0);
+        size_t nop = rosie_mic_packet_pack(50001u, ROSIE_VMIC_CODEC_OPUS, 0u, 48000u, opay, (size_t)olen, pkt, sizeof(pkt));
+        ASSERT_TRUE(rosie_mic_bridge_on_packet(&br, pkt, nop, 1210000LL));
+        opus_encoder_destroy(enc);
+    }
+#endif
+
+    /* 6. Hostile / corrupt fuzzing: every malformed packet MUST fail closed with zero UB! */
+    ASSERT_TRUE(!rosie_mic_bridge_on_packet(&br, NULL, 10u, 1220000LL));
+    ASSERT_TRUE(!rosie_mic_bridge_on_packet(&br, pkt, 0u, 1220000LL));
+    ASSERT_TRUE(!rosie_mic_bridge_on_packet(&br, pkt, 7u, 1220000LL));
+    uint8_t bad_hdr[12] = { 0, 0, 0, 0, ROSIE_VMIC_CODEC_PCM16, 0, 0x80, 0xBB, 1, 2, 3, 4 };
+    ASSERT_TRUE(!rosie_mic_bridge_on_packet(&br, bad_hdr, sizeof(bad_hdr), 1220000LL)); /* seq==0 */
+    bad_hdr[0] = 99; bad_hdr[4] = 99; /* unknown codec */
+    ASSERT_TRUE(!rosie_mic_bridge_on_packet(&br, bad_hdr, sizeof(bad_hdr), 1220000LL));
+    bad_hdr[4] = ROSIE_VMIC_CODEC_PCM16; bad_hdr[6] = 0; bad_hdr[7] = 0; /* rate==0 */
+    ASSERT_TRUE(!rosie_mic_bridge_on_packet(&br, bad_hdr, sizeof(bad_hdr), 1220000LL));
+    bad_hdr[6] = 0x80; bad_hdr[7] = 0xBB; /* odd-byte PCM16 (3 bytes) */
+    ASSERT_TRUE(!rosie_mic_bridge_on_packet(&br, bad_hdr, 11u, 1220000LL));
+    ASSERT_TRUE(br.stats.packets_corrupt >= 7ULL);
+
+    /* 7. Auto-close after 2 s idle silence (0.00% idle CPU!) */
+    rosie_mic_bridge_poll_idle(&br, 1210000LL + ROSIE_VMIC_IDLE_CLOSE_US - 1LL);
+    ASSERT_EQ_INT(spy.close_calls, 0);
+    rosie_mic_bridge_poll_idle(&br, 1210000LL + ROSIE_VMIC_IDLE_CLOSE_US);
+    ASSERT_EQ_INT(spy.close_calls, 1);
+    ASSERT_TRUE(!br.is_open);
+
+    ASSERT_TRUE(spy.all_finite_bounded);
+    ASSERT_TRUE(spy.write_calls > 0 && spy.peak_abs > 0.05f);
+    rosie_mic_bridge_clear(&br);
+}
+
 int main(void) {
     printf("=== Rosie Slice 4/5/6/7/8/9 Screen Codec, DMA-BUF Zero-Copy, Cauchy RS-FEC, HW-AEAD, VWP1.5 & TLS 1.3 Suite ===\n");
     test_universal_keymap();
@@ -2769,6 +2921,7 @@ int main(void) {
     test_installer_plan_and_pairing_torture();
     test_slice3_spsc_cursor_multislice_torture();
     test_slice4_usb_pmtud_warm_pause_torture();
+    test_slice5_bidirectional_mic_bridge_torture();
     test_jpeg_codec_and_downscaler();
     test_vwp13_wire_and_fuzz();
     test_vwp14_frames_and_negotiation();
