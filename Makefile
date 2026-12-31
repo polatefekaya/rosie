@@ -388,7 +388,7 @@ all: $(TARGET)
 
 SAT_SRCS := src/satellite/rosie_satellite.c \
             src/core/rosie_base.c src/core/rosie_pqc.c src/core/rosie_vwp.c \
-            src/core/rosie_pq_session.c src/core/rosie_glow.c
+            src/core/rosie_cursor_plane.c src/core/rosie_pq_session.c src/core/rosie_glow.c
 SAT_CFLAGS :=
 SAT_LIBS   :=
 ifeq ($(HAS_TLS),1)
