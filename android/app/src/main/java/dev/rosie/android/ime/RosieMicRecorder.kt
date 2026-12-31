@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
 import dev.rosie.android.net.RosieAudioEncoder
 import kotlin.math.abs
 import kotlin.math.log10
@@ -37,21 +38,39 @@ class RosieMicRecorder(
         )
         if (minBuf <= 0) return false
 
-        val recorder = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                RosieAudioEncoder.SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                max(minBuf, RosieAudioEncoder.FRAME_SAMPLES * 8),
-            )
-        } catch (_: Throwable) {
-            return false
+        val bufSize = max(minBuf, RosieAudioEncoder.FRAME_SAMPLES * 8)
+        // Prefer UNPROCESSED (API 24+) to preserve natural vocal timbre/formants for neural speaker ID
+        // without aggressive OEM voice DSP; fall back cleanly to VOICE_RECOGNITION then MIC.
+        val sources = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                add(MediaRecorder.AudioSource.UNPROCESSED)
+            }
+            add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+            add(MediaRecorder.AudioSource.MIC)
         }
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
-            return false
+        var recorder: AudioRecord? = null
+        for (src in sources) {
+            val candidate = try {
+                AudioRecord(
+                    src,
+                    RosieAudioEncoder.SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufSize,
+                )
+            } catch (_: Throwable) {
+                null
+            }
+            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                recorder = candidate
+                break
+            }
+            try {
+                candidate?.release()
+            } catch (_: Throwable) {
+            }
         }
+        if (recorder == null) return false
 
         adaptiveFloorDb = -52.0
         adaptivePeakDb = -16.0

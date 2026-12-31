@@ -766,6 +766,13 @@ bool rosie_spk_vault_load(RosieSpeakerVault *v, const char *path) {
                 else prof.created_ts = prof.updated_ts;
                 if (rosie_json_get_bool(slice, "anchor_locked", &anchored)) prof.anchor_locked = anchored;
                 else prof.anchor_locked = true; /* v1 backwards-compat: slot 0 is anchor */
+                int64_t amask64 = 0;
+                if (rosie_json_get_int(slice, "anchor_mask", &amask64) && amask64 > 0) {
+                    prof.anchor_mask = (uint32_t)amask64 & ((1u << ROSIE_SPK_MAX_PROTOS) - 1u);
+                    prof.anchor_locked = (prof.anchor_mask != 0u);
+                } else {
+                    prof.anchor_mask = prof.anchor_locked ? 1u : 0u;
+                }
 
                 /* v3 role & voice/language preferences (v1/v2 default: "You"/"owner" -> OWNER, else CONTACT) */
                 char role_str[32] = "";
@@ -898,11 +905,13 @@ bool rosie_spk_vault_save(const RosieSpeakerVault *v, const char *path) {
         rosie_json_append_escaped(&sb, pr->tts_voice);
         rosie_str_append(&sb, "\",\"agent_prompt\":\"");
         rosie_json_append_escaped(&sb, pr->agent_prompt);
+        uint32_t amask = pr->anchor_mask ? pr->anchor_mask : (pr->anchor_locked ? 1u : 0u);
         rosie_str_append_fmt(&sb,
-                             "\",\"dim\":%u,\"anchor_locked\":%s,\"total_samples\":%u,"
+                             "\",\"dim\":%u,\"anchor_locked\":%s,\"anchor_mask\":%u,\"total_samples\":%u,"
                              "\"created_ts\":%lld,\"updated_ts\":%lld,\"counts\":[",
                              pr->dim,
                              pr->anchor_locked ? "true" : "false",
+                             amask,
                              tot_s,
                              (long long)created,
                              (long long)pr->updated_ts);
@@ -989,6 +998,27 @@ const RosieSpeakerProfile *rosie_spk_vault_find_owner(const RosieSpeakerVault *v
     return rosie_spk_vault_find(v, "owner", backend_opt);
 }
 
+static inline uint32_t effective_anchor_mask(const RosieSpeakerProfile *pr) {
+    if (!pr || pr->n_protos == 0u) return 0u;
+    uint32_t valid = (pr->n_protos >= 32u) ? 0xFFFFFFFFu : ((1u << pr->n_protos) - 1u);
+    uint32_t m = pr->anchor_mask & valid;
+    if (m == 0u && pr->anchor_locked) m = 1u;
+    return m;
+}
+
+static float best_anchor_slot_sim(const RosieSpeakerProfile *pr, const float *emb, uint32_t dim) {
+    if (!pr || pr->n_protos == 0u || !emb || dim == 0u) return -2.0f;
+    uint32_t amask = effective_anchor_mask(pr);
+    if (amask == 0u) amask = 1u;
+    float best = -2.0f;
+    for (uint32_t k = 0u; k < pr->n_protos; k++) {
+        if ((amask & (1u << k)) == 0u) continue;
+        float s = rosie_spk_cosine(pr->protos[k], emb, dim);
+        if (s > best) best = s;
+    }
+    return best;
+}
+
 static bool vault_adapt_impl(RosieSpeakerVault *v,
                              const char        *name,
                              const char        *backend,
@@ -1029,6 +1059,7 @@ static bool vault_adapt_impl(RosieSpeakerVault *v,
         target->counts[0]     = 1u;
         target->n_protos      = 1u;
         target->anchor_locked = true;
+        target->anchor_mask   = 1u;
         target->total_samples = 1u;
         target->created_ts    = now_ts;
         target->updated_ts    = now_ts;
@@ -1043,17 +1074,19 @@ static bool vault_adapt_impl(RosieSpeakerVault *v,
         target->counts[0]     = 1u;
         target->n_protos      = 1u;
         target->anchor_locked = true;
+        target->anchor_mask   = 1u;
         target->total_samples++;
         if (target->created_ts == 0) target->created_ts = now_ts;
         target->updated_ts    = now_ts;
         return true;
     }
 
-    /* Anchor Drift Guard: unsupervised updates MUST corroborate immutable slot 0 anchor
-     * AND achieve strong similarity against the existing prototype bank! */
-    float anchor_s = rosie_spk_cosine(target->protos[0], unit, dim);
+    /* Multi-Anchor Drift Guard: unsupervised updates MUST corroborate at least one confirmed
+     * device anchor slot AND achieve strong similarity against the existing prototype bank! */
+    uint32_t amask = effective_anchor_mask(target);
+    float anchor_s = best_anchor_slot_sim(target, unit, dim);
     int best_p = 0;
-    float best_s = anchor_s;
+    float best_s = rosie_spk_cosine(target->protos[0], unit, dim);
     for (uint32_t k = 1u; k < target->n_protos; k++) {
         float s = rosie_spk_cosine(target->protos[k], unit, dim);
         if (s > best_s) { best_s = s; best_p = (int)k; }
@@ -1065,7 +1098,7 @@ static bool vault_adapt_impl(RosieSpeakerVault *v,
         backend_thresholds(backend, NULL, &high_t, NULL, NULL);
         float adapt_floor = high_t - 0.04f; /* e.g. 0.62 for ONNX, 0.81 for dsp32 */
         if (target->anchor_locked && anchor_s < a_floor) {
-            return false; /* Mathematically rejects drift away from confirmed anchor */
+            return false; /* Mathematically rejects drift away from confirmed anchors */
         }
         if (best_s < adapt_floor) {
             return false;
@@ -1075,18 +1108,13 @@ static bool vault_adapt_impl(RosieSpeakerVault *v,
     target->updated_ts = now_ts;
     target->total_samples++;
 
-    /* Near-duplicate hit: refine matching non-anchor slot via capped EMA; protect slot 0 anchor! */
-    if (best_p == 0 && best_s >= 0.90f) {
-        if (user_confirmed && best_s >= 0.94f && !target->anchor_locked) {
-            for (uint32_t d = 0u; d < dim; d++) {
-                target->protos[0][d] = target->protos[0][d] * 0.92f + unit[d] * 0.08f;
-            }
-            (void)l2_normalize(target->protos[0], dim);
+    /* Near-duplicate hit: protect anchor slots from drift; promote slot to anchor on explicit_enroll! */
+    bool best_is_anchor = ((amask & (1u << (uint32_t)best_p)) != 0u);
+    if (best_s >= 0.90f) {
+        if (best_is_anchor) {
+            target->counts[best_p]++;
+            return true;
         }
-        target->counts[0]++;
-        return true;
-    }
-    if (best_p > 0 && best_s >= 0.90f) {
         uint32_t cnt = target->counts[best_p];
         float w = (cnt < 10u) ? (1.0f / (float)(cnt + 1u)) : 0.08f;
         for (uint32_t d = 0u; d < dim; d++) {
@@ -1094,31 +1122,53 @@ static bool vault_adapt_impl(RosieSpeakerVault *v,
         }
         (void)l2_normalize(target->protos[best_p], dim);
         target->counts[best_p]++;
+        if (explicit_enroll) {
+            target->anchor_mask = amask | (1u << (uint32_t)best_p);
+            target->anchor_locked = true;
+        }
         return true;
     }
 
-    /* Genuinely diverse condition: populate next free exemplar slot (up to 8)! */
+    /* Genuinely diverse acoustic condition (e.g. tablet MEMS mic vs desktop mic): populate next free slot! */
     if (target->n_protos < ROSIE_SPK_MAX_PROTOS) {
         uint32_t slot = target->n_protos++;
         memcpy(target->protos[slot], unit, dim * sizeof(float));
         target->counts[slot] = 1u;
+        if (explicit_enroll) {
+            target->anchor_mask = amask | (1u << slot);
+            target->anchor_locked = true;
+        } else {
+            target->anchor_mask = amask;
+        }
         return true;
     }
 
     /* Diversity-Preserving Redundancy Merge when all 8 slots are full:
-     * NEVER touch slot 0 (anchor)! Merge the two most similar non-anchor slots (1..7)
-     * into the stronger one, freeing a slot for the new diverse condition! */
+     * NEVER evict confirmed device anchor slots unless every slot is already an anchor and
+     * the user is explicitly enrolling a new device! */
     uint32_t mp = 1u, mq = 2u;
     float max_pair = -2.0f;
+    bool found_pair = false;
     for (uint32_t p = 1u; p < target->n_protos; p++) {
+        if ((amask & (1u << p)) != 0u) continue;
         for (uint32_t q = p + 1u; q < target->n_protos; q++) {
+            if ((amask & (1u << q)) != 0u) continue;
             float ps = rosie_spk_cosine(target->protos[p], target->protos[q], dim);
-            if (ps > max_pair) {
-                max_pair = ps;
-                mp = p;
-                mq = q;
+            if (ps > max_pair) { max_pair = ps; mp = p; mq = q; found_pair = true; }
+        }
+    }
+    if (!found_pair && explicit_enroll) {
+        /* Fallback when >=7 slots are anchors: merge the two most similar non-slot-0 slots. */
+        for (uint32_t p = 1u; p < target->n_protos; p++) {
+            for (uint32_t q = p + 1u; q < target->n_protos; q++) {
+                float ps = rosie_spk_cosine(target->protos[p], target->protos[q], dim);
+                if (ps > max_pair) { max_pair = ps; mp = p; mq = q; found_pair = true; }
             }
         }
+    }
+    if (!found_pair) {
+        /* All slots are locked anchors and this is passive adaptation: do not evict any anchor! */
+        return false;
     }
     uint32_t keep = (target->counts[mp] >= target->counts[mq]) ? mp : mq;
     uint32_t drop = (keep == mp) ? mq : mp;
@@ -1135,6 +1185,12 @@ static bool vault_adapt_impl(RosieSpeakerVault *v,
 
     memcpy(target->protos[drop], unit, dim * sizeof(float));
     target->counts[drop] = 1u;
+    if (explicit_enroll) {
+        target->anchor_mask = amask | (1u << drop);
+        target->anchor_locked = true;
+    } else {
+        target->anchor_mask = amask & ~(1u << drop);
+    }
     return true;
 }
 
@@ -1321,32 +1377,33 @@ bool rosie_spk_vault_set_agent_prompt(RosieSpeakerVault *v,
 
 static float profile_anchor_sim(const RosieSpeakerProfile *pr, const float *emb, uint32_t dim) {
     if (!pr || pr->n_protos == 0u || !emb || dim == 0u || dim > ROSIE_SPK_MAX_DIM) return -2.0f;
-    float s0 = rosie_spk_cosine(pr->protos[0], emb, dim);
-    if (pr->n_protos <= 1u) return s0;
-    /* Weighted centroid of all anchor-verified prototypes: every slot 1..N was already
-     * anchor-gated on admission, so a single noisy 1-sample slot-0 recording never vetoes
-     * a genuine match against the owner's multi-sample cluster! */
+    /* Best similarity across ALL user-enrolled device anchor slots (e.g. PC studio mic, tablet MEMS mic,
+     * Bluetooth headset) — never lets a PC mic anchor veto a confirmed tablet mic anchor! */
+    float best_a = best_anchor_slot_sim(pr, emb, dim);
+    if (pr->n_protos <= 1u) return best_a;
     float cent[ROSIE_SPK_MAX_DIM];
     memset(cent, 0, dim * sizeof(float));
     for (uint32_t k = 0u; k < pr->n_protos; k++) {
         float w = (float)(pr->counts[k] ? pr->counts[k] : 1u);
         for (uint32_t d = 0u; d < dim; d++) cent[d] += pr->protos[k][d] * w;
     }
-    if (!l2_normalize(cent, dim)) return s0;
+    if (!l2_normalize(cent, dim)) return best_a;
     float sc = rosie_spk_cosine(cent, emb, dim);
-    return (sc > s0) ? sc : s0;
+    return (sc > best_a) ? sc : best_a;
 }
 
 static float profile_best_sim(const RosieSpeakerProfile *pr, const float *emb, uint32_t dim) {
     if (!pr || pr->n_protos == 0u) return -2.0f;
-    float anchor_s = rosie_spk_cosine(pr->protos[0], emb, dim);
-    float best1 = anchor_s, best2 = -2.0f;
-    for (uint32_t k = 1u; k < pr->n_protos; k++) {
+    float anchor_s = best_anchor_slot_sim(pr, emb, dim);
+    float best1 = -2.0f, best2 = -2.0f;
+    for (uint32_t k = 0u; k < pr->n_protos; k++) {
         float s = rosie_spk_cosine(pr->protos[k], emb, dim);
         if (s > best1) { best2 = best1; best1 = s; }
         else if (s > best2) { best2 = s; }
     }
-    /* Top-2 + anchor-corroborated score: rewards diverse learned slots while preventing drift! */
+    /* When a confirmed multi-mic anchor matches directly, reward it cleanly without diluting
+     * across acoustically unrelated device slots! */
+    if (anchor_s >= best1 - 0.015f) return best1;
     if (best2 > -1.0f) return best1 * 0.80f + best2 * 0.12f + anchor_s * 0.08f;
     return best1;
 }
@@ -2245,39 +2302,63 @@ size_t rosie_spk_detect_turn_splits(RosieSpeakerEncoder *enc,
     return out_n;
 }
 
+static bool spk_extract_voiced_pcm(const float *pcm,
+                                   size_t       n,
+                                   float      **voiced_out,
+                                   size_t      *voiced_n_out,
+                                   size_t      *active_samples_out);
+
 size_t rosie_spk_enroll_pcm(RosieSpeakerEncoder *enc,
                             RosieSpeakerVault   *vault,
                             const char          *name,
                             const float         *pcm,
                             size_t               n) {
     if (!vault || !name || !*name || !pcm || n < 16000u) return 0u;
+
+    /* Strip leading/trailing tap pauses & long silences before slicing exemplar windows so
+     * 5-second companion mic enrollment clips always yield high-SNR acoustic anchors! */
+    float *voiced_buf = NULL;
+    size_t voiced_n   = 0u;
+    size_t active_n   = n;
+    const float *src_pcm = pcm;
+    size_t       src_n   = n;
+    if (spk_extract_voiced_pcm(pcm, n, &voiced_buf, &voiced_n, &active_n) &&
+        voiced_buf != NULL && voiced_n >= 16000u) {
+        src_pcm = voiced_buf;
+        src_n   = voiced_n;
+    } else {
+        free(voiced_buf);
+        voiced_buf = NULL;
+    }
+
     const char *be = rosie_spk_encoder_backend_name(enc);
     const size_t seg_n = 40000u; /* 2.5 s exemplar slices */
     size_t enrolled = 0u;
 
-    if (n <= seg_n + 8000u) {
+    if (src_n <= seg_n + 8000u) {
         float emb[ROSIE_SPK_MAX_DIM];
         uint32_t dim = 0u;
         float q = 0.0f;
         bool ov = false;
-        if (rosie_spk_encoder_extract(enc, pcm, n, emb, &dim, &q, &ov) && !ov && q >= 0.30f) {
+        if (rosie_spk_encoder_extract(enc, src_pcm, src_n, emb, &dim, &q, &ov) && !ov && q >= 0.30f) {
             if (rosie_spk_vault_enroll(vault, name, be, emb, dim)) enrolled++;
         }
+        free(voiced_buf);
         return enrolled;
     }
 
     /* Extract clean 2.5 s windows first, compute their quality-weighted centroid as the
-     * rock-solid slot-0 anchor (avoids noisy/half-silent leading windows weakening the anchor!),
-     * then enroll individual diverse windows into slots 1..k for acoustic invariance. */
+     * rock-solid anchor (avoids noisy/half-silent leading windows weakening the anchor!),
+     * then enroll individual diverse windows for acoustic invariance. */
     float    w_embs[ROSIE_SPK_MAX_PROTOS][ROSIE_SPK_MAX_DIM];
     float    w_qs[ROSIE_SPK_MAX_PROTOS];
     uint32_t dim = 0u;
     size_t   nw = 0u;
-    for (size_t off = 0u; off + seg_n <= n && nw < ROSIE_SPK_MAX_PROTOS; off += seg_n) {
+    for (size_t off = 0u; off + seg_n <= src_n && nw < ROSIE_SPK_MAX_PROTOS; off += seg_n) {
         uint32_t wd = 0u;
         float q = 0.0f;
         bool ov = false;
-        if (rosie_spk_encoder_extract(enc, pcm + off, seg_n, w_embs[nw], &wd, &q, &ov) &&
+        if (rosie_spk_encoder_extract(enc, src_pcm + off, seg_n, w_embs[nw], &wd, &q, &ov) &&
             wd > 0u && !ov && q >= 0.35f) {
             if (dim == 0u) dim = wd;
             if (wd == dim) {
@@ -2286,7 +2367,10 @@ size_t rosie_spk_enroll_pcm(RosieSpeakerEncoder *enc,
             }
         }
     }
-    if (nw == 0u || dim == 0u) return 0u;
+    if (nw == 0u || dim == 0u) {
+        free(voiced_buf);
+        return 0u;
+    }
 
     if (nw >= 2u) {
         double acc[ROSIE_SPK_MAX_DIM] = {0};
@@ -2306,6 +2390,7 @@ size_t rosie_spk_enroll_pcm(RosieSpeakerEncoder *enc,
     for (size_t k = 0u; k < nw; k++) {
         if (rosie_spk_vault_enroll(vault, name, be, w_embs[k], dim)) enrolled++;
     }
+    free(voiced_buf);
     return enrolled;
 }
 
@@ -2456,7 +2541,9 @@ float rosie_spk_antispoof_heuristic(const float *pcm, size_t n, void *userdata) 
         if (exact_matches >= 1u) score += 0.75f;
     }
 
-    /* 4. Broadband spectral flatness check (white/pink noise or heavy metallic vocoder artifacts) */
+    /* 4. Broadband spectral flatness check over the core speech band (125 Hz .. 3800 Hz, bins 4..122).
+     * Evaluating core speech bins avoids false rejects on Opus-VOIP / tablet MEMS mics whose upper
+     * 4-8 kHz spectrum is band-limited while still catching white/pink noise & metallic vocoder spoofs! */
     float re[SPK_FFT_N], im[SPK_FFT_N];
     double sfm_sum = 0.0;
     int sfm_cnt = 0;
@@ -2474,7 +2561,7 @@ float rosie_spk_antispoof_heuristic(const float *pcm, size_t n, void *userdata) 
         fft_radix2(re, im, SPK_FFT_N);
         double log_sum = 0.0, arith_sum = 0.0;
         int bins = 0;
-        for (size_t k = 4u; k < SPK_FFT_N / 2u; k++) {
+        for (size_t k = 4u; k <= 122u; k++) {
             double p = (double)re[k] * (double)re[k] + (double)im[k] * (double)im[k] + 1e-12;
             log_sum += log(p);
             arith_sum += p;

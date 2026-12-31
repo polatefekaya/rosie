@@ -80,6 +80,30 @@ typedef struct {
     /* Optional: deliver remote "Desktop Mic" dictation straight into the desktop's active window! */
     void (*deliver_to_desktop)(const char *text, bool auto_submit, void *userdata);
 
+    /* Optional: biometric speaker identification on incoming remote voice PCM before it is freed.
+     * Runs synchronously in JOB_FINAL prior to sending VWP_MSG_FINAL so any immediate follow-up
+     * VWP_CHAT_OP_TURN sees the verified speaker without races. */
+    void (*on_remote_voice_audio)(
+        const float *pcm_16k,
+        size_t       n_samples,
+        bool         is_owner_conn,
+        bool         device_trusted_owner,
+        bool         is_chat_session,
+        const char  *device_name,
+        void        *userdata
+    );
+
+    /* Optional: enroll a companion device's mic into a voice profile (`app_profile="@enroll:<name>"`).
+     * Strictly gated on `cli->is_owner && !cli->is_satellite`. Returns enrolled prototype count. */
+    size_t (*enroll_speaker_pcm)(
+        const char  *profile_name,
+        const float *pcm_16k,
+        size_t       n_samples,
+        char        *detail_out,
+        size_t       detail_cap,
+        void        *userdata
+    );
+
     /* Optional (Milestone 16): remote GPU LLM/Vision offloading (`VWP_MSG_LLM_REQ`). */
     bool (*llm_generate)(
         const char    *sys_prompt,
@@ -246,6 +270,9 @@ void rosie_server_push_desktop_audio_ex(RosieServer *srv, const float *interleav
 
 /* Broadcast live host chat snapshot to all authenticated remote clients (Milestone 16.5). */
 void rosie_server_broadcast_chat_snap(RosieServer *srv, const VwpChatSnapMsg *snap);
+
+/* Broadcast live verified speaker & privacy halo context to all authenticated remote clients. */
+void rosie_server_broadcast_speaker_ctx(RosieServer *srv, const VwpSpeakerCtxMsg *ctx);
 
 /* Snapshot live server status (thread-safe, lock-minimal). */
 void rosie_server_get_status(const RosieServer *srv, RosieServerStatus *out);

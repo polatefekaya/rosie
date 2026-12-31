@@ -430,6 +430,9 @@ typedef struct ServerJob {
     bool               is_edit;
     bool               desktop_mic;
     bool               incognito;
+    bool               is_owner;
+    bool               is_satellite;
+    char               device_name[64];
     char               lang[16];
     char               voice[64];
     char               app_profile[32];
@@ -1487,6 +1490,60 @@ static void execute_job(RosieServer *srv, ServerJob *j) {
         return;
     }
 
+    /* Remote companion mic voice enrollment (`app_profile = "@enroll:<profileName>"`).
+     * Strictly owner-authenticated and non-satellite; bypasses ASR/cleanup/history completely! */
+    if (strncmp(j->app_profile, "@enroll:", 8u) == 0) {
+        char detail[192] = "";
+        size_t n_enr = 0u;
+        if (!j->is_owner || j->is_satellite) {
+            rosie_strlcpy(detail, "ERR:Owner connection required for voice enrollment", sizeof(detail));
+        } else if (!srv->hooks.enroll_speaker_pcm) {
+            rosie_strlcpy(detail, "ERR:Voice enrollment not available on host", sizeof(detail));
+        } else if (!j->pcm || j->pcm_len < 16000u) {
+            rosie_strlcpy(detail, "ERR:Recording too short; speak for 3 to 5 seconds", sizeof(detail));
+        } else {
+            const char *target_name = j->app_profile + 8;
+            if (!*target_name) target_name = "You";
+            n_enr = srv->hooks.enroll_speaker_pcm(target_name, j->pcm, j->pcm_len,
+                                                  detail, sizeof(detail), srv->hooks.userdata);
+            if (!detail[0]) {
+                if (n_enr > 0u) {
+                    snprintf(detail, sizeof(detail), "OK:%zu", n_enr);
+                } else {
+                    rosie_strlcpy(detail, "ERR:Could not extract clear voice sample; speak closer to mic",
+                                  sizeof(detail));
+                }
+            }
+        }
+        VwpFinalMsg fm;
+        memset(&fm, 0, sizeof(fm));
+        fm.action     = (n_enr > 0u) ? (uint8_t)ROSIE_PIPE_DELIVER : (uint8_t)ROSIE_PIPE_EMPTY;
+        fm.final_text = detail;
+        fm.paste_text = detail;
+        if (vwp_encode_final(&frame, j->session_seq, &fm)) {
+            client_send_vwp(srv, j->conn_id, &frame);
+        }
+        if (vwp_encode_stage(&frame, j->session_seq, VWP_STAGE_DONE, 0, "")) {
+            client_send_vwp(srv, j->conn_id, &frame);
+        }
+        free(j->committed_prefix);
+        j->committed_prefix = NULL;
+        vwp_buf_clear(&frame);
+        rosie_config_clear(&cfg);
+        return;
+    }
+
+    /* Strip optional "@trusted" suffix from app_profile (honored ONLY for owner non-satellite links). */
+    char clean_profile[32] = "";
+    bool device_trusted_owner = false;
+    rosie_strlcpy(clean_profile, j->app_profile, sizeof(clean_profile));
+    char *tsuf = strstr(clean_profile, "@trusted");
+    if (tsuf) {
+        *tsuf = '\0';
+        if (j->is_owner && !j->is_satellite) device_trusted_owner = true;
+    }
+    const char *eff_profile = clean_profile[0] ? clean_profile : "prose";
+
     /* Harvest any completed background-chunked prefix & committed_samples from this session */
     size_t committed_off = 0;
     char *bg_prefix = j->committed_prefix;
@@ -1531,11 +1588,23 @@ static void execute_job(RosieServer *srv, ServerJob *j) {
         prev_ctx = j->cursor_context;
     }
 
+    /* Run biometric speaker ID on full remote session audio BEFORE sending VWP_MSG_FINAL so
+     * any follow-up VWP_CHAT_OP_TURN immediately inherits the verified speaker identity! */
+    if (!j->incognito && j->pcm && j->pcm_len >= 16000u && srv->hooks.on_remote_voice_audio) {
+        bool is_chat_sess = (strcmp(eff_profile, "chat") == 0);
+        srv->hooks.on_remote_voice_audio(j->pcm, j->pcm_len,
+                                         j->is_owner && !j->is_satellite,
+                                         device_trusted_owner,
+                                         is_chat_sess,
+                                         j->device_name,
+                                         srv->hooks.userdata);
+    }
+
     if (tail_pcm && tail_len > 0 && !atomic_load(cancel_ptr)) {
         pcm_chunk_rms_peak(tail_pcm, tail_len, &final_rms, &final_pk);
         if (rosie_pipeline_has_speech(tail_pcm, tail_len, 16000, &cfg)) {
             raw = run_transcribe(
-                srv, &cfg, tail_pcm, tail_len, j->lang, j->app_profile, prev_ctx, j->is_edit,
+                srv, &cfg, tail_pcm, tail_len, j->lang, eff_profile, prev_ctx, j->is_edit,
                 512, cancel_ptr, on_pipeline_delta, &dctx
             );
         }
@@ -1559,7 +1628,7 @@ static void execute_job(RosieServer *srv, ServerJob *j) {
         if (vwp_encode_stage(&frame, j->session_seq, VWP_STAGE_POLISHING, 0, "Polishing")) {
             client_send_vwp(srv, j->conn_id, &frame);
         }
-        char *tp = rosie_pipeline_polish_chunk(&cfg, raw, j->app_profile, llm, on_pipeline_delta, &dctx, &tail_send);
+        char *tp = rosie_pipeline_polish_chunk(&cfg, raw, eff_profile, llm, on_pipeline_delta, &dctx, &tail_send);
         free(raw);
         raw = tp;
     }
@@ -1586,7 +1655,7 @@ static void execute_job(RosieServer *srv, ServerJob *j) {
         .raw_transcript   = combined_raw,
         .pause_buffer     = j->pause_buffer,
         .edit_selection   = j->is_edit ? j->edit_selection : NULL,
-        .app_profile      = j->app_profile,
+        .app_profile      = eff_profile,
         .active_lang      = j->lang,
         .is_paused        = j->is_paused,
         .submit_armed     = j->submit_armed || tail_send,
@@ -2494,6 +2563,9 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                     fj->is_edit          = cli->sess.is_edit;
                     fj->desktop_mic      = cli->sess.desktop_mic;
                     fj->incognito        = cli->sess.incognito;
+                    fj->is_owner         = cli->is_owner;
+                    fj->is_satellite     = cli->is_satellite;
+                    rosie_strlcpy(fj->device_name, cli->device_name, sizeof(fj->device_name));
                     fj->cancel_tok       = cancel_tok_ref(cli->sess.cancel_tok);
                     rosie_strlcpy(fj->lang, cli->sess.lang, sizeof(fj->lang));
                     rosie_strlcpy(fj->app_profile, cli->sess.app_profile, sizeof(fj->app_profile));
@@ -4399,6 +4471,29 @@ void rosie_server_broadcast_agent_snap(RosieServer *srv, const VwpAgentSnapMsg *
     VwpBuf frame;
     vwp_buf_init(&frame, 512);
     if (!vwp_encode_agent_snap(&frame, 0u, snap)) {
+        vwp_buf_clear(&frame);
+        return;
+    }
+    uint64_t ids[ROSIE_SERVER_MAX_CLIENTS];
+    int n_ids = 0;
+    rosie_mutex_lock(&srv->mu);
+    for (int i = 0; i < ROSIE_SERVER_MAX_CLIENTS; i++) {
+        if (srv->clients[i].in_use && srv->clients[i].state == CLI_STATE_READY) {
+            ids[n_ids++] = srv->clients[i].conn_id;
+        }
+    }
+    rosie_mutex_unlock(&srv->mu);
+    for (int i = 0; i < n_ids; i++) {
+        (void)client_send_vwp(srv, ids[i], &frame);
+    }
+    vwp_buf_clear(&frame);
+}
+
+void rosie_server_broadcast_speaker_ctx(RosieServer *srv, const VwpSpeakerCtxMsg *ctx) {
+    if (!srv || !ctx) return;
+    VwpBuf frame;
+    vwp_buf_init(&frame, 192);
+    if (!vwp_encode_speaker_ctx(&frame, 0u, ctx)) {
         vwp_buf_clear(&frame);
         return;
     }

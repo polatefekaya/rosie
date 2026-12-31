@@ -16016,6 +16016,195 @@ static bool test_core_m85_long_meeting_utf8_sort_orphans_and_live_hub(void) {
     return true;
 }
 
+static bool m86_mock_llm_chat(void *ctx, const char *sys, const char *usr, char *out, size_t out_cap) {
+    (void)ctx; (void)sys; (void)usr;
+    rosie_strlcpy(out, "{\"say\":\"Verified cleanly.\",\"intent\":\"chat\"}", out_cap);
+    return true;
+}
+
+static bool test_core_m86_multi_mic_anchors_and_remote_voice_id(void) {
+    /* 1. Multi-mic anchor enrollment: PC mic (slot 0) + orthogonal tablet mic (slot 1). */
+    const uint32_t D = 32u;
+    float emb_pc[32] = {0}, emb_tab[32] = {0}, emb_imp[32] = {0};
+    for (uint32_t i = 0u; i < 8u; i++)  emb_pc[i]       = 1.0f / sqrtf(8.0f);
+    for (uint32_t i = 8u; i < 16u; i++) emb_tab[i]      = 1.0f / sqrtf(8.0f);
+    for (uint32_t i = 16u; i < 24u; i++) emb_imp[i]     = 1.0f / sqrtf(8.0f);
+
+    RosieSpeakerVault v;
+    rosie_spk_vault_init(&v);
+    ASSERT_TRUE(rosie_spk_vault_enroll(&v, "Polat", "campplus", emb_pc, D));
+    ASSERT_TRUE(rosie_spk_vault_enroll(&v, "Polat", "campplus", emb_tab, D));
+    const RosieSpeakerProfile *p = rosie_spk_vault_find(&v, "Polat", NULL);
+    ASSERT_TRUE(p != NULL);
+    ASSERT_EQ_INT((int)p->n_protos, 2);
+    ASSERT_EQ_INT((int)(p->anchor_mask & 0x3u), 0x3);
+
+    /* Both PC mic AND orthogonal tablet mic MUST verify at HIGH! */
+    char hit[64] = "";
+    float sim = 0.0f, margin = 0.0f;
+    RosieSpkMatchTier t_pc = rosie_spk_vault_match_ex(&v, "campplus", emb_pc, D,
+                                                      hit, sizeof(hit), &sim, &margin);
+    ASSERT_EQ_INT((int)t_pc, (int)ROSIE_SPK_MATCH_HIGH);
+    ASSERT_STR_EQ(hit, "Polat");
+    ASSERT_TRUE(sim >= 0.99f);
+
+    RosieSpkMatchTier t_tab = rosie_spk_vault_match_ex(&v, "campplus", emb_tab, D,
+                                                       hit, sizeof(hit), &sim, &margin);
+    ASSERT_EQ_INT((int)t_tab, (int)ROSIE_SPK_MATCH_HIGH);
+    ASSERT_STR_EQ(hit, "Polat");
+    ASSERT_TRUE(sim >= 0.99f);
+
+    /* Imposter orthogonal to BOTH anchors MUST fail strictly! */
+    RosieSpkMatchTier t_imp = rosie_spk_vault_match_ex(&v, "campplus", emb_imp, D,
+                                                       hit, sizeof(hit), &sim, &margin);
+    ASSERT_EQ_INT((int)t_imp, (int)ROSIE_SPK_MATCH_NONE);
+
+    /* 2. Frog-boiling passive adaptation attack + 8-slot anchor preservation! */
+    float drift[32] = {0};
+    for (uint32_t i = 0u; i < D; i++) drift[i] = emb_tab[i] * 0.40f + emb_imp[i] * 0.9165f;
+    ASSERT_TRUE(!rosie_spk_vault_adapt(&v, "Polat", "campplus", drift, D, false));
+    /* Fill remaining 6 passive slots near tablet mic and verify neither anchor 0 nor 1 is evicted! */
+    for (int k = 0; k < 10; k++) {
+        float near_tab[32] = {0};
+        for (uint32_t i = 0u; i < D; i++) near_tab[i] = emb_tab[i] * 0.88f;
+        near_tab[24u + (uint32_t)(k % 8)] = 0.475f;
+        float nrm = 0.0f;
+        for (uint32_t i = 0u; i < D; i++) nrm += near_tab[i] * near_tab[i];
+        nrm = sqrtf(nrm);
+        for (uint32_t i = 0u; i < D; i++) near_tab[i] /= nrm;
+        (void)rosie_spk_vault_adapt(&v, "Polat", "campplus", near_tab, D, false);
+    }
+    p = rosie_spk_vault_find(&v, "Polat", NULL);
+    ASSERT_TRUE(p != NULL);
+    ASSERT_TRUE((p->anchor_mask & 0x3u) == 0x3u);
+    /* PC mic MUST still verify at HIGH after 10 tablet passive updates! */
+    ASSERT_EQ_INT((int)rosie_spk_vault_match_ex(&v, "campplus", emb_pc, D,
+                                                hit, sizeof(hit), &sim, &margin),
+                  (int)ROSIE_SPK_MATCH_HIGH);
+
+    /* 3. JSON persistence round-trip preserves anchor_mask cleanly */
+    const char *base_tmp = getenv("TEMP");
+    if (!base_tmp || !*base_tmp) base_tmp = getenv("TMP");
+    if (!base_tmp || !*base_tmp) base_tmp = "/tmp";
+    unsigned long long uid = (unsigned long long)rosie_time_monotonic_us();
+    char vpath[320];
+    snprintf(vpath, sizeof(vpath), "%s/rosie_m86_spk_%llu.json", base_tmp, uid);
+    ASSERT_TRUE(rosie_spk_vault_save(&v, vpath));
+    RosieSpeakerVault v2;
+    rosie_spk_vault_init(&v2);
+    ASSERT_TRUE(rosie_spk_vault_load(&v2, vpath));
+    const RosieSpeakerProfile *p2 = rosie_spk_vault_find(&v2, "Polat", NULL);
+    ASSERT_TRUE(p2 != NULL);
+    ASSERT_TRUE((p2->anchor_mask & 0x3u) == 0x3u);
+    ASSERT_EQ_INT((int)rosie_spk_vault_match_ex(&v2, "campplus", emb_tab, D,
+                                                hit, sizeof(hit), &sim, &margin),
+                  (int)ROSIE_SPK_MATCH_HIGH);
+    remove(vpath);
+    rosie_spk_vault_clear(&v2);
+    rosie_spk_vault_clear(&v);
+
+    /* 4. Bandlimited Opus/MEMS speech vs white-noise anti-spoof calibration */
+    const size_t N_SP = 32000u; /* 2.0 s @ 16 kHz */
+    float *band_speech = (float *)calloc(N_SP, sizeof(float));
+    float *white_noise = (float *)calloc(N_SP, sizeof(float));
+    ASSERT_TRUE(band_speech != NULL && white_noise != NULL);
+    uint32_t rng = 0x12345678u;
+    for (size_t i = 0u; i < N_SP; i++) {
+        float t = (float)i / 16000.0f;
+        /* Voiced speech harmonics strictly in 160..2400 Hz (0 energy above 4 kHz like Opus/MEMS) */
+        float env = 0.55f + 0.45f * sinf(2.0f * 3.14159265f * 3.5f * t);
+        band_speech[i] = env * (0.28f * sinf(2.0f * 3.14159265f * 165.0f * t) +
+                                0.20f * sinf(2.0f * 3.14159265f * 330.0f * t) +
+                                0.14f * sinf(2.0f * 3.14159265f * 660.0f * t) +
+                                0.08f * sinf(2.0f * 3.14159265f * 1320.0f * t));
+        rng = rng * 1664525u + 1013904223u;
+        white_noise[i] = (((float)(rng >> 8) / 16777216.0f) * 2.0f - 1.0f) * 0.25f;
+    }
+    /* Exact digital replay loop (200 ms repeated 4x) MUST trip hard anti-spoof (>= 0.72)! */
+    float *replay_loop = (float *)calloc(N_SP, sizeof(float));
+    ASSERT_TRUE(replay_loop != NULL);
+    for (size_t i = 0u; i < N_SP; i++) replay_loop[i] = band_speech[i % 3200u];
+
+    float spoof_speech = rosie_spk_antispoof_heuristic(band_speech, N_SP, NULL);
+    float spoof_noise  = rosie_spk_antispoof_heuristic(white_noise, N_SP, NULL);
+    float spoof_replay = rosie_spk_antispoof_heuristic(replay_loop, N_SP, NULL);
+    ASSERT_TRUE(spoof_speech < 0.15f);
+    ASSERT_TRUE(spoof_noise  >= 0.24f);
+    ASSERT_TRUE(spoof_replay >= 0.72f);
+    free(replay_loop);
+
+    /* 5. VAD-trimmed 5-second enrollment with 1.2s leading + 1.2s trailing silence */
+    const size_t N_ENROLL = 80000u; /* 5.0 s */
+    float *padded = (float *)calloc(N_ENROLL, sizeof(float));
+    ASSERT_TRUE(padded != NULL);
+    for (size_t i = 0u; i < 41600u; i++) {
+        float t = (float)i / 16000.0f;
+        float f0 = 155.0f + 12.0f * sinf(2.0f * 3.14159265f * 1.8f * t);
+        padded[19200u + i] = 0.26f * sinf(2.0f * 3.14159265f * f0 * t) +
+                             0.18f * sinf(2.0f * 3.14159265f * (2.0f * f0) * t) +
+                             0.10f * sinf(2.0f * 3.14159265f * (4.0f * f0) * t);
+    }
+    RosieSpeakerVault ev;
+    rosie_spk_vault_init(&ev);
+    size_t n_enr = rosie_spk_enroll_pcm(NULL, &ev, "Polat", padded, N_ENROLL);
+    ASSERT_TRUE(n_enr >= 1u);
+    const RosieSpeakerProfile *ep = rosie_spk_vault_find(&ev, "Polat", NULL);
+    ASSERT_TRUE(ep != NULL && (ep->anchor_mask & 1u) != 0u);
+    rosie_spk_vault_clear(&ev);
+
+    /* 6. End-to-end RosieRuntime remote voice ID + trusted-device override + fail-closed satellite */
+    char rdir[320];
+    snprintf(rdir, sizeof(rdir), "%s/rosie_m86_rt_%llu", base_tmp, uid);
+    RosieRuntime rt;
+    RosieRuntimeHost rhost = { .llm_chat = m86_mock_llm_chat };
+    ASSERT_TRUE(rosie_runtime_init(&rt, rdir, NULL, &rhost));
+    char detail[128] = "";
+    /* Force DSP encoder so test is 100% deterministic even without ONNX model file */
+    RosieSpeakerEncoder *enc = rosie_spk_encoder_new("/nonexistent/model.onnx");
+    ASSERT_TRUE(enc != NULL);
+    size_t rt_enr = rosie_runtime_enroll_speaker_pcm(&rt, enc, "You", padded, N_ENROLL,
+                                                     detail, sizeof(detail));
+    ASSERT_TRUE(rt_enr >= 1u);
+    ASSERT_TRUE(strncmp(detail, "OK:", 3u) == 0);
+    /* Rename owner "You" -> "Polat" and seal session (simulates idle/fresh server restart!) */
+    ASSERT_TRUE(rosie_spk_vault_rename(&rt.spk_vault, "You", "Polat"));
+    ASSERT_TRUE(rosie_spk_vault_save(&rt.spk_vault, rt.spk_vault_path));
+    rosie_identity_on_screen_lock(&rt.identity);
+
+    /* Remote chat voice audio -> cached in pending_remote_spk -> consumed by next text-only chat turn! */
+    RosieSpkIdResult rid;
+    ASSERT_TRUE(rosie_runtime_identify_remote_pcm(&rt, enc, padded, N_ENROLL,
+                                                  true, false, true, &rid));
+    ASSERT_TRUE(rt.pending_remote_spk_valid);
+    RosieChatReply rep;
+    RosieTurnOutcome tout;
+    ASSERT_TRUE(rosie_runtime_chat_turn(&rt, NULL, 0u, "Hello Rosie", "en", enc, &rep, &tout));
+    ASSERT_TRUE(!rt.pending_remote_spk_valid);
+    ASSERT_EQ_INT((int)tout.effective_role, (int)ROSIE_ROLE_OWNER);
+    ASSERT_STR_EQ(tout.turn_speaker, "Polat");
+
+    /* Unauthenticated / satellite link claiming trusted=true MUST fail closed! */
+    RosieSpkIdResult rid_sat;
+    ASSERT_TRUE(rosie_runtime_identify_remote_pcm(&rt, enc, white_noise, N_SP,
+                                                  false, true, true, &rid_sat));
+    ASSERT_TRUE((int)rid_sat.role != (int)ROSIE_ROLE_OWNER);
+
+    /* Authenticated owner device with explicit trust override promotes muffled audio cleanly to Owner */
+    RosieSpkIdResult rid_trust;
+    ASSERT_TRUE(rosie_runtime_identify_remote_pcm(&rt, enc, white_noise, N_SP,
+                                                  true, true, true, &rid_trust));
+    ASSERT_EQ_INT((int)rid_trust.role, (int)ROSIE_ROLE_OWNER);
+    ASSERT_EQ_INT((int)rid_trust.tier, (int)ROSIE_SPK_MATCH_HIGH);
+    ASSERT_STR_EQ(rid_trust.name, "Polat");
+
+    rosie_spk_encoder_free(enc);
+    rosie_runtime_clear(&rt);
+    free(padded);
+    free(band_speech);
+    free(white_noise);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -16114,6 +16303,7 @@ int main(void) {
     run_case("m83: GPU/VRAM Aliases, Natural sys.top Summary & RAM Reclaim",          test_core_m83_os_gpu_spoken_top_and_ram_reclaim);
     run_case("m84: Pluggable Providers, Models, Adaptive Controls & Infer Router",   test_core_m84_pluggable_providers_models_and_infer_router);
     run_case("m85: Long-Meeting UTF-8, Chrono Sort, Orphan Merge & Live Hub",      test_core_m85_long_meeting_utf8_sort_orphans_and_live_hub);
+    run_case("m86: Multi-Mic Anchors, Bandlimited Anti-Spoof & Remote Voice ID",  test_core_m86_multi_mic_anchors_and_remote_voice_id);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

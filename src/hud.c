@@ -657,6 +657,64 @@ static bool hud_srv_agent_cmd(const char *cmd, const char *arg, void *userdata) 
     return vox_write_atomic(h->paths.agent_cmd, payload);
 }
 
+static void hud_broadcast_last_speaker_ctx(HudApp *h) {
+    if (!h || !h->agent || !h->net_server) return;
+    RosieTurnOutcome tout;
+    if (!rosie_linux_agent_get_last_turn_outcome(h->agent, &tout)) return;
+    VwpSpeakerCtxMsg sctx;
+    memset(&sctx, 0, sizeof(sctx));
+    const char *sname = tout.turn_speaker[0] ? tout.turn_speaker : tout.authz.identity_id;
+    if (sname && strcmp(sname, "sandbox") != 0) {
+        rosie_strlcpy(sctx.speaker_name, sname, sizeof(sctx.speaker_name));
+    }
+    sctx.role          = (uint8_t)tout.effective_role;
+    sctx.halo          = (uint8_t)tout.halo;
+    sctx.is_co_speaker = tout.is_co_speaker;
+    rosie_strlcpy(sctx.lang, tout.preferred_lang[0] ? tout.preferred_lang : "en", sizeof(sctx.lang));
+    rosie_server_broadcast_speaker_ctx(h->net_server, &sctx);
+}
+
+static void hud_srv_remote_voice_audio(
+    const float *pcm_16k,
+    size_t       n_samples,
+    bool         is_owner_conn,
+    bool         device_trusted_owner,
+    bool         is_chat_session,
+    const char  *device_name,
+    void        *userdata
+) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !h->agent || atomic_load_explicit(&h->shutting_down, memory_order_acquire)) return;
+    VwpSpeakerCtxMsg sctx;
+    if (rosie_linux_agent_identify_remote_pcm(h->agent, pcm_16k, n_samples,
+                                              is_owner_conn, device_trusted_owner,
+                                              is_chat_session, device_name, &sctx)) {
+        if (h->net_server) rosie_server_broadcast_speaker_ctx(h->net_server, &sctx);
+    }
+}
+
+static size_t hud_srv_enroll_speaker_pcm(
+    const char  *profile_name,
+    const float *pcm_16k,
+    size_t       n_samples,
+    char        *detail_out,
+    size_t       detail_cap,
+    void        *userdata
+) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !h->agent || atomic_load_explicit(&h->shutting_down, memory_order_acquire)) {
+        if (detail_out && detail_cap > 0u) rosie_strlcpy(detail_out, "ERR:Host agent unavailable", detail_cap);
+        return 0u;
+    }
+    VwpSpeakerCtxMsg sctx;
+    size_t n = rosie_linux_agent_enroll_speaker_pcm(h->agent, profile_name, pcm_16k, n_samples,
+                                                    detail_out, detail_cap, &sctx);
+    if (n > 0u && h->net_server && sctx.speaker_name[0]) {
+        rosie_server_broadcast_speaker_ctx(h->net_server, &sctx);
+    }
+    return n;
+}
+
 static bool hud_srv_chat_op(
     VwpChatOp       op,
     const char     *lang,
@@ -695,7 +753,9 @@ static bool hud_srv_chat_op(
         return true;
     }
     if (op == VWP_CHAT_OP_TURN && text && *text && reply_out) {
-        return rosie_linux_agent_chat_turn_remote(h->agent, text, lang, reply_out);
+        bool ok = rosie_linux_agent_chat_turn_remote(h->agent, text, lang, reply_out);
+        hud_broadcast_last_speaker_ctx(h);
+        return ok;
     }
     return false;
 }
@@ -712,7 +772,9 @@ static bool hud_srv_chat_op_stream(
     HudApp *h = (HudApp *)userdata;
     if (!h || !h->agent) return false;
     if (op == VWP_CHAT_OP_TURN && text && *text && reply_out) {
-        return rosie_linux_agent_chat_turn_remote_stream(h->agent, text, lang, on_delta, delta_ud, reply_out);
+        bool ok = rosie_linux_agent_chat_turn_remote_stream(h->agent, text, lang, on_delta, delta_ud, reply_out);
+        hud_broadcast_last_speaker_ctx(h);
+        return ok;
     }
     return hud_srv_chat_op(op, lang, text, reply_out, userdata);
 }
@@ -1202,6 +1264,8 @@ static void hud_sync_network_server(HudApp *h) {
         .get_active_lang    = hud_srv_get_active_lang,
         .set_active_lang    = hud_srv_set_active_lang,
         .deliver_to_desktop = hud_srv_deliver_to_desktop,
+        .on_remote_voice_audio = hud_srv_remote_voice_audio,
+        .enroll_speaker_pcm    = hud_srv_enroll_speaker_pcm,
         .llm_generate       = hud_srv_llm_generate,
         .tts_synthesize     = hud_srv_tts_synthesize,
         .agent_cmd          = hud_srv_agent_cmd,

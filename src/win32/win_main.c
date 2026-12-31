@@ -295,6 +295,57 @@ static bool win_srv_clipboard_get(char *out_buf, size_t out_cap, void *ud) {
     return ok;
 }
 
+static void win_srv_remote_voice_audio(
+    const float *pcm_16k,
+    size_t       n_samples,
+    bool         is_owner_conn,
+    bool         device_trusted_owner,
+    bool         is_chat_session,
+    const char  *device_name,
+    void        *ud
+) {
+    (void)device_name;
+    (void)ud;
+    if (!g_app.runtime.initialized) return;
+    RosieSpkIdResult spk_res;
+    if (rosie_runtime_identify_remote_pcm(&g_app.runtime, g_app.spk_enc, pcm_16k, n_samples,
+                                          is_owner_conn, device_trusted_owner, is_chat_session,
+                                          &spk_res) && g_app.net_server) {
+        VwpSpeakerCtxMsg sctx;
+        memset(&sctx, 0, sizeof(sctx));
+        if (spk_res.tier != ROSIE_SPK_MATCH_NONE && spk_res.name[0] && !spk_res.spoof_suspected) {
+            rosie_strlcpy(sctx.speaker_name, spk_res.name, sizeof(sctx.speaker_name));
+            sctx.role = (uint8_t)spk_res.role;
+            sctx.halo = (uint8_t)((spk_res.role == ROSIE_ROLE_OWNER) ? ROSIE_HALO_OWNER
+                                 : (spk_res.role == ROSIE_ROLE_TRUSTED) ? ROSIE_HALO_TRUSTED
+                                 : ROSIE_HALO_LOCKED);
+        } else {
+            sctx.role = (uint8_t)ROSIE_ROLE_SANDBOX;
+            sctx.halo = (uint8_t)ROSIE_HALO_LOCKED;
+        }
+        rosie_strlcpy(sctx.lang, spk_res.preferred_lang[0] ? spk_res.preferred_lang : "en",
+                      sizeof(sctx.lang));
+        rosie_server_broadcast_speaker_ctx(g_app.net_server, &sctx);
+    }
+}
+
+static size_t win_srv_enroll_speaker_pcm(
+    const char  *profile_name,
+    const float *pcm_16k,
+    size_t       n_samples,
+    char        *detail_out,
+    size_t       detail_cap,
+    void        *ud
+) {
+    (void)ud;
+    if (!g_app.runtime.initialized || !g_app.spk_enc) {
+        if (detail_out && detail_cap > 0u) rosie_strlcpy(detail_out, "ERR:Speaker encoder unavailable", detail_cap);
+        return 0u;
+    }
+    return rosie_runtime_enroll_speaker_pcm(&g_app.runtime, g_app.spk_enc, profile_name,
+                                            pcm_16k, n_samples, detail_out, detail_cap);
+}
+
 static bool win_srv_remote_input(
     const VwpRemoteInputMsg *in,
     int32_t src_x, int32_t src_y, int32_t src_w, int32_t src_h,
@@ -357,6 +408,8 @@ static void sync_network_server(void) {
         .get_active_lang     = win_srv_get_lang,
         .set_active_lang     = win_srv_set_lang,
         .deliver_to_desktop  = win_srv_deliver_to_desktop,
+        .on_remote_voice_audio = win_srv_remote_voice_audio,
+        .enroll_speaker_pcm    = win_srv_enroll_speaker_pcm,
         .screen_capture      = g_app.win_agent ? rosie_win_agent_screen_capture_backend(g_app.win_agent) : NULL,
         .virtual_display     = g_app.win_vdisplay ? rosie_win_vdisplay_backend(g_app.win_vdisplay) : NULL,
         .virtual_mic         = rosie_virtual_mic_backend(),

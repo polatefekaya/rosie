@@ -111,6 +111,9 @@ typedef struct {
     char              active_session_id[64];
     char              active_session_owner[64];
     RosieTurnOutcome  last_outcome;
+    RosieSpkIdResult  pending_remote_spk;
+    int64_t           pending_remote_spk_ts_ms;
+    bool              pending_remote_spk_valid;
 
     RosieRuntimeHost  host;
 } RosieRuntime;
@@ -138,6 +141,27 @@ void rosie_runtime_set_privacy(RosieRuntime *rt,
 
 /* Engage Panic Lock: locks identity to SANDBOX and clears active chat session. */
 void rosie_runtime_panic_lock(RosieRuntime *rt);
+
+/* Run biometric speaker ID on incoming remote companion PCM audio (thread-safe).
+ * When `is_chat_session` is true, caches the result for the immediately following chat turn;
+ * otherwise updates active session identity immediately. */
+bool rosie_runtime_identify_remote_pcm(RosieRuntime        *rt,
+                                       RosieSpeakerEncoder *enc,
+                                       const float         *pcm_16k,
+                                       size_t               n_samples,
+                                       bool                 is_owner_conn,
+                                       bool                 device_trusted_owner,
+                                       bool                 is_chat_session,
+                                       RosieSpkIdResult    *spk_out_opt);
+
+/* Enroll a companion device's mic into a voice profile as a confirmed multi-mic anchor. */
+size_t rosie_runtime_enroll_speaker_pcm(RosieRuntime        *rt,
+                                        RosieSpeakerEncoder *enc,
+                                        const char          *profile_name,
+                                        const float         *pcm_16k,
+                                        size_t               n_samples,
+                                        char                *detail_out,
+                                        size_t               detail_cap);
 
 /* Portable deterministic multilingual self-introduction / personal-fact extractor.
  * Detects explicit statements like "My name is Polat", "Call me Polat", "Benim adım Polat",

@@ -253,6 +253,9 @@ struct RosieLinuxAgent {
     int64_t                     spk_vault_mtime_us;
     RosieTurnOutcome            last_outcome;
     bool                        has_last_outcome;
+    RosieSpkIdResult            pending_remote_spk;
+    int64_t                     pending_remote_spk_ts_ms;
+    bool                        pending_remote_spk_valid;
     RosieLinuxPrivacyPolicyCb   policy_cb;
     void                       *policy_cb_ud;
     char                        active_chat_session_id[64];
@@ -6153,6 +6156,12 @@ static bool agent_chat_turn_impl(RosieLinuxAgent        *la,
             (void)rosie_spk_identify_pcm_ex(la->spk_enc, &la->spk_vault, pcm_opt, n_pcm,
                                             rosie_spk_antispoof_heuristic, NULL, &spk_res);
             have_spk = true;
+        } else if (headless_remote && la->pending_remote_spk_valid &&
+                   now_ms >= la->pending_remote_spk_ts_ms &&
+                   (now_ms - la->pending_remote_spk_ts_ms) <= 10000LL) {
+            spk_res = la->pending_remote_spk;
+            la->pending_remote_spk_valid = false;
+            have_spk = true;
         }
 
         RosieTurnInput tin;
@@ -6851,6 +6860,171 @@ bool rosie_linux_agent_chat_turn_remote_stream(RosieLinuxAgent        *la,
                                 true, on_delta, delta_ud, reply_out, NULL);
 }
 
+bool rosie_linux_agent_identify_remote_pcm(RosieLinuxAgent  *la,
+                                           const float      *pcm_16k,
+                                           size_t            n_samples,
+                                           bool              is_owner_conn,
+                                           bool              device_trusted_owner,
+                                           bool              is_chat_session,
+                                           const char       *device_name,
+                                           VwpSpeakerCtxMsg *ctx_out_opt) {
+    if (ctx_out_opt) memset(ctx_out_opt, 0, sizeof(*ctx_out_opt));
+    if (!la || !la->bus_ready || !pcm_16k || n_samples < 16000u) return false;
+
+    RosieSpkIdResult spk_res;
+    memset(&spk_res, 0, sizeof(spk_res));
+    int64_t now_ms = rosie_time_monotonic_us() / 1000LL;
+
+    pthread_mutex_lock(&la->identity_mu);
+    agent_reload_spk_vault_locked(la);
+    if (!la->spk_enc) {
+        la->spk_enc = rosie_spk_encoder_new(NULL);
+    }
+    if (la->spk_enc && la->spk_vault.count > 0u) {
+        (void)rosie_spk_identify_pcm_ex(la->spk_enc, &la->spk_vault, pcm_16k, n_samples,
+                                        rosie_spk_antispoof_heuristic, NULL, &spk_res);
+    }
+
+    /* Optional personal-device trust override: on an owner-authenticated personal tablet/phone
+     * where the user explicitly enabled "Trust this device as Owner", promote weak/unknown mic
+     * matches to the enrolled Owner without overriding a HIGH-confidence match of another person. */
+    if (device_trusted_owner && is_owner_conn) {
+        bool other_confirmed = (spk_res.tier == ROSIE_SPK_MATCH_HIGH &&
+                                spk_res.role != ROSIE_ROLE_OWNER &&
+                                spk_res.name[0] != '\0');
+        if (!other_confirmed) {
+            const RosieSpeakerProfile *own = rosie_spk_vault_find_owner(&la->spk_vault, NULL);
+            rosie_strlcpy(spk_res.name, (own && own->name[0]) ? own->name : "You", sizeof(spk_res.name));
+            spk_res.role            = ROSIE_ROLE_OWNER;
+            spk_res.tier            = ROSIE_SPK_MATCH_HIGH;
+            spk_res.spoof_suspected = false;
+            spk_res.overlap         = false;
+            if (spk_res.duration_s < 1.5f) spk_res.duration_s = 1.5f;
+            if (own && own->preferred_lang[0]) {
+                rosie_strlcpy(spk_res.preferred_lang, own->preferred_lang, sizeof(spk_res.preferred_lang));
+            }
+            if (own && own->tts_voice[0]) {
+                rosie_strlcpy(spk_res.tts_voice, own->tts_voice, sizeof(spk_res.tts_voice));
+            }
+        }
+    }
+
+    fprintf(stderr,
+            "rosie-remote: voice-id dev='%s' chat=%d trusted=%d spk='%s' role=%s tier=%d sim=%.2f anc=%.2f spoof=%d dur=%.1fs\n",
+            (device_name && *device_name) ? device_name : "companion",
+            is_chat_session ? 1 : 0,
+            (device_trusted_owner && is_owner_conn) ? 1 : 0,
+            spk_res.name[0] ? spk_res.name : "none",
+            rosie_role_name(spk_res.role),
+            (int)spk_res.tier,
+            (double)spk_res.sim,
+            (double)spk_res.anchor_sim,
+            spk_res.spoof_suspected ? 1 : 0,
+            (double)spk_res.duration_s);
+    fflush(stderr);
+
+    if (is_chat_session) {
+        la->pending_remote_spk       = spk_res;
+        la->pending_remote_spk_ts_ms = now_ms;
+        la->pending_remote_spk_valid = true;
+        if (ctx_out_opt) {
+            bool matched = (spk_res.tier != ROSIE_SPK_MATCH_NONE && spk_res.name[0] != '\0' &&
+                            !spk_res.spoof_suspected && !spk_res.overlap);
+            RosieRole eff = matched ? spk_res.role : ROSIE_ROLE_SANDBOX;
+            rosie_strlcpy(ctx_out_opt->speaker_name, matched ? spk_res.name : "",
+                          sizeof(ctx_out_opt->speaker_name));
+            ctx_out_opt->role = (uint8_t)eff;
+            ctx_out_opt->halo = (uint8_t)rosie_privacy_get_halo(&la->identity.privacy, eff, false);
+            rosie_strlcpy(ctx_out_opt->lang, spk_res.preferred_lang[0] ? spk_res.preferred_lang : "en",
+                          sizeof(ctx_out_opt->lang));
+        }
+    } else {
+        time_t now_t = time(NULL);
+        struct tm lt;
+        int local_hour = (localtime_r(&now_t, &lt) != NULL) ? lt.tm_hour : 12;
+        RosieTurnInput tin;
+        memset(&tin, 0, sizeof(tin));
+        tin.spk        = &spk_res;
+        tin.local_hour = local_hour;
+        tin.now_ms     = now_ms;
+        RosieTurnOutcome tout;
+        rosie_identity_eval_turn(&la->identity, &tin, &tout);
+        la->last_outcome     = tout;
+        la->has_last_outcome = true;
+        if (ctx_out_opt) {
+            const char *sname = tout.turn_speaker[0] ? tout.turn_speaker : tout.authz.identity_id;
+            rosie_strlcpy(ctx_out_opt->speaker_name,
+                          (sname && strcmp(sname, "sandbox") != 0) ? sname : "",
+                          sizeof(ctx_out_opt->speaker_name));
+            ctx_out_opt->role          = (uint8_t)tout.effective_role;
+            ctx_out_opt->halo          = (uint8_t)tout.halo;
+            ctx_out_opt->is_co_speaker = tout.is_co_speaker;
+            rosie_strlcpy(ctx_out_opt->lang, tout.preferred_lang[0] ? tout.preferred_lang : "en",
+                          sizeof(ctx_out_opt->lang));
+        }
+    }
+    pthread_mutex_unlock(&la->identity_mu);
+    return true;
+}
+
+size_t rosie_linux_agent_enroll_speaker_pcm(RosieLinuxAgent  *la,
+                                            const char       *profile_name,
+                                            const float      *pcm_16k,
+                                            size_t            n_samples,
+                                            char             *detail_out,
+                                            size_t            detail_cap,
+                                            VwpSpeakerCtxMsg *ctx_out_opt) {
+    if (detail_out && detail_cap > 0u) detail_out[0] = '\0';
+    if (ctx_out_opt) memset(ctx_out_opt, 0, sizeof(*ctx_out_opt));
+    if (!la || !profile_name || !*profile_name || !pcm_16k || n_samples < 16000u) {
+        if (detail_out && detail_cap > 0u) {
+            rosie_strlcpy(detail_out, "ERR:Speak clearly for 3 to 5 seconds", detail_cap);
+        }
+        return 0u;
+    }
+
+    pthread_mutex_lock(&la->identity_mu);
+    agent_reload_spk_vault_locked(la);
+    if (!la->spk_enc) {
+        la->spk_enc = rosie_spk_encoder_new(NULL);
+    }
+    size_t enrolled = 0u;
+    bool saved = false;
+    if (la->spk_enc) {
+        enrolled = rosie_spk_enroll_pcm(la->spk_enc, &la->spk_vault, profile_name, pcm_16k, n_samples);
+        if (enrolled > 0u && la->spk_vault_path[0]) {
+            saved = rosie_spk_vault_save(&la->spk_vault, la->spk_vault_path);
+            if (saved) la->spk_vault_mtime_us = rosie_fs_mtime_us(la->spk_vault_path);
+        }
+    }
+    const RosieSpeakerProfile *prof = rosie_spk_vault_find(&la->spk_vault, profile_name, NULL);
+    uint32_t total_samples = prof ? prof->total_samples : 0u;
+    uint32_t proto_count   = prof ? prof->n_protos : 0u;
+    if (saved && prof && ctx_out_opt) {
+        rosie_strlcpy(ctx_out_opt->speaker_name, prof->name, sizeof(ctx_out_opt->speaker_name));
+        ctx_out_opt->role = (uint8_t)prof->role;
+        ctx_out_opt->halo = (uint8_t)rosie_privacy_get_halo(&la->identity.privacy, prof->role, false);
+        rosie_strlcpy(ctx_out_opt->lang, prof->preferred_lang[0] ? prof->preferred_lang : "en",
+                      sizeof(ctx_out_opt->lang));
+    }
+    pthread_mutex_unlock(&la->identity_mu);
+
+    fprintf(stderr, "rosie-remote: enroll profile='%s' added=%zu protos=%u total=%u saved=%d\n",
+            profile_name, enrolled, proto_count, total_samples, saved ? 1 : 0);
+    fflush(stderr);
+
+    if (detail_out && detail_cap > 0u) {
+        if (saved && enrolled > 0u) {
+            snprintf(detail_out, detail_cap, "OK:%zu:%u", enrolled, total_samples);
+        } else if (enrolled > 0u) {
+            rosie_strlcpy(detail_out, "ERR:Failed to save voice profile", detail_cap);
+        } else {
+            rosie_strlcpy(detail_out, "ERR:Speak clearly for 3 to 5 seconds closer to the mic", detail_cap);
+        }
+    }
+    return saved ? enrolled : 0u;
+}
+
 /* ---------- Milestone 82: Owner-Authenticated Companion Sync & Real-Data RPC ---------- */
 
 static void rpc_json_kv_str(RosieStr *sb, bool *first, const char *key, const char *val) {
@@ -7446,7 +7620,15 @@ bool rosie_linux_agent_companion_rpc(RosieLinuxAgent *la,
             bool ok = rosie_spk_vault_rename(&la->spk_vault, parts[1], parts[2]) &&
                       la->spk_vault_path[0] &&
                       rosie_spk_vault_save(&la->spk_vault, la->spk_vault_path);
-            if (ok) la->spk_vault_mtime_us = rosie_fs_mtime_us(la->spk_vault_path);
+            if (ok) {
+                la->spk_vault_mtime_us = rosie_fs_mtime_us(la->spk_vault_path);
+                if (rosie_str_ieq(la->identity.session_owner, parts[1])) {
+                    rosie_strlcpy(la->identity.session_owner, parts[2], sizeof(la->identity.session_owner));
+                }
+                if (rosie_str_ieq(la->identity.last_turn_speaker, parts[1])) {
+                    rosie_strlcpy(la->identity.last_turn_speaker, parts[2], sizeof(la->identity.last_turn_speaker));
+                }
+            }
             pthread_mutex_unlock(&la->identity_mu);
             rpc_build_sync_json(la, out, out_cap);
             return ok;

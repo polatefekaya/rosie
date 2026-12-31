@@ -173,6 +173,23 @@ size_t rosie_linux_agent_meeting_vault_context(RosieLinuxAgent *la,
                                                char            *out,
                                                size_t           out_cap);
 bool rosie_linux_agent_get_last_turn_outcome(RosieLinuxAgent *la, RosieTurnOutcome *out);
+/* Identify incoming companion device PCM audio and pair it with the next remote chat turn. */
+bool rosie_linux_agent_identify_remote_pcm(RosieLinuxAgent  *la,
+                                           const float      *pcm_16k,
+                                           size_t            n_samples,
+                                           bool              is_owner_conn,
+                                           bool              device_trusted_owner,
+                                           bool              is_chat_session,
+                                           const char       *device_name,
+                                           VwpSpeakerCtxMsg *ctx_out_opt);
+/* Enroll a companion device's mic into a voice profile as a confirmed multi-mic anchor. */
+size_t rosie_linux_agent_enroll_speaker_pcm(RosieLinuxAgent  *la,
+                                            const char       *profile_name,
+                                            const float      *pcm_16k,
+                                            size_t            n_samples,
+                                            char             *detail_out,
+                                            size_t            detail_cap,
+                                            VwpSpeakerCtxMsg *ctx_out_opt);
 void rosie_linux_agent_on_screen_lock(RosieLinuxAgent *la);
 void rosie_linux_agent_panic_lock(RosieLinuxAgent *la);
 void rosie_linux_agent_unlock_clear(RosieLinuxAgent *la);

@@ -1792,7 +1792,8 @@ bool rosie_spkdb_save(RosieDb *db, const RosieSpeakerVault *vault) {
                 sqlite3_bind_int(ps, 4, (int)p->n_protos);
                 sqlite3_bind_blob(ps, 5, p->protos, (int)sizeof(p->protos), SQLITE_TRANSIENT);
                 sqlite3_bind_blob(ps, 6, p->counts, (int)sizeof(p->counts), SQLITE_TRANSIENT);
-                sqlite3_bind_int(ps, 7, p->anchor_locked ? 1 : 0);
+                uint32_t amask = p->anchor_mask ? p->anchor_mask : (p->anchor_locked ? 1u : 0u);
+                sqlite3_bind_int(ps, 7, (int)amask);
                 sqlite3_bind_int(ps, 8, (int)p->total_samples);
                 sqlite3_bind_int64(ps, 9, (sqlite3_int64)p->created_ts);
                 sqlite3_bind_int64(ps, 10, (sqlite3_int64)p->updated_ts);
@@ -1873,7 +1874,9 @@ bool rosie_spkdb_load(RosieDb *db, RosieSpeakerVault *vault) {
                 size_t cp = (size_t)cbn < sizeof(p->counts) ? (size_t)cbn : sizeof(p->counts);
                 memcpy(p->counts, cb, cp);
             }
-            p->anchor_locked = (sqlite3_column_int(ps, 6) != 0);
+            int amask = sqlite3_column_int(ps, 6);
+            p->anchor_locked = (amask != 0);
+            p->anchor_mask   = (amask > 0) ? ((uint32_t)amask & ((1u << ROSIE_SPK_MAX_PROTOS) - 1u)) : 0u;
             p->total_samples = (uint32_t)sqlite3_column_int(ps, 7);
             p->created_ts    = (int64_t)sqlite3_column_int64(ps, 8);
             p->updated_ts    = (int64_t)sqlite3_column_int64(ps, 9);

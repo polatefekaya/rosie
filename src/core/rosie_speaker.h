@@ -44,7 +44,8 @@ typedef struct {
     uint32_t  n_protos;
     float     protos[ROSIE_SPK_MAX_PROTOS][ROSIE_SPK_MAX_DIM];
     uint32_t  counts[ROSIE_SPK_MAX_PROTOS];
-    bool      anchor_locked; /* Slot 0 is an immutable confirmed anchor (prevents centroid drift) */
+    bool      anchor_locked; /* True when >=1 confirmed anchor slot exists (prevents centroid drift) */
+    uint32_t  anchor_mask;   /* Bitmask of user-enrolled device anchor slots (bit k = protos[k] is confirmed anchor) */
     uint32_t  total_samples; /* Cumulative clean observations learned into this profile */
     int64_t   created_ts;
     int64_t   updated_ts;
