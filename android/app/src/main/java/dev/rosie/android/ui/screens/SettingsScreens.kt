@@ -322,8 +322,8 @@ fun ServerSettingsScreen(
                 ) {
                     RosieTextField(value = host, onValueChange = { host = it }, label = "Host / Tailscale IP", placeholder = "192.168.1.10")
                     RosieTextField(value = port, onValueChange = { port = it }, label = "Port", placeholder = "7878", keyboardType = KeyboardType.Number)
-                    RosieTextField(value = token, onValueChange = { token = it }, label = "Auth token", isPassword = true)
-                    RosieTextField(value = pin, onValueChange = { pin = it }, label = "TLS SHA-256 pin (optional)", placeholder = "Hex fingerprint")
+                    RosieTextField(value = token, onValueChange = { token = it }, label = "Secret Key", isPassword = true)
+                    RosieTextField(value = pin, onValueChange = { pin = it }, label = "Host Key (optional)", placeholder = "64-char hex thumbprint")
                     Spacer(Modifier.height(4.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),

@@ -278,6 +278,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_udp_media.c \
              src/core/rosie_vdisplay.c \
              src/core/rosie_net_profile.c \
+             src/core/rosie_installer_plan.c \
              src/core/rosie_game_input.c \
              src/core/rosie_screen_stream.c \
              src/core/rosie_iot.c \
@@ -818,10 +819,11 @@ WIN_SRCS := $(CORE_SRCS) \
             src/win32/win_game_input.c \
             src/win32/win_settings.c \
             src/win32/win_main.c
-WIN_NET_CFLAGS := $(if $(wildcard build/win32-deps/include/mbedtls/ssl.h),-DROSIE_HAS_TLS=1 -isystem build/win32-deps/include,) \
-                  $(if $(wildcard build/win32-deps/include/opus/opus.h),-DROSIE_HAS_OPUS=1 -isystem build/win32-deps/include/opus,)
-WIN_NET_LIBS   := $(if $(wildcard build/win32-deps/lib/libmbedtls.a),-Lbuild/win32-deps/lib -lmbedtls -lmbedx509 -lmbedcrypto,) \
-                  $(if $(wildcard build/win32-deps/lib/libopus.a),-Lbuild/win32-deps/lib -lopus,) \
+WIN_DEPS_DIR := $(if $(wildcard .deps/win32/include/mbedtls/ssl.h),.deps/win32,build/win32-deps)
+WIN_NET_CFLAGS := $(if $(wildcard $(WIN_DEPS_DIR)/include/mbedtls/ssl.h),-DROSIE_HAS_TLS=1 -isystem $(WIN_DEPS_DIR)/include,) \
+                  $(if $(wildcard $(WIN_DEPS_DIR)/include/opus/opus.h),-DROSIE_HAS_OPUS=1 -isystem $(WIN_DEPS_DIR)/include -isystem $(WIN_DEPS_DIR)/include/opus,)
+WIN_NET_LIBS   := $(if $(wildcard $(WIN_DEPS_DIR)/lib/libmbedtls.a),-L$(WIN_DEPS_DIR)/lib -lmbedtls -lmbedx509 -lmbedcrypto,) \
+                  $(if $(wildcard $(WIN_DEPS_DIR)/lib/libopus.a),-L$(WIN_DEPS_DIR)/lib -lopus,) \
                   -lwinhttp -lws2_32 -lbcrypt -ladvapi32 -lcrypt32
 WIN_CFLAGS := -std=c17 -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
               -Isrc -isystem third_party $(WIN_ORT_INC) $(WIN_NET_CFLAGS) -O2 -DROSIE_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
@@ -832,7 +834,19 @@ WIN_CFLAGS := -std=c17 -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-functi
 WIN_CXXFLAGS := -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Wshadow -Isrc -O2
 WIN_LIBS := -mwindows -static-libgcc $(WIN_NET_LIBS) -luser32 -lgdi32 -lshell32 -lole32 -loleaut32 -luuid -ld3d11 -ldxgi -ld2d1 -ldwrite -lwinmm -lm
 
-.PHONY: win32-check
+.PHONY: win32-deps win32-check win32-release
+win32-deps:
+	@bash scripts/build-win32-deps.sh
+
+win32-release: win32-deps
+	@$(MAKE) win32-check
+	@test -f .deps/win32/lib/libmbedtls.a || { echo "FATAL: Win32 release missing static mbedTLS!"; exit 1; }
+	@test -f .deps/win32/lib/libopus.a    || { echo "FATAL: Win32 release missing static Opus!"; exit 1; }
+	@x86_64-w64-mingw32-nm build/win32/rosie.exe | grep -q mbedtls_ssl_init || { echo "FATAL: build/win32/rosie.exe missing TLS 1.3 symbols!"; exit 1; }
+	@x86_64-w64-mingw32-nm build/win32/rosie.exe | grep -q opus_encoder_create || { echo "FATAL: build/win32/rosie.exe missing Opus symbols!"; exit 1; }
+	@x86_64-w64-mingw32-nm build/win32/RosieSetup.exe | grep -q mbedtls_ssl_init || { echo "FATAL: build/win32/RosieSetup.exe missing TLS 1.3 symbols!"; exit 1; }
+	@echo "Verified Win32 release binaries (TLS 1.3 + Opus statically linked): build/win32/rosie.exe + build/win32/RosieSetup.exe"
+
 win32-check: $(TP_WIN_LIB)
 	@mkdir -p build/win32
 	$(MINGW_CC) $(WIN_CFLAGS) tests/test_core.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c src/video/video_none.c $(TP_WIN_LIB) -o build/win32/rosie_core_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
@@ -846,7 +860,8 @@ win32-check: $(TP_WIN_LIB)
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_capture_dxgi.cpp -o build/win32/win_capture_dxgi.o
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_loopback.cpp -o build/win32/win_loopback.o
 	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o build/win32/win_uia.o build/win32/win_video_mf.o build/win32/win_capture_dxgi.o build/win32/win_loopback.o $(TP_WIN_LIB) -o build/win32/rosie.exe $(WIN_LIBS)
-	@echo "Cross-compiled Windows GPU+UIA+MF+WASAPI binaries cleanly: build/win32/rosie.exe & build/win32/rosie_core_tests.exe"
+	$(MINGW_CC) $(WIN_CFLAGS) src/win32/installer/win_setup.c src/core/rosie_installer_plan.c src/core/rosie_base.c src/core/rosie_shortcuts.c src/core/rosie_config.c src/core/rosie_physics.c src/core/rosie_mascot.c src/core/rosie_qr.c src/core/rosie_pqc.c src/core/rosie_pq_session.c src/core/rosie_tls.c src/core/rosie_ws.c src/core/rosie_codec.c src/core/rosie_remote.c src/core/rosie_vwp.c src/core/rosie_vdisplay.c -o build/win32/RosieSetup.exe -mwindows -static-libgcc $(WIN_NET_LIBS) -luser32 -lgdi32 -lshell32 -lole32 -luuid -ldxgi -ld2d1 -ldwrite -ldwmapi -lwinmm -lm
+	@echo "Cross-compiled Windows GPU+UIA+MF+WASAPI binaries + RosieSetup.exe cleanly!"
 
 .PHONY: live-e2e-test
 live-e2e-test:

@@ -208,9 +208,9 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
     }, 10 },
     { "Network", {
         { WOID_SRV_ENABLED,       "Host Server",   WOPT_BOOL,     0.0,    1.0,   1.0, false },
-        { WOID_PAIR_HOST,         "Pair Device",   WOPT_CHOICE,   0.0,    3.0,   1.0, false },
+        { WOID_PAIR_HOST,         "Pair Device",   WOPT_CHOICE,   0.0,    5.0,   1.0, false },
         { WOID_PAIR_REMOTE,       "Connect",       WOPT_CHOICE,   0.0,    2.0,   1.0, false },
-        { WOID_PQ_PIN,            "PQ PIN",        WOPT_CHOICE,   0.0,    2.0,   1.0, false },
+        { WOID_PQ_PIN,            "PQ Key (Adv)",  WOPT_CHOICE,   0.0,    2.0,   1.0, false },
         { WOID_BRIDGE_TOKEN,      "Bridge Token",  WOPT_ACTION,   0.0,    0.0,   1.0, false },
         { WOID_SRV_PORT,          "Port",          WOPT_SLIDER, 7000.0, 9000.0, 10.0, false },
         { WOID_REM_CODEC,         "Codec",         WOPT_CHOICE,   0.0,    2.0,   1.0, false },
@@ -258,7 +258,9 @@ static const char *const kTierLabels[]       = { "Gemma 4 E4B", "Gemma 4 E2B", "
 static const char *const kRmModLabels[]      = { "Keep", "Delete Cached" };
 static const char *const kCodecNames[]       = { "auto", "pcm16", "opus" };
 static const char *const kCodecLabels[]      = { "Auto", "PCM16", "Opus" };
-static const char *const kPairHostLabels[]   = { "Copy Link", "Switch IP", "Rotate Token", "Toggle Host" };
+static const char *const kPairHostLabels[]   = {
+    "Copy Link", "Copy Secret Key", "Copy Host Key", "Switch IP", "Rotate Secret", "Toggle Host"
+};
 static const char *const kPairRemoteLabels[] = { "Paste & Pair", "Test Link", "Disconnect" };
 static const int         kRamVals[]       = { 0, 10, 20, 50, 100, 250, 500, 1000 };
 static const char *const kRamLabels[]     = { "Off", "10", "20", "50", "100", "250", "500", "1000" };
@@ -273,7 +275,7 @@ static const char *const kProfLangCodes[]    = { "", "en", "tr", "de", "fr", "es
 static const char *const kProfLangLabels[]   = { "Auto", "EN", "TR", "DE", "FR", "ES", "IT", "PT", "JA", "KO", "ZH" };
 static const char *const kProfVoiceCodes[]   = { "", "F1", "F2", "F3", "M1", "M2" };
 static const char *const kProfVoiceLabels[]  = { "Default", "F1", "F2", "F3", "M1", "M2" };
-static const char *const kPqPinLabels[]      = { "Copy PIN", "Rotate PIN", "Clear PIN" };
+static const char *const kPqPinLabels[]      = { "Copy Key", "Rotate Key", "Clear Key" };
 static const char *const kIotHostLabels[]    = { "Paste Clip", "Clear" };
 static const int         kIotPortVals[]      = { 1883, 8883, 1884, 8884 };
 static const char *const kIotPortLabels[]    = { "1883", "8883 (TLS)", "1884", "8884" };
@@ -726,8 +728,9 @@ static int opt_choice_count(const WinSettings *s, WinOptId id) {
         case WOID_THEME: case WOID_PRIMARY_THEME: case WOID_SECONDARY_THEME: return 7;
         case WOID_CAPTIONS: case WOID_KV_CACHE: case WOID_REM_CODEC: case WOID_PAIR_REMOTE:
         case WOID_PQ_PIN: return 3;
-        case WOID_HW_TIER: case WOID_CLEANUP_MODE: case WOID_PAIR_HOST:
+        case WOID_HW_TIER: case WOID_CLEANUP_MODE:
         case WOID_PROF_ROLE: case WOID_IOT_MQTT_PORT: return 4;
+        case WOID_PAIR_HOST: return 6;
         case WOID_IDLE_UNLOAD: case WOID_MAX_RECORD: case WOID_PRIV_IDLE_LOCK: return 5;
         case WOID_PROF_VOICE: return 6;
         case WOID_PRIMARY_LANG: case WOID_SECONDARY_LANG: return 10;
@@ -762,7 +765,7 @@ static void opt_choice_label(const WinSettings *s, WinOptId id, int idx, char *b
             rosie_strlcpy(buf, kLangLabels[iclamp(idx, 0, 9)], cap); return;
         case WOID_HIST_RAM: rosie_strlcpy(buf, kRamLabels[iclamp(idx, 0, 7)], cap); return;
         case WOID_HIST_DISK: rosie_strlcpy(buf, kDiskLabels[iclamp(idx, 0, 7)], cap); return;
-        case WOID_PAIR_HOST: rosie_strlcpy(buf, kPairHostLabels[iclamp(idx, 0, 3)], cap); return;
+        case WOID_PAIR_HOST: rosie_strlcpy(buf, kPairHostLabels[iclamp(idx, 0, 5)], cap); return;
         case WOID_PAIR_REMOTE: rosie_strlcpy(buf, kPairRemoteLabels[iclamp(idx, 0, 2)], cap); return;
         case WOID_REM_CODEC: rosie_strlcpy(buf, kCodecLabels[iclamp(idx, 0, 2)], cap); return;
         case WOID_PRIV_IDLE_LOCK: rosie_strlcpy(buf, kIdleLockLabels[iclamp(idx, 0, 4)], cap); return;
@@ -915,7 +918,7 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
         }
         case WOID_PROF_REMOVE:      return 0.0;
         case WOID_SRV_ENABLED:      return c->server_enabled ? 1.0 : 0.0;
-        case WOID_PAIR_HOST:        return (double)iclamp(s->pair_host_idx, 0, 3);
+        case WOID_PAIR_HOST:        return (double)iclamp(s->pair_host_idx, 0, 5);
         case WOID_PAIR_REMOTE:      return (double)iclamp(s->pair_remote_idx, 0, 2);
         case WOID_PQ_PIN:           return (double)iclamp(s->pq_pin_idx, 0, 2);
         case WOID_BRIDGE_TOKEN:     return 0.0;
@@ -969,7 +972,7 @@ static void opt_format_value(const WinSettings *s, const WinSettingOpt *opt, cha
     }
     if (opt->id == WOID_PQ_PIN) {
         bool has_pin = (s->cfg && s->cfg->server_pq_pin && s->cfg->server_pq_pin[0] != '\0');
-        rosie_strlcpy(buf, has_pin ? "PIN Set" : "Auto", cap);
+        rosie_strlcpy(buf, has_pin ? "Custom" : "Auto", cap);
         return;
     }
     if (opt->id == WOID_BRIDGE_TOKEN) {
@@ -1088,8 +1091,9 @@ static bool win_copy_secret_utf8(HWND owner, const char *utf8_text) {
     }
 
     bool ok = false;
-    for (int tries = 0; tries < 5; tries++) {
-        if (OpenClipboard(owner)) {
+    for (int tries = 0; tries < 8; tries++) {
+        HWND try_hwnd = (tries < 4) ? owner : NULL;
+        if (OpenClipboard(try_hwnd)) {
             EmptyClipboard();
             if (SetClipboardData(CF_UNICODETEXT, hmem) != NULL) {
                 ok = true;
@@ -1100,7 +1104,7 @@ static bool win_copy_secret_utf8(HWND owner, const char *utf8_text) {
             CloseClipboard();
             break;
         }
-        Sleep(10);
+        Sleep(12);
     }
     if (!ok) {
         wchar_t *p = (wchar_t *)GlobalLock(hmem);
@@ -1662,12 +1666,12 @@ static void win_exec_pq_pin(WinSettings *s) {
     if (s->pq_pin_idx == 0) {
         if (s->cfg->server_pq_pin && s->cfg->server_pq_pin[0]) {
             if (win_copy_secret_utf8(s->hwnd, s->cfg->server_pq_pin)) {
-                win_set_toast(s, "PQ Pairing PIN copied (clipboard history excluded)");
+                win_set_toast(s, "Post-Quantum Key copied (clipboard history excluded)");
             } else {
-                win_set_toast(s, "Could not access clipboard");
+                win_set_toast(s, "Clipboard busy — try again");
             }
         } else {
-            win_set_toast(s, "Auto PIN active — select Rotate PIN to generate dedicated PIN");
+            win_set_toast(s, "Auto PQ Key active — choose Rotate Key for a custom key");
         }
     } else if (s->pq_pin_idx == 1) {
         char pin[24] = "";
@@ -1679,7 +1683,7 @@ static void win_exec_pq_pin(WinSettings *s) {
             bool copied = win_copy_secret_utf8(s->hwnd, pin);
             rosie_secure_zero(pin, sizeof(pin));
             if (s->on_changed) s->on_changed(s->cfg, s->on_changed_ud);
-            win_set_toast(s, copied ? "PQ Pairing PIN rotated & copied" : "PQ Pairing PIN rotated");
+            win_set_toast(s, copied ? "Post-Quantum Key rotated & copied" : "Post-Quantum Key rotated");
         }
     } else {
         if (s->config_path) rosie_config_save_server_pq_pin(s->config_path, "");
@@ -1687,7 +1691,7 @@ static void win_exec_pq_pin(WinSettings *s) {
         free(s->cfg->server_pq_pin);
         s->cfg->server_pq_pin = rosie_strdup("");
         if (s->on_changed) s->on_changed(s->cfg, s->on_changed_ud);
-        win_set_toast(s, "PQ Pairing PIN cleared (reverts to Server Token)");
+        win_set_toast(s, "Post-Quantum Key reset to Auto (uses Secret Key)");
     }
 }
 
@@ -2201,16 +2205,36 @@ static void win_exec_pair_host(WinSettings *s) {
             if (s->config_path) rosie_config_write_key(s->config_path, "server", "enabled", "true");
             if (s->on_changed) s->on_changed(s->cfg, s->on_changed_ud);
         }
-        if (s->pair_uri[0] && win_copy_secret_utf8(s->hwnd, s->pair_uri)) {
-            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Copied pairing link to clipboard!");
+        if (!s->pair_uri[0]) {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg),
+                     "TLS cert unavailable (build with win32-release)");
+        } else if (win_copy_secret_utf8(s->hwnd, s->pair_uri)) {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Copied pairing link!");
         } else {
-            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Could not access clipboard");
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Clipboard busy — try again");
         }
     } else if (s->pair_host_idx == 1) {
+        const char *sec = (s->cfg->server_token && s->cfg->server_token[0]) ? s->cfg->server_token : "";
+        if (!sec[0]) {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Secret Key not generated yet");
+        } else if (win_copy_secret_utf8(s->hwnd, sec)) {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Copied Secret Key!");
+        } else {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Clipboard busy — try again");
+        }
+    } else if (s->pair_host_idx == 2) {
+        if (!s->pair_fp[0]) {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Host Key unavailable (TLS cert missing)");
+        } else if (win_copy_secret_utf8(s->hwnd, s->pair_fp)) {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Copied Host Key!");
+        } else {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Clipboard busy — try again");
+        }
+    } else if (s->pair_host_idx == 3) {
         s->pair_use_lan = !s->pair_use_lan;
         win_settings_refresh_pair_qr(s);
-        snprintf(s->net_action_msg, sizeof(s->net_action_msg), "%s", s->pair_ip);
-    } else if (s->pair_host_idx == 2) {
+        snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Host IP: %s", s->pair_ip);
+    } else if (s->pair_host_idx == 4) {
         char new_tok[65] = "";
         if (rosie_tls_generate_token(new_tok)) {
             char qtok[80];
@@ -2220,7 +2244,7 @@ static void win_exec_pair_host(WinSettings *s) {
             s->cfg->server_token = rosie_strdup(new_tok);
             win_settings_refresh_pair_qr(s);
             if (s->on_changed) s->on_changed(s->cfg, s->on_changed_ud);
-            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Token rotated");
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Secret Key rotated");
         }
     } else {
         s->cfg->server_enabled = !s->cfg->server_enabled;
@@ -2646,7 +2670,7 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             if (s->cfg->server_enabled) win_settings_refresh_pair_qr(s);
             break;
         case WOID_PAIR_HOST:
-            s->pair_host_idx = iclamp((int)lrint(raw_val), 0, 3);
+            s->pair_host_idx = iclamp((int)lrint(raw_val), 0, 5);
             break;
         case WOID_PAIR_REMOTE:
             s->pair_remote_idx = iclamp((int)lrint(raw_val), 0, 2);
@@ -3265,11 +3289,27 @@ static void settings_render_frame(WinSettings *s) {
                         }
                     }
                 }
+            } else {
+                rosie_gpu_draw_text(s->gpu, "TLS cert unavailable — rebuild with win32-release", opt_cx, card_cy,
+                                    0, 14.0f, 600, 1.0f, 0.0f, 0.98f, 0.48f, 0.48f, ea, true);
             }
-            if (s->net_action_msg[0]) {
-                rosie_gpu_draw_text(s->gpu, s->net_action_msg, opt_cx,
-                                    card_cy + dir * (card_sz * 0.5f + 16.0f), 0, 14.5f, 600, 1.0f, 0.0f,
-                                    (float)ac.r, (float)ac.g, (float)ac.b, ea, true);
+            {
+                const char *sec = (s->cfg && s->cfg->server_token && s->cfg->server_token[0])
+                                ? s->cfg->server_token : "none";
+                const char *hk  = s->pair_fp[0] ? s->pair_fp : "none";
+                int port = (s->cfg && s->cfg->server_port > 0) ? s->cfg->server_port : 7878;
+                char info_line[220];
+                snprintf(info_line, sizeof(info_line),
+                         "%s:%d  \xC2\xB7  Secret: %.8s\xE2\x80\xA6  \xC2\xB7  Host Key: %.10s\xE2\x80\xA6",
+                         s->pair_ip[0] ? s->pair_ip : "127.0.0.1", port, sec, hk);
+                float sub_y = card_cy + dir * (card_sz * 0.5f + 16.0f);
+                rosie_gpu_draw_text(s->gpu, info_line, opt_cx, sub_y, 0, 13.0f, 500, 1.0f, 0.0f,
+                                    0.86f, 0.90f, 0.95f, ea, true);
+                if (s->net_action_msg[0]) {
+                    rosie_gpu_draw_text(s->gpu, s->net_action_msg, opt_cx, sub_y + dir * 18.0f,
+                                        0, 14.0f, 600, 1.0f, 0.0f,
+                                        (float)ac.r, (float)ac.g, (float)ac.b, ea, true);
+                }
             }
         } else if (opt->id == WOID_PAIR_REMOTE) {
             char line[180];

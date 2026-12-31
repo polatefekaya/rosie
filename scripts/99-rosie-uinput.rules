@@ -1,0 +1,4 @@
+# Rosie Companion — zero-root /dev/uinput access for virtual keyboard, FPS mouse & Xbox/DS4 gamepads
+# Install to: /etc/udev/rules.d/99-rosie-uinput.rules
+# Then reload: sudo udevadm control --reload-rules && sudo udevadm trigger
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", MODE="0660", GROUP="input"

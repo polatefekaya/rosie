@@ -496,9 +496,9 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
         .opt_count = 10,
         .opts = {
             { OID_SRV_ENABLED,        "Host Server",  "Serve TLS 1.3 API",                                           OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_PAIR_HOST,          "Pair Device",  "QR code & pairing link",                                      OPT_CHOICE,   0.0,    3.0,   1.0, false },
+            { OID_PAIR_HOST,          "Pair Device",  "QR, Link, Secret Key & Host Key",                             OPT_CHOICE,   0.0,    5.0,   1.0, false },
             { OID_PAIR_REMOTE,        "Connect",      "Paste link & test TLS",                                       OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_SRV_PQ_PIN,         "PQ PIN",       "Copy, rotate, or clear",                                      OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_SRV_PQ_PIN,         "PQ Key (Adv)", "Optional post-quantum key (Auto by default)",                 OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_BRIDGE_TOKEN,       "Bridge Token", "Copy browser bridge token",                                   OPT_ACTION,   0.0,    1.0,   1.0, false },
             { OID_SRV_PORT,           "Port",         "Server TCP port",                                             OPT_SLIDER, 7000.0, 9000.0,  10.0, false },
             { OID_REM_CODEC,          "Codec",        "Remote audio wire codec",                                     OPT_CHOICE,   0.0,    2.0,   1.0, false },
@@ -541,7 +541,9 @@ static const char *const kTierLabels[]       = { "Gemma 4 E4B", "Gemma 4 E2B", "
 static const char *const kRmModLabels[]      = { "Keep", "Delete Cached" };
 static const char *const kCodecNames[]       = { "auto", "pcm16", "opus" };
 static const char *const kCodecLabels[]      = { "Auto", "PCM16", "Opus" };
-static const char *const kPairHostLabels[]   = { "Copy Link", "Switch IP", "Rotate Token", "Toggle Host" };
+static const char *const kPairHostLabels[]   = {
+    "Copy Link", "Copy Secret Key", "Copy Host Key", "Switch IP", "Rotate Secret", "Toggle Host"
+};
 static const char *const kPairRemoteLabels[] = { "Paste & Pair", "Test Link", "Disconnect" };
 static const char *const kMtgCapNames[]      = { "dual", "system" };
 static const char *const kMtgCapLabels[]     = { "Dual", "System Only" };
@@ -2385,7 +2387,7 @@ static int opt_choice_count(const SettingsApp *s, OptId id) {
         case OID_TTS_VOICE:       return (s && s->tts_voice_count > 0) ? s->tts_voice_count : 5;
         case OID_TTS_STEPS:       return 3;
         case OID_TTS_TEST:        return 2;
-        case OID_PAIR_HOST:       return 4;
+        case OID_PAIR_HOST:       return 6;
         case OID_PAIR_REMOTE:     return 3;
         case OID_SRV_PQ_PIN:      return 3;
         case OID_BRIDGE_TOKEN:    return 2;
@@ -2465,7 +2467,7 @@ static const char *opt_choice_label(const SettingsApp *s, OptId id, int idx) {
             if (s && s->tts_voice_count > 0) return s->tts_voice_labels[CLAMP(idx, 0, s->tts_voice_count - 1)];
             return kTtsVoiceLabels[CLAMP(idx, 0, 4)];
         case OID_TTS_STEPS:       return kTtsStepLabels[CLAMP(idx, 0, 2)];
-        case OID_PAIR_HOST:       return kPairHostLabels[CLAMP(idx, 0, 3)];
+        case OID_PAIR_HOST:       return kPairHostLabels[CLAMP(idx, 0, 5)];
         case OID_PAIR_REMOTE:     return kPairRemoteLabels[CLAMP(idx, 0, 2)];
         case OID_SRV_PQ_PIN:      return kPqPinLabels[CLAMP(idx, 0, 2)];
         case OID_REM_CODEC:       return kCodecLabels[CLAMP(idx, 0, 2)];
@@ -2669,7 +2671,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_SC_SETTINGS:
         case OID_SC_PASTE_LAST:    return 0.0;
         case OID_SRV_ENABLED:      return c->server_enabled ? 1.0 : 0.0;
-        case OID_PAIR_HOST:        return (double)CLAMP(s->pair_host_idx, 0, 3);
+        case OID_PAIR_HOST:        return (double)CLAMP(s->pair_host_idx, 0, 5);
         case OID_PAIR_REMOTE:      return (double)CLAMP(s->pair_remote_idx, 0, 2);
         case OID_SRV_PQ_PIN:       return (double)CLAMP(s->pq_pin_idx, 0, 2);
         case OID_BRIDGE_TOKEN:     return 0.0;
@@ -3272,16 +3274,35 @@ static void settings_exec_pair_host(SettingsApp *s) {
             s->cfg.server_enabled = true;
             rosie_config_write_key(s->config_path, "server", "enabled", "true");
         }
-        if (s->pair_uri[0] && settings_copy_clipboard(s->pair_uri)) {
-            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Copied pairing link to clipboard!");
+        if (!s->pair_uri[0]) {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "TLS certificate unavailable");
+        } else if (settings_copy_clipboard(s->pair_uri)) {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Copied pairing link!");
         } else {
-            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Could not access clipboard");
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Clipboard unavailable");
         }
     } else if (s->pair_host_idx == 1) {
+        const char *sec = (s->cfg.server_token && s->cfg.server_token[0]) ? s->cfg.server_token : "";
+        if (!sec[0]) {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Secret Key not ready");
+        } else if (settings_copy_clipboard(sec)) {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Copied Secret Key!");
+        } else {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Clipboard unavailable");
+        }
+    } else if (s->pair_host_idx == 2) {
+        if (!s->pair_fp[0]) {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Host Key unavailable");
+        } else if (settings_copy_clipboard(s->pair_fp)) {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Copied Host Key!");
+        } else {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Clipboard unavailable");
+        }
+    } else if (s->pair_host_idx == 3) {
         s->pair_use_lan = !s->pair_use_lan;
         settings_refresh_pair_qr(s);
-        snprintf(s->net_action_msg, sizeof(s->net_action_msg), "%s", s->pair_ip);
-    } else if (s->pair_host_idx == 2) {
+        snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Host IP: %s", s->pair_ip);
+    } else if (s->pair_host_idx == 4) {
         char new_tok[65] = "";
         if (rosie_tls_generate_token(new_tok)) {
             char qtok[80];
@@ -3290,7 +3311,7 @@ static void settings_exec_pair_host(SettingsApp *s) {
             free(s->cfg.server_token);
             s->cfg.server_token = rosie_strdup(new_tok);
             settings_refresh_pair_qr(s);
-            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Token rotated");
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Secret Key rotated");
         }
     } else {
         s->cfg.server_enabled = !s->cfg.server_enabled;
@@ -3918,7 +3939,7 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             if (s->cfg.server_enabled) settings_refresh_pair_qr(s);
             break;
         case OID_PAIR_HOST:
-            s->pair_host_idx = CLAMP((int)lrint(raw_val), 0, 3);
+            s->pair_host_idx = CLAMP((int)lrint(raw_val), 0, 5);
             break;
         case OID_PAIR_REMOTE:
             s->pair_remote_idx = CLAMP((int)lrint(raw_val), 0, 2);
@@ -5637,10 +5658,21 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
                 cairo_fill(cr);
             }
 
-            if (s->net_action_msg[0]) {
-                draw_text_smooth(s, cr, s->net_action_msg, opt_cx,
-                                 card_cy + dir * (card_sz * 0.5 + 16.0), 0, 11, 600, 1.0,
-                                 ac.r, ac.g, ac.b, ea, true, ed_moving);
+            {
+                const char *sec = (s->cfg.server_token && s->cfg.server_token[0]) ? s->cfg.server_token : "none";
+                const char *hk  = s->pair_fp[0] ? s->pair_fp : "none";
+                int port = s->cfg.server_port > 0 ? s->cfg.server_port : 7878;
+                char info_line[220];
+                snprintf(info_line, sizeof(info_line),
+                         "%s:%d  \xC2\xB7  Secret: %.8s\xE2\x80\xA6  \xC2\xB7  Host Key: %.10s\xE2\x80\xA6",
+                         s->pair_ip[0] ? s->pair_ip : "127.0.0.1", port, sec, hk);
+                double sub_y = card_cy + dir * (card_sz * 0.5 + 15.0);
+                draw_text_smooth(s, cr, info_line, opt_cx, sub_y, 0, 10, 500, 1.0,
+                                 0.86, 0.90, 0.95, ea, true, ed_moving);
+                if (s->net_action_msg[0]) {
+                    draw_text_smooth(s, cr, s->net_action_msg, opt_cx, sub_y + dir * 16.0, 0, 11, 600, 1.0,
+                                     ac.r, ac.g, ac.b, ea, true, ed_moving);
+                }
             }
 
         } else if (opt->id == OID_PAIR_REMOTE) {

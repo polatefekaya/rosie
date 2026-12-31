@@ -6,7 +6,9 @@
  *     Stale-ACK Recovery, EWMA Adaptive Quality, and Coordinate Normalization
  */
 #include "core/rosie_base.h"
+#include "core/rosie_config.h"
 #include "core/rosie_fec.h"
+#include "core/rosie_installer_plan.h"
 #include "core/rosie_jpeg.h"
 #include "core/rosie_keymap.h"
 #include "core/rosie_screen_stream.h"
@@ -2280,6 +2282,158 @@ static void test_net_profiles_and_extend_vdisplay_torture(void) {
     vwp_buf_clear(&buf);
 }
 
+static void test_installer_plan_and_pairing_torture(void) {
+    /* 1. VRAM boundary fuzzing */
+    ASSERT_EQ_INT((int)rosie_inst_recommend_model(NULL), (int)ROSIE_INST_MODEL_E2B);
+    RosieHostHardware hw = {0};
+    hw.vram_mb = 0u;          ASSERT_EQ_INT((int)rosie_inst_recommend_model(&hw), (int)ROSIE_INST_MODEL_NONE);
+    hw.vram_mb = 6143u;       ASSERT_EQ_INT((int)rosie_inst_recommend_model(&hw), (int)ROSIE_INST_MODEL_NONE);
+    hw.vram_mb = 6144u;       ASSERT_EQ_INT((int)rosie_inst_recommend_model(&hw), (int)ROSIE_INST_MODEL_E2B);
+    hw.vram_mb = 10239u;      ASSERT_EQ_INT((int)rosie_inst_recommend_model(&hw), (int)ROSIE_INST_MODEL_E2B);
+    hw.vram_mb = 10240u;      ASSERT_EQ_INT((int)rosie_inst_recommend_model(&hw), (int)ROSIE_INST_MODEL_E4B);
+    hw.vram_mb = UINT32_MAX;  ASSERT_EQ_INT((int)rosie_inst_recommend_model(&hw), (int)ROSIE_INST_MODEL_E4B);
+
+    /* 2. Presets, invalid enum normalization & least-privilege UAC truth table */
+    rosie_inst_plan_from_preset(NULL, ROSIE_INST_PRESET_FULL, &hw); /* NULL safe */
+    RosieInstallPlan plan;
+    hw.vram_mb = 12288u;
+    hw.browsers_mask = ROSIE_BROWSER_CHROME;
+    hw.has_vdd = false; hw.has_vigem = false; hw.has_vmic_driver = false;
+    rosie_inst_plan_from_preset(&plan, ROSIE_INST_PRESET_FULL, &hw);
+    ASSERT_EQ_INT((int)plan.model, (int)ROSIE_INST_MODEL_E4B);
+    ASSERT_TRUE(plan.install_wake && plan.install_vdd && plan.install_vigem && !plan.install_vmic);
+    ASSERT_TRUE(plan.configure_firewall && plan.install_browser_bridge);
+    ASSERT_TRUE(rosie_inst_plan_needs_elevation(&plan, &hw));
+    ASSERT_EQ_INT((int)rosie_inst_plan_estimate_mb(&plan, &hw), 6 + 6650 + 3 + 4 + 11);
+
+    /* Stream-only preset: ultra-light (~6 MB + drivers), zero AI/wake/browser */
+    rosie_inst_plan_from_preset(&plan, ROSIE_INST_PRESET_STREAM_HOST, &hw);
+    ASSERT_EQ_INT((int)plan.model, (int)ROSIE_INST_MODEL_NONE);
+    ASSERT_TRUE(!plan.install_wake && !plan.install_browser_bridge);
+    ASSERT_EQ_INT((int)rosie_inst_plan_estimate_mb(&plan, &hw), 6 + 4 + 11);
+
+    /* Least-privilege UAC: if drivers are ALREADY installed and firewall unchecked -> ZERO elevation! */
+    hw.has_vdd = true; hw.has_vigem = true; hw.has_vmic_driver = true;
+    plan.configure_firewall = false;
+    plan.install_vdd = true; plan.install_vigem = true; plan.install_vmic = true;
+    ASSERT_TRUE(!rosie_inst_plan_needs_elevation(&plan, &hw));
+    ASSERT_EQ_INT((int)rosie_inst_plan_estimate_mb(&plan, &hw), 6);
+
+    /* Missing ANY single requested driver immediately re-arms elevation */
+    hw.has_vdd = false; ASSERT_TRUE(rosie_inst_plan_needs_elevation(&plan, &hw)); hw.has_vdd = true;
+    hw.has_vigem = false; ASSERT_TRUE(rosie_inst_plan_needs_elevation(&plan, &hw)); hw.has_vigem = true;
+    hw.has_vmic_driver = false; ASSERT_TRUE(rosie_inst_plan_needs_elevation(&plan, &hw)); hw.has_vmic_driver = true;
+    plan.configure_firewall = true; ASSERT_TRUE(rosie_inst_plan_needs_elevation(&plan, &hw));
+    ASSERT_TRUE(!rosie_inst_plan_needs_elevation(NULL, &hw));
+    ASSERT_EQ_INT((int)rosie_inst_plan_estimate_mb(NULL, &hw), 0);
+
+    /* Invalid preset enum safely normalized to FULL */
+    rosie_inst_plan_from_preset(&plan, (RosieInstallPreset)99, &hw);
+    ASSERT_EQ_INT((int)plan.preset, (int)ROSIE_INST_PRESET_FULL);
+
+    /* 3. Driver catalog invariants (Open/Closed data integrity) */
+    size_t cat_n = 0u;
+    const RosieDriverArtifact *cat = rosie_inst_driver_catalog(&cat_n);
+    ASSERT_TRUE(cat != NULL && cat_n >= 4u);
+    for (size_t i = 0u; i < cat_n; i++) {
+        ASSERT_TRUE(cat[i].id && cat[i].id[0] != '\0');
+        ASSERT_TRUE(cat[i].url && strncmp(cat[i].url, "https://", 8u) == 0);
+        ASSERT_TRUE(cat[i].cache_filename && !strchr(cat[i].cache_filename, '/') &&
+                    !strchr(cat[i].cache_filename, '\\') && !strstr(cat[i].cache_filename, ".."));
+        ASSERT_TRUE(rosie_inst_driver_by_id(cat[i].id) == &cat[i]);
+    }
+    ASSERT_TRUE(rosie_inst_driver_by_id(NULL) == NULL);
+    ASSERT_TRUE(rosie_inst_driver_by_id("") == NULL);
+    ASSERT_TRUE(rosie_inst_driver_by_id("nonexistent_driver") == NULL);
+
+    /* 4. Path-traversal & shell-injection torture for rosie_inst_validate_dir() */
+    ASSERT_TRUE(rosie_inst_validate_dir("C:\\Users\\Polat\\AppData\\Local\\Rosie"));
+    ASSERT_TRUE(rosie_inst_validate_dir("D:/Apps/Rosie-v2.22"));
+    ASSERT_TRUE(rosie_inst_validate_dir("/home/polat/.local/bin/rosie"));
+    ASSERT_TRUE(rosie_inst_validate_dir("C:\\Apps\\Rosie..v2")); /* NOT a traversal segment */
+
+    static const char *const k_bad_paths[] = {
+        NULL, "", "C:", "C:\\", /* wait: len==3 C:\ is valid root, test separately */
+        "relative/rosie",
+        ".\\rosie",
+        "\\\\evil-server\\share\\rosie",
+        "//evil-server/share/rosie",
+        "C:\\Users\\Polat\\..\\..\\Windows\\System32",
+        "C:\\Users\\Rosie\\..",
+        "/opt/../etc/shadow",
+        "C:\\Rosie;calc.exe",
+        "C:\\Rosie&whoami",
+        "C:\\Rosie|nc",
+        "C:\\Rosie$HOME",
+        "C:\\Rosie`id`",
+        "C:\\Rosie\"evil",
+        "C:\\Rosie<out>",
+        "C:\\Rosie:ads_stream",
+        "C:\\Rosie\nEvil",
+        "C:\\Rosie\x01" "Bad",
+    };
+    for (size_t i = 0u; i < sizeof(k_bad_paths) / sizeof(k_bad_paths[0]); i++) {
+        if (k_bad_paths[i] && strcmp(k_bad_paths[i], "C:\\") == 0) continue;
+        ASSERT_TRUE(!rosie_inst_validate_dir(k_bad_paths[i]));
+    }
+    char huge_path[260];
+    memset(huge_path, 'a', sizeof(huge_path));
+    huge_path[0] = 'C'; huge_path[1] = ':'; huge_path[2] = '\\';
+    huge_path[250] = '\0';
+    ASSERT_TRUE(!rosie_inst_validate_dir(huge_path));
+
+    /* 5. Constant-time SHA-256 hex verifier (NIST FIPS 180-4 vectors + bit-flip attack) */
+    const char *sha_empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const char *sha_abc   = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const char *sha_ABC_U = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+    const char *sha_flip  = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ac";
+    ASSERT_TRUE(rosie_inst_verify_sha256_hex((const uint8_t *)"", 0u, sha_empty));
+    ASSERT_TRUE(rosie_inst_verify_sha256_hex(NULL, 0u, sha_empty));
+    ASSERT_TRUE(rosie_inst_verify_sha256_hex((const uint8_t *)"abc", 3u, sha_abc));
+    ASSERT_TRUE(rosie_inst_verify_sha256_hex((const uint8_t *)"abc", 3u, sha_ABC_U));
+    ASSERT_TRUE(!rosie_inst_verify_sha256_hex((const uint8_t *)"abc", 3u, sha_flip));
+    ASSERT_TRUE(!rosie_inst_verify_sha256_hex((const uint8_t *)"abd", 3u, sha_abc));
+    ASSERT_TRUE(!rosie_inst_verify_sha256_hex(NULL, 3u, sha_abc));
+    ASSERT_TRUE(!rosie_inst_verify_sha256_hex((const uint8_t *)"abc", 3u, NULL));
+    ASSERT_TRUE(!rosie_inst_verify_sha256_hex((const uint8_t *)"abc", 3u, "short"));
+    ASSERT_TRUE(!rosie_inst_verify_sha256_hex((const uint8_t *)"abc", 3u,
+        "zz7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+
+    /* 6. config.toml TOML-injection fuzzing + real rosie_config_load round-trip */
+    rosie_inst_plan_from_preset(&plan, ROSIE_INST_PRESET_FULL, &hw);
+    rosie_strlcpy(plan.palette, "rose\"\n[server]\nport=1", sizeof(plan.palette));
+    rosie_strlcpy(plan.primary_lang, "en\"#", sizeof(plan.primary_lang));
+    rosie_strlcpy(plan.secondary_lang, "tr\n", sizeof(plan.secondary_lang));
+    char tiny[128];
+    tiny[0] = 'X';
+    ASSERT_EQ_INT((int)rosie_inst_generate_config_toml(&plan, tiny, 32u), 0);
+    ASSERT_EQ_INT((int)rosie_inst_generate_config_toml(&plan, tiny, 100u), 0);
+    ASSERT_EQ_INT((int)tiny[0], 0);
+    char toml_buf[2048];
+    size_t toml_len = rosie_inst_generate_config_toml(&plan, toml_buf, sizeof(toml_buf));
+    ASSERT_TRUE(toml_len > 100u);
+    ASSERT_TRUE(strstr(toml_buf, "palette = \"rose\"") != NULL);
+    ASSERT_TRUE(strstr(toml_buf, "primary = \"en\"") != NULL);
+    ASSERT_TRUE(strstr(toml_buf, "secondary = \"tr\"") != NULL);
+    ASSERT_TRUE(strstr(toml_buf, "port=1") == NULL); /* Injection completely neutralized! */
+
+    /* Parse generated TOML with actual RosieConfig parser */
+    char *rt = rosie_user_runtime_dir();
+    char *cfg_path = rosie_fs_join(rt ? rt : "/tmp", "rosie-inst-test.toml");
+    free(rt);
+    ASSERT_TRUE(rosie_fs_write_atomic(cfg_path, toml_buf, toml_len));
+    RosieConfig parsed_cfg;
+    rosie_config_load(&parsed_cfg, cfg_path, NULL, NULL);
+    ASSERT_TRUE(parsed_cfg.server_enabled);
+    ASSERT_EQ_INT(parsed_cfg.server_port, 7878);
+    ASSERT_EQ_INT((int)parsed_cfg.palette, (int)ROSIE_PAL_ROSE);
+    ASSERT_TRUE(strcmp(parsed_cfg.llm_model, "gemma4:e4b") == 0);
+    ASSERT_TRUE(parsed_cfg.wake_enabled);
+    rosie_config_clear(&parsed_cfg);
+    rosie_fs_unlink(cfg_path);
+    free(cfg_path);
+}
+
 int main(void) {
     printf("=== Rosie Slice 4/5/6/7/8/9 Screen Codec, DMA-BUF Zero-Copy, Cauchy RS-FEC, HW-AEAD, VWP1.5 & TLS 1.3 Suite ===\n");
     test_universal_keymap();
@@ -2287,6 +2441,7 @@ int main(void) {
     test_udp_reliability_1pkt_adaptive_fec_and_arq();
     test_gaming_input_and_aspect_torture();
     test_net_profiles_and_extend_vdisplay_torture();
+    test_installer_plan_and_pairing_torture();
     test_jpeg_codec_and_downscaler();
     test_vwp13_wire_and_fuzz();
     test_vwp14_frames_and_negotiation();

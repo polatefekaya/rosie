@@ -1,0 +1,37 @@
+name: Release Packages (Windows Setup + Portable + Linux)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  windows-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW-w64 & CMake
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 cmake zip curl
+      - name: Cache static MinGW mbedTLS + Opus
+        uses: actions/cache@v4
+        with:
+          path: .deps/win32
+          key: win32-deps-mbedtls363-opus152
+      - name: Build Windows Release (rosie.exe + RosieSetup.exe w/ static TLS 1.3 + Opus)
+        run: |
+          make win32-release
+          mkdir -p dist/Rosie-Portable-x64
+          cp build/win32/rosie.exe build/win32/RosieSetup.exe dist/Rosie-Portable-x64/
+          cp scripts/install-windows.ps1 scripts/uninstall-windows.ps1 dist/Rosie-Portable-x64/
+          (cd dist && zip -r Rosie-Portable-x64.zip Rosie-Portable-x64)
+          cp build/win32/RosieSetup.exe dist/Rosie-Setup-x64.exe
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rosie-windows-x64
+          path: |
+            dist/Rosie-Setup-x64.exe
+            dist/Rosie-Portable-x64.zip
