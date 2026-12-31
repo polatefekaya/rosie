@@ -11968,29 +11968,30 @@ static bool test_core_m62_continuous_adaptation_anchor_guard_and_owner_verify(vo
     ASSERT_EQ_INT((int)v.items[0].n_protos, 1);
     ASSERT_EQ_INT((int)v.items[0].total_samples, 1);
 
-    /* Feed 9 genuinely diverse conditions (cos(0.75) ~= 0.73 >= anchor_floor 0.56) across axes 1..9:
-     * bank fills to 8 slots, then merges redundant non-anchor pairs WITHOUT EVER mutating slot 0! */
+    /* Feed ROSIE_SPK_MAX_PROTOS+1 genuinely diverse conditions across axes 1..17:
+     * bank fills to 16 slots, then merges redundant non-anchor pairs WITHOUT EVER mutating slot 0! */
     float cond[32];
-    for (uint32_t ax = 1u; ax <= 9u; ax++) {
+    const uint32_t n_cond = (uint32_t)ROSIE_SPK_MAX_PROTOS + 1u;
+    for (uint32_t ax = 1u; ax <= n_cond; ax++) {
         m62_make_unit_vec(cond, D, anchor, ax, 0.75f);
         ASSERT_TRUE(rosie_spk_vault_adapt(&v, "You", "onnx", cond, D, false));
     }
     ASSERT_EQ_INT((int)v.items[0].n_protos, ROSIE_SPK_MAX_PROTOS);
-    ASSERT_EQ_INT((int)v.items[0].total_samples, 10);
+    ASSERT_EQ_INT((int)v.items[0].total_samples, (int)(1u + n_cond));
     /* Slot 0 (anchor) MUST be 100% immutable! */
     ASSERT_TRUE(rosie_spk_cosine(v.items[0].protos[0], anchor, D) > 0.9999f);
 
     /* 2. Adversarial Anti-Drift Attack: 20 gradual impostors (orthogonal / far from anchor) */
     float imp[32] = {0};
-    imp[15] = 1.0f;
+    imp[25] = 1.0f;
     for (int step = 0; step < 20; step++) {
         /* Try angles far beyond anchor_floor (cos(1.15) ~= 0.41 < 0.56) */
-        m62_make_unit_vec(cond, D, anchor, (uint32_t)(12 + (step % 8)), 1.15f);
+        m62_make_unit_vec(cond, D, anchor, (uint32_t)(20 + (step % 8)), 1.15f);
         ASSERT_TRUE(!rosie_spk_vault_adapt(&v, "You", "onnx", cond, D, false));
     }
     ASSERT_TRUE(!rosie_spk_vault_adapt(&v, "You", "onnx", imp, D, false));
     /* Sample count unchanged and anchor intact! */
-    ASSERT_EQ_INT((int)v.items[0].total_samples, 10);
+    ASSERT_EQ_INT((int)v.items[0].total_samples, (int)(1u + n_cond));
     ASSERT_TRUE(rosie_spk_cosine(v.items[0].protos[0], anchor, D) > 0.9999f);
 
     /* Impostor MUST NOT match "You" */
@@ -12018,7 +12019,7 @@ static bool test_core_m62_continuous_adaptation_anchor_guard_and_owner_verify(vo
     ASSERT_EQ_INT((int)v_reloaded.count, 1);
     ASSERT_TRUE(v_reloaded.items[0].anchor_locked);
     ASSERT_EQ_INT((int)v_reloaded.items[0].n_protos, ROSIE_SPK_MAX_PROTOS);
-    ASSERT_EQ_INT((int)v_reloaded.items[0].total_samples, 10);
+    ASSERT_EQ_INT((int)v_reloaded.items[0].total_samples, (int)(1u + n_cond));
     ASSERT_TRUE(v_reloaded.items[0].created_ts > 0);
     ASSERT_TRUE(rosie_spk_cosine(v_reloaded.items[0].protos[0], anchor, D) > 0.9995f);
 
@@ -16196,6 +16197,48 @@ static bool test_core_m86_multi_mic_anchors_and_remote_voice_id(void) {
     ASSERT_EQ_INT((int)rid_trust.role, (int)ROSIE_ROLE_OWNER);
     ASSERT_EQ_INT((int)rid_trust.tier, (int)ROSIE_SPK_MATCH_HIGH);
     ASSERT_STR_EQ(rid_trust.name, "Polat");
+
+    /* 7. Kaldi continuous fbank80 check on quiet -36 dBFS audio (zero collapsed low Mel bins!) */
+    float *quiet_sp = (float *)calloc(N_SP, sizeof(float));
+    ASSERT_TRUE(quiet_sp != NULL);
+    for (size_t i = 0u; i < N_SP; i++) quiet_sp[i] = band_speech[i] * 0.04f; /* ~-36 dBFS */
+    float *qfb = NULL;
+    size_t qnf = 0u;
+    ASSERT_TRUE(rosie_spk_compute_fbank80(quiet_sp, N_SP, &qfb, &qnf));
+    ASSERT_TRUE(qfb != NULL && qnf >= 50u);
+    /* Verify adjacent low-frequency Mel bins (0..14) are genuinely distinct, NOT collapsed copies! */
+    int distinct_low_pairs = 0;
+    for (int m = 0; m < 14; m++) {
+        double diff_sum = 0.0;
+        for (size_t f = 0u; f < qnf; f++) {
+            float a = qfb[f * 80u + (size_t)m];
+            float b = qfb[f * 80u + (size_t)(m + 1)];
+            ASSERT_TRUE(isfinite(a) && isfinite(b));
+            diff_sum += fabs((double)a - (double)b);
+        }
+        if (diff_sum / (double)qnf > 1e-3) distinct_low_pairs++;
+    }
+    ASSERT_TRUE(distinct_low_pairs >= 12);
+    free(qfb);
+    free(quiet_sp);
+
+    /* 8. Seamless legacy "onnx" -> "onnx_k80" migration preserves role/prefs/prompt! */
+    RosieSpeakerVault mv;
+    rosie_spk_vault_init(&mv);
+    ASSERT_TRUE(rosie_spk_vault_enroll(&mv, "You", "onnx", emb_pc, D));
+    ASSERT_TRUE(rosie_spk_vault_rename(&mv, "You", "Polat"));
+    ASSERT_TRUE(rosie_spk_vault_set_prefs(&mv, "Polat", "tr", "M2"));
+    ASSERT_TRUE(rosie_spk_vault_set_agent_prompt(&mv, "Polat", "Be concise."));
+    ASSERT_TRUE(rosie_spk_vault_enroll(&mv, "Polat", "onnx_k80", emb_tab, D));
+    ASSERT_EQ_INT((int)mv.count, 1);
+    const RosieSpeakerProfile *mp = rosie_spk_vault_find(&mv, "Polat", "onnx_k80");
+    ASSERT_TRUE(mp != NULL);
+    ASSERT_EQ_INT((int)mp->role, (int)ROSIE_ROLE_OWNER);
+    ASSERT_STR_EQ(mp->preferred_lang, "tr");
+    ASSERT_STR_EQ(mp->tts_voice, "M2");
+    ASSERT_STR_EQ(mp->agent_prompt, "Be concise.");
+    ASSERT_EQ_INT((int)mp->n_protos, 1);
+    rosie_spk_vault_clear(&mv);
 
     rosie_spk_encoder_free(enc);
     rosie_runtime_clear(&rt);

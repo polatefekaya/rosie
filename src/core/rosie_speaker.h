@@ -27,7 +27,7 @@ extern "C" {
 
 #define ROSIE_SPK_MAX_DIM      512
 #define ROSIE_SPK_DSP_DIM      32
-#define ROSIE_SPK_MAX_PROTOS   8
+#define ROSIE_SPK_MAX_PROTOS   16
 #define ROSIE_SPK_MAX_PROFILES 64
 #define ROSIE_SPK_MAX_CLUSTERS 12
 
@@ -144,7 +144,7 @@ bool  rosie_spk_vault_save(const RosieSpeakerVault *v, const char *path);
  * - NEVER creates a reserved OWNER profile ("You"/"owner") — passive audio can never lock the owner
  *   slot-0 anchor, even with `user_confirmed == true`. Use `rosie_spk_vault_enroll()` /
  *   `rosie_spk_enroll_pcm()` from an explicit user-driven enrollment flow instead.
- * - Diverse conditions fill up to `ROSIE_SPK_MAX_PROTOS` (8) slots; when full, the two most
+ * - Diverse conditions fill up to `ROSIE_SPK_MAX_PROTOS` (16) slots; when full, the two most
  *   redundant non-anchor slots merge together so rare acoustic conditions are preserved! */
 bool rosie_spk_vault_adapt(RosieSpeakerVault *v,
                            const char        *name,

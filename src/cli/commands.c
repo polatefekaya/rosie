@@ -1696,9 +1696,15 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
                     return 1;
                 }
             } else {
-                /* Record 5 seconds from live PipeWire mic */
+                /* Record 4 x 10s (40 seconds total) guided multi-style prompts from live PipeWire mic */
+                static const char *const k_prompts[4] = {
+                    "[1/4 · 10s] Normal voice — Read aloud: \"Hey Rosie, today I am organizing my workspace, checking my notes, and getting ready to focus on my next project.\"",
+                    "[2/4 · 10s] Quick commands — Say clearly: \"Open my terminal. Switch to workspace two. Set a ten minute timer. Search my vault for design notes.\"",
+                    "[3/4 · 10s] Louder / slightly further back — Say clearly: \"Rosie, pause the music, turn on the desk lamp, and tell me what meetings are on my schedule today.\"",
+                    "[4/4 · 10s] Softer / closer voice (or secondary language) — Read calmly: \"Sometimes I speak quietly late at night, and sometimes I switch languages: Bazen geceleri daha sakin bir tonda konuşurum.\"",
+                };
                 EnrollMicRec er = {0};
-                er.cap = ROSIE_MEETING_SR * 5u;
+                er.cap = ROSIE_MEETING_SR * 42u;
                 er.buf = (float *)calloc(er.cap, sizeof(float));
                 g_mutex_init(&er.mu);
                 VoxAudioStream *st = (er.buf && vox_audio_backend()->start)
@@ -1711,14 +1717,18 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
                     free(sp_path);
                     return 1;
                 }
-                printf("Speak naturally for 5 seconds to enroll '%s'...\n", arg2);
-                fflush(stdout);
-                for (int t = 0; t < 52; t++) {
-                    rosie_sleep_ms(100);
-                    g_mutex_lock(&er.mu);
-                    bool full = (er.len >= er.cap);
-                    g_mutex_unlock(&er.mu);
-                    if (full) break;
+                printf("Guided 40-second voice enrollment for '%s' (4 prompts x 10s):\n", arg2);
+                for (int p_idx = 0; p_idx < 4; p_idx++) {
+                    printf("\n%s\n", k_prompts[p_idx]);
+                    for (int sec = 10; sec >= 1; sec--) {
+                        printf("\r  Recording prompt %d/4... %2ds left ", p_idx + 1, sec);
+                        fflush(stdout);
+                        for (int step_i = 0; step_i < 10; step_i++) {
+                            rosie_sleep_ms(100);
+                        }
+                    }
+                    printf("\r  Prompt %d/4 captured.              \n", p_idx + 1);
+                    fflush(stdout);
                 }
                 vox_audio_backend()->stop(st);
                 pcm = er.buf;

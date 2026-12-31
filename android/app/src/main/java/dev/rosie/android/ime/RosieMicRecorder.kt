@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
-import android.os.Build
 import dev.rosie.android.net.RosieAudioEncoder
 import kotlin.math.abs
 import kotlin.math.log10
@@ -39,15 +38,12 @@ class RosieMicRecorder(
         if (minBuf <= 0) return false
 
         val bufSize = max(minBuf, RosieAudioEncoder.FRAME_SAMPLES * 8)
-        // Prefer UNPROCESSED (API 24+) to preserve natural vocal timbre/formants for neural speaker ID
-        // without aggressive OEM voice DSP; fall back cleanly to VOICE_RECOGNITION then MIC.
-        val sources = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                add(MediaRecorder.AudioSource.UNPROCESSED)
-            }
-            add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
-            add(MediaRecorder.AudioSource.MIC)
-        }
+        // Prefer VOICE_RECOGNITION so Android's near-field dual-mic beamforming suppresses
+        // far-field background room chatter without telephony band-limiting; fall back to MIC.
+        val sources = listOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+        )
         var recorder: AudioRecord? = null
         for (src in sources) {
             val candidate = try {

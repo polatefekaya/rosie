@@ -260,9 +260,24 @@ class RosieSessionHub(context: Context) {
         private set
     var enrollSecondsLeft: Int = 0
         private set
+    var enrollStepIndex: Int = 0
+        private set
+    var enrollTotalSteps: Int = 4
+        private set
+    var enrollPromptTitle: String = ""
+        private set
+    var enrollPromptText: String = ""
+        private set
+    var enrollWaitingRetry: Boolean = false
+        private set
     private var activeSessionTarget: MicTarget = MicTarget.NONE
     private var enrollProfileId: String? = null
     private var enrollTickRunnable: Runnable? = null
+    private var enrollNextStepRunnable: Runnable? = null
+    private val enrollStepClips = arrayOfNulls<ShortArray>(4)
+    private var enrollCurBuf = ShortArray(0)
+    private var enrollCurLen = 0
+    private var enrollCurActiveFrames = 0
     private var pendingVaultQuery: String = ""
     private var pendingFetchProviderId: String = ""
     private var chatInFlight: Boolean = false
@@ -466,12 +481,10 @@ class RosieSessionHub(context: Context) {
                 val spoken = msg.finalText.ifBlank { msg.pasteText }.trim()
                 if (target == MicTarget.ENROLL_VOICE) {
                     val enrolledName = enrollingProfile ?: enrollProfileId ?: "profile"
-                    enrollingProfile = null
-                    enrollProfileId = null
-                    enrollSecondsLeft = 0
+                    clearEnrollmentState()
                     if (spoken.startsWith("OK:")) {
                         setMascot(MascotState.SENT, "Voice enrolled")
-                        for (o in observers) o.onToast("Mic enrolled for $enrolledName")
+                        for (o in observers) o.onToast("40s voiceprint enrolled for $enrolledName")
                         syncFromServer()
                         mainHandler.postDelayed({
                             if (micTarget == MicTarget.NONE && !chatInFlight && !ttsPlayer.isSpeaking) {
@@ -480,7 +493,7 @@ class RosieSessionHub(context: Context) {
                         }, 1400L)
                     } else {
                         val err = spoken.removePrefix("ERR:").trim()
-                            .ifBlank { "Speak clearly for 3–5 seconds" }
+                            .ifBlank { "Speak clearly closer to the mic" }
                         setMascot(MascotState.ALERT, "Try again")
                         for (o in observers) o.onToast(err)
                     }
@@ -764,9 +777,7 @@ class RosieSessionHub(context: Context) {
                 clearStreamingReply()
                 clearLivePreview()
                 activeSessionTarget = MicTarget.NONE
-                enrollingProfile = null
-                enrollProfileId = null
-                enrollSecondsLeft = 0
+                clearEnrollmentState()
                 if (micTarget != MicTarget.NONE) stopMicCapture(cancel = true)
                 setMascot(MascotState.ALERT, message.take(32))
                 for (o in observers) o.onToast(message)
@@ -1303,62 +1314,138 @@ class RosieSessionHub(context: Context) {
         return true
     }
 
+    private fun clearEnrollmentState() {
+        enrollTickRunnable?.let { mainHandler.removeCallbacks(it) }
+        enrollTickRunnable = null
+        enrollNextStepRunnable?.let { mainHandler.removeCallbacks(it) }
+        enrollNextStepRunnable = null
+        enrollingProfile = null
+        enrollProfileId = null
+        enrollSecondsLeft = 0
+        enrollStepIndex = 0
+        enrollPromptTitle = ""
+        enrollPromptText = ""
+        enrollWaitingRetry = false
+        for (i in enrollStepClips.indices) enrollStepClips[i] = null
+        enrollCurBuf = ShortArray(0)
+        enrollCurLen = 0
+        enrollCurActiveFrames = 0
+    }
+
+    private fun enrollPromptFor(stepIdx: Int): Pair<String, String> {
+        val isTr = cfg.lang.startsWith("tr", ignoreCase = true)
+        val hasTrSecondary = serverSettings.secondaryLang.startsWith("tr", ignoreCase = true)
+        val hasEnSecondary = serverSettings.secondaryLang.startsWith("en", ignoreCase = true)
+        return if (isTr) {
+            when (stepIdx) {
+                0 -> "Normal ton" to "Merhaba Rosie, bugün çalışma alanımı düzenliyorum, notlarıma göz atıyorum ve yeni projem için hazırlanıyorum."
+                1 -> "Kısa komutlar" to "Terminali aç. İkinci çalışma alanına geç. On dakikalık zamanlayıcı kur. Kasamda tasarım notlarını ara."
+                2 -> "Daha yüksek · uzaktan" to "Rosie, müziği duraklat, çalışma lambasını yak ve bugün takvimimde hangi toplantıların olduğunu bana söyle."
+                else -> if (hasEnSecondary) {
+                    "Soft · English" to "Sometimes I switch to English and speak quietly late at night, so learning my calm bilingual tone helps you recognize me reliably anytime."
+                } else {
+                    "Kısık · yakın ton" to "Bazen geceleri çok alçak ve sakin bir sesle konuşurum, bu yüzden sakin tonumu öğrenmen beni her zaman doğru tanımanı sağlar."
+                }
+            }
+        } else {
+            when (stepIdx) {
+                0 -> "Normal voice" to "Hey Rosie, today I am organizing my workspace, checking my notes, and getting ready to focus on my next project."
+                1 -> "Quick commands" to "Open my terminal. Switch to workspace two. Set a ten minute timer. Search my vault for design notes."
+                2 -> "Louder · step back" to "Rosie, pause the music, turn on the desk lamp, and tell me what meetings are on my schedule today."
+                else -> if (hasTrSecondary) {
+                    "Soft · Türkçe" to "Bazen geceleri Türkçe ve daha sakin bir tonda konuşurum, bu yüzden her iki dildeki sesimi öğrenmen beni her zaman doğru tanımanı sağlar."
+                } else {
+                    "Soft · close voice" to "Sometimes I speak quietly late at night, so learning my calm tone helps you recognize me reliably anytime."
+                }
+            }
+        }
+    }
+
     fun startVoiceEnrollment(profileName: String): Boolean {
         if (!connected) {
             for (o in observers) o.onToast("Connect to desktop server first")
             return false
         }
         ttsPlayer.stop()
-        if (micTarget == MicTarget.ENROLL_VOICE) {
-            stopMicCapture(cancel = false)
-            return true
-        }
         if (micTarget != MicTarget.NONE) stopMicCapture(cancel = true)
+        clearEnrollmentState()
 
         val cleanName = profileName.trim().take(23).ifEmpty { "You" }
-        val seq = client.startSession(
-            config = cfg.copy(previewEnabled = false),
-            appProfile = "@enroll:$cleanName",
-            desktopMic = false,
-            incognito = false,
-        )
-        if (seq <= 0) {
-            for (o in observers) o.onToast("Server unavailable")
-            return false
-        }
-
         enrollProfileId = cleanName
         enrollingProfile = cleanName
-        enrollSecondsLeft = 5
-        val recorder = RosieMicRecorder { samples, count, _ ->
-            client.feedPcm(samples, count)
+        enrollTotalSteps = 4
+        return beginEnrollStep(0)
+    }
+
+    fun retryEnrollStep(): Boolean {
+        if (enrollingProfile == null) return false
+        return beginEnrollStep(enrollStepIndex)
+    }
+
+    fun cancelVoiceEnrollment() {
+        val wasRecording = (micTarget == MicTarget.ENROLL_VOICE)
+        if (wasRecording) {
+            stopMicCapture(cancel = true)
+        } else {
+            if (activeSessionTarget == MicTarget.ENROLL_VOICE) {
+                activeSessionTarget = MicTarget.NONE
+                client.cancelSession()
+            }
+            clearEnrollmentState()
+            setMascot(MascotState.CANCELLED, "Cancelled")
+        }
+    }
+
+    private fun beginEnrollStep(stepIdx: Int): Boolean {
+        val name = enrollingProfile ?: return false
+        enrollTickRunnable?.let { mainHandler.removeCallbacks(it) }
+        enrollTickRunnable = null
+        enrollNextStepRunnable?.let { mainHandler.removeCallbacks(it) }
+        enrollNextStepRunnable = null
+        mic?.stop()
+        mic = null
+
+        val (title, prompt) = enrollPromptFor(stepIdx)
+        enrollStepIndex = stepIdx
+        enrollPromptTitle = title
+        enrollPromptText = prompt
+        enrollSecondsLeft = 10
+        enrollWaitingRetry = false
+        enrollCurBuf = ShortArray(RosieAudioEncoder.SAMPLE_RATE * 11)
+        enrollCurLen = 0
+        enrollCurActiveFrames = 0
+
+        val recorder = RosieMicRecorder { samples, count, lvl ->
+            val cap = enrollCurBuf.size
+            val rem = cap - enrollCurLen
+            val take = if (count < rem) count else rem
+            if (take > 0) {
+                System.arraycopy(samples, 0, enrollCurBuf, enrollCurLen, take)
+                enrollCurLen += take
+            }
+            if (lvl > 0.08f) enrollCurActiveFrames++
             RosieMascotMath.analyzePcm16(samples, count, RosieAudioEncoder.SAMPLE_RATE, 1.0, micAudioFrame)
             dispatchAudioFrameThrottled(micAudioFrame)
         }
         if (!recorder.start()) {
-            client.cancelSession()
-            enrollProfileId = null
-            enrollingProfile = null
-            enrollSecondsLeft = 0
+            clearEnrollmentState()
             for (o in observers) o.onToast("Microphone unavailable")
             return false
         }
         mic = recorder
         micTarget = MicTarget.ENROLL_VOICE
-        activeSessionTarget = MicTarget.ENROLL_VOICE
-        setMascot(MascotState.LISTENING, "Speak naturally · 5s")
+        setMascot(MascotState.LISTENING, "${stepIdx + 1}/4 · 10s")
 
-        enrollTickRunnable?.let { mainHandler.removeCallbacks(it) }
         val tick = object : Runnable {
             override fun run() {
-                if (micTarget != MicTarget.ENROLL_VOICE) return
+                if (micTarget != MicTarget.ENROLL_VOICE || enrollingProfile != name) return
                 val next = enrollSecondsLeft - 1
                 if (next <= 0) {
                     enrollSecondsLeft = 0
-                    stopMicCapture(cancel = false)
+                    finishEnrollStep()
                 } else {
                     enrollSecondsLeft = next
-                    setMascot(MascotState.LISTENING, "Speak naturally · ${next}s")
+                    setMascot(MascotState.LISTENING, "${stepIdx + 1}/4 · ${next}s")
                     mainHandler.postDelayed(this, 1000L)
                 }
             }
@@ -1368,11 +1455,101 @@ class RosieSessionHub(context: Context) {
         return true
     }
 
+    private fun finishEnrollStep() {
+        val name = enrollingProfile ?: return
+        val stepIdx = enrollStepIndex
+        enrollTickRunnable?.let { mainHandler.removeCallbacks(it) }
+        enrollTickRunnable = null
+        micTarget = MicTarget.NONE
+        mic?.stop()
+        mic = null
+        val zero = MascotAudioFrame()
+        for (o in observers) o.onAudioFrame(zero)
+
+        // Require at least ~1.2 s of active speech in the 10-second prompt
+        if (enrollCurLen < RosieAudioEncoder.SAMPLE_RATE * 2 || enrollCurActiveFrames < 45) {
+            enrollWaitingRetry = true
+            setMascot(MascotState.ALERT, "Speak louder · retry")
+            for (o in observers) o.onToast("Prompt ${stepIdx + 1}/4 was too quiet — tap Retry")
+            return
+        }
+
+        enrollStepClips[stepIdx] = enrollCurBuf.copyOf(enrollCurLen)
+        enrollCurBuf = ShortArray(0)
+        enrollCurLen = 0
+
+        if (stepIdx + 1 < enrollTotalSteps) {
+            val nextIdx = stepIdx + 1
+            val (nextTitle, nextPrompt) = enrollPromptFor(nextIdx)
+            enrollStepIndex = nextIdx
+            enrollPromptTitle = nextTitle
+            enrollPromptText = nextPrompt
+            enrollSecondsLeft = 10
+            setMascot(MascotState.POLISHING, "Next: ${nextIdx + 1}/4")
+            val adv = Runnable {
+                if (enrollingProfile == name && !enrollWaitingRetry) {
+                    beginEnrollStep(nextIdx)
+                }
+            }
+            enrollNextStepRunnable = adv
+            mainHandler.postDelayed(adv, 900L)
+        } else {
+            uploadCombinedEnrollment(name)
+        }
+    }
+
+    private fun uploadCombinedEnrollment(profileName: String) {
+        val clips = enrollStepClips.mapNotNull { it }
+        if (clips.isEmpty()) {
+            clearEnrollmentState()
+            for (o in observers) o.onToast("No audio captured")
+            return
+        }
+        val seq = client.startSession(
+            config = cfg.copy(previewEnabled = false),
+            appProfile = "@enroll:$profileName",
+            desktopMic = false,
+            incognito = false,
+        )
+        if (seq <= 0) {
+            clearEnrollmentState()
+            for (o in observers) o.onToast("Server unavailable")
+            return
+        }
+        activeSessionTarget = MicTarget.ENROLL_VOICE
+        setMascot(MascotState.POLISHING, "Saving 40s voiceprint")
+        Thread({
+            try {
+                val frameSize = RosieAudioEncoder.FRAME_SAMPLES
+                val chunk = ShortArray(frameSize)
+                for (clip in clips) {
+                    var off = 0
+                    while (off < clip.size) {
+                        val n = minOf(frameSize, clip.size - off)
+                        System.arraycopy(clip, off, chunk, 0, n)
+                        client.feedPcm(chunk, n)
+                        off += n
+                    }
+                }
+                client.stopSession()
+            } catch (_: Throwable) {
+                mainHandler.post {
+                    clearEnrollmentState()
+                    activeSessionTarget = MicTarget.NONE
+                    setMascot(MascotState.ALERT, "Upload failed")
+                    for (o in observers) o.onToast("Failed to send enrollment audio")
+                }
+            }
+        }, "rosie-enroll-tx").start()
+    }
+
     fun stopMicCapture(cancel: Boolean = false) {
         val target = micTarget
         micTarget = MicTarget.NONE
         enrollTickRunnable?.let { mainHandler.removeCallbacks(it) }
         enrollTickRunnable = null
+        enrollNextStepRunnable?.let { mainHandler.removeCallbacks(it) }
+        enrollNextStepRunnable = null
         mic?.stop()
         mic = null
         autoStopScheduled.set(false)
@@ -1403,16 +1580,15 @@ class RosieSessionHub(context: Context) {
                 }
             }
             MicTarget.ENROLL_VOICE -> {
-                enrollSecondsLeft = 0
                 if (cancel) {
-                    enrollProfileId = null
-                    enrollingProfile = null
-                    activeSessionTarget = MicTarget.NONE
-                    client.cancelSession()
+                    clearEnrollmentState()
+                    if (activeSessionTarget == MicTarget.ENROLL_VOICE) {
+                        activeSessionTarget = MicTarget.NONE
+                        client.cancelSession()
+                    }
                     setMascot(MascotState.CANCELLED, "Cancelled")
                 } else {
-                    client.stopSession()
-                    setMascot(MascotState.POLISHING, "Saving voiceprint")
+                    finishEnrollStep()
                 }
             }
             MicTarget.NONE -> Unit

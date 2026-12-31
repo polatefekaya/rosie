@@ -56,6 +56,61 @@ private fun roleLabel(role: Int): String = when (role) {
     else -> "Sandbox"
 }
 
+@Composable
+private fun GuidedEnrollmentCard(
+    state: RosieUiState,
+    controller: RosieAppController,
+) {
+    val c = LocalRosieColors.current
+    val isRecording = state.micTarget == dev.rosie.android.ui.RosieSessionHub.MicTarget.ENROLL_VOICE
+    val isUploading = !isRecording && !state.enrollWaitingRetry && state.enrollSecondsLeft == 0
+    val header = when {
+        isUploading -> "Saving 40s voiceprint"
+        state.enrollWaitingRetry -> "Step ${state.enrollStepIndex + 1}/${state.enrollTotalSteps} · ${state.enrollPromptTitle}"
+        isRecording -> "Step ${state.enrollStepIndex + 1}/${state.enrollTotalSteps} · ${state.enrollPromptTitle} · ${state.enrollSecondsLeft}s"
+        else -> "Next: Step ${state.enrollStepIndex + 1}/${state.enrollTotalSteps} · ${state.enrollPromptTitle}"
+    }
+    RosieGroupedSection(title = header) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (!isUploading && state.enrollPromptText.isNotBlank()) {
+                Text(
+                    text = "“${state.enrollPromptText}”",
+                    style = RosieType.RowTitle,
+                    color = c.inkPrimary,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (state.enrollWaitingRetry) {
+                    RosiePrimaryButton(
+                        text = "Retry prompt",
+                        onClick = { controller.hub.retryEnrollStep() },
+                        modifier = Modifier.weight(1f),
+                    )
+                } else if (isRecording) {
+                    RosieSecondaryButton(
+                        text = "Retake",
+                        icon = RosieIconId.REFRESH,
+                        onClick = { controller.hub.retryEnrollStep() },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (!isUploading) {
+                    RosieSecondaryButton(
+                        text = "Cancel",
+                        icon = RosieIconId.STOP,
+                        tint = c.coral,
+                        onClick = { controller.hub.cancelVoiceEnrollment() },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+}
+
 /**
  * Voice Profiles & Active Speaker RBAC workspace.
  */
@@ -118,39 +173,29 @@ fun ProfilesScreen(
                 val enrollTarget = state.profiles.firstOrNull { it.role == VwpProtocol.ROLE_OWNER }?.name
                     ?: state.profiles.firstOrNull()?.name
                     ?: "You"
-                val isEnrolling = state.micTarget == dev.rosie.android.ui.RosieSessionHub.MicTarget.ENROLL_VOICE ||
-                    state.enrollingProfile != null
-                val enrollTitle = when {
-                    state.micTarget == dev.rosie.android.ui.RosieSessionHub.MicTarget.ENROLL_VOICE ->
-                        "Recording · ${state.enrollSecondsLeft}s"
-                    state.enrollingProfile != null -> "Saving voiceprint"
-                    else -> "Enroll this mic · $enrollTarget"
-                }
-                RosieGroupedSection(title = "This device") {
-                    RosieSettingsRow(
-                        title = enrollTitle,
-                        leadingIcon = if (isEnrolling) RosieIconId.STOP else RosieIconId.MIC,
-                        leadingTint = if (isEnrolling) c.coral else c.accent,
-                        showChevron = !isEnrolling,
-                        onClick = {
-                            if (state.micTarget == dev.rosie.android.ui.RosieSessionHub.MicTarget.ENROLL_VOICE) {
-                                controller.hub.stopMicCapture(cancel = false)
-                            } else {
-                                controller.hub.startVoiceEnrollment(enrollTarget)
-                            }
-                        },
-                    )
-                    RosieRowDivider(startIndent = 50.dp)
-                    RosieToggleRow(
-                        title = "Trust this device as Owner",
-                        checked = state.cfg.trustDeviceAsOwner,
-                        onCheckedChange = { enabled ->
-                            controller.hub.updateConfig { it.copy(trustDeviceAsOwner = enabled) }
-                        },
-                        leadingIcon = RosieIconId.SHIELD,
-                        leadingTint = if (state.cfg.trustDeviceAsOwner) c.sage else c.inkSecondary,
-                        activeColor = c.sage,
-                    )
+                if (state.enrollingProfile != null) {
+                    GuidedEnrollmentCard(state = state, controller = controller)
+                } else {
+                    RosieGroupedSection(title = "This device") {
+                        RosieSettingsRow(
+                            title = "Enroll this mic (40s) · $enrollTarget",
+                            leadingIcon = RosieIconId.MIC,
+                            leadingTint = c.accent,
+                            showChevron = true,
+                            onClick = { controller.hub.startVoiceEnrollment(enrollTarget) },
+                        )
+                        RosieRowDivider(startIndent = 50.dp)
+                        RosieToggleRow(
+                            title = "Trust this device as Owner",
+                            checked = state.cfg.trustDeviceAsOwner,
+                            onCheckedChange = { enabled ->
+                                controller.hub.updateConfig { it.copy(trustDeviceAsOwner = enabled) }
+                            },
+                            leadingIcon = RosieIconId.SHIELD,
+                            leadingTint = if (state.cfg.trustDeviceAsOwner) c.sage else c.inkSecondary,
+                            activeColor = c.sage,
+                        )
+                    }
                 }
             }
 
@@ -249,29 +294,18 @@ fun ProfileDetailScreen(
                     .padding(horizontal = RosieDimens.Gutter, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
-                val isRecordingThis = state.micTarget == dev.rosie.android.ui.RosieSessionHub.MicTarget.ENROLL_VOICE &&
-                    state.enrollingProfile.equals(profile.name, ignoreCase = true)
-                val isSavingThis = state.micTarget != dev.rosie.android.ui.RosieSessionHub.MicTarget.ENROLL_VOICE &&
-                    state.enrollingProfile.equals(profile.name, ignoreCase = true)
-
-                RosieGroupedSection(title = "This device") {
-                    RosieSettingsRow(
-                        title = when {
-                            isRecordingThis -> "Recording · ${state.enrollSecondsLeft}s"
-                            isSavingThis -> "Saving voiceprint"
-                            else -> "Enroll this mic (5s)"
-                        },
-                        leadingIcon = if (isRecordingThis) RosieIconId.STOP else RosieIconId.MIC,
-                        leadingTint = if (isRecordingThis) c.coral else c.accent,
-                        showChevron = !isRecordingThis && !isSavingThis,
-                        onClick = {
-                            if (isRecordingThis) {
-                                controller.hub.stopMicCapture(cancel = false)
-                            } else if (!isSavingThis) {
-                                controller.hub.startVoiceEnrollment(profile.name)
-                            }
-                        },
-                    )
+                if (state.enrollingProfile.equals(profile.name, ignoreCase = true)) {
+                    GuidedEnrollmentCard(state = state, controller = controller)
+                } else {
+                    RosieGroupedSection(title = "This device") {
+                        RosieSettingsRow(
+                            title = "Enroll this mic (40s)",
+                            leadingIcon = RosieIconId.MIC,
+                            leadingTint = c.accent,
+                            showChevron = true,
+                            onClick = { controller.hub.startVoiceEnrollment(profile.name) },
+                        )
+                    }
                 }
 
                 RosieGroupedSection(title = "Identity") {
