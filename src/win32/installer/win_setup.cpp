@@ -64,6 +64,9 @@ static constexpr int   SDF_CACHE_CAP = 40;
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
 #define DWMWA_WINDOW_CORNER_PREFERENCE 33
 #endif
+#ifndef DWMWA_SYSTEMBACKDROP_TYPE
+#define DWMWA_SYSTEMBACKDROP_TYPE 38
+#endif
 
 /* Pure Native Rosie Desktop Neutral Obsidian palette (crisp, zero brownish tint; Wild Rose accent pops cleanly) */
 static constexpr uint32_t COL_BG         = 0x0B0C0Fu;
@@ -103,10 +106,11 @@ enum MascotFlightMode {
 };
 
 enum SdfStyle {
-    SDF_GLASS = 0,         /* Smoked rose-charcoal pill + soft top sheen */
-    SDF_GLASS_HOV,         /* Hovered smoked rose-charcoal pill */
-    SDF_PRIMARY,           /* `.rosie-btn-primary`: smoked pill + clipped rose bottom under-glow + shimmer rim */
-    SDF_PRIMARY_HOV,       /* Hovered `.rosie-btn-primary` with stronger rose under-glow */
+    SDF_GLASS = 0,         /* Smoked obsidian pill + soft top sheen */
+    SDF_GLASS_HOV,         /* Hovered smoked obsidian pill */
+    SDF_PRIMARY,           /* Primary pill: smoked obsidian + clipped rose bottom under-glow + shimmer rim */
+    SDF_PRIMARY_HOV,       /* Hovered primary pill with stronger rose under-glow */
+    SDF_NAV_ACTIVE,        /* Left sidebar active step: subtle left-middle glow + vertical fading left rim */
     SDF_TRACK,             /* Recessed smoked track for segmented controls & bars */
     SDF_GROUP,             /* Quiet smoked surface container for System switches */
     SDF_ROSE_BAR,          /* Smooth Wild-Rose luminous fill for VRAM / progress bar */
@@ -280,6 +284,8 @@ struct SetupApp {
 
     bool                      manage_mode;
     bool                      uninstall_mode;
+    bool                      demo_mode;      /* --demo / --dry-run: simulates full install UX without writing disk/reg */
+    bool                      acrylic_active; /* True on native Windows 10/11 when DWM Acrylic blur is enabled */
     bool                      running;
 };
 
@@ -1230,9 +1236,73 @@ static bool run_install_pipeline(SetupApp *a, bool skip_uac_and_net) {
     return true;
 }
 
+static bool is_running_under_wine(void) {
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    return nt && (GetProcAddress(nt, "wine_get_version") != NULL);
+}
+
+/* Enable native Windows 10/11 heavy Acrylic blur behind our ~89% opaque obsidian canvas.
+ * Automatically skipped under Wine (which lacks DWM backdrop compositing) so Wine stays crisp & opaque. */
+static bool try_enable_acrylic_backdrop(HWND hwnd, bool is_win11) {
+    if (!hwnd || is_running_under_wine()) return false;
+    MARGINS m = { -1, -1, -1, -1 };
+    if (FAILED(DwmExtendFrameIntoClientArea(hwnd, &m))) return false;
+
+    if (is_win11) {
+        DWORD backdrop = 3; /* DWMSBT_TRANSIENTWINDOW = heavy Acrylic frosted blur */
+        if (SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop)))) {
+            return true;
+        }
+    }
+
+    /* Windows 10 fallback: SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND) */
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        struct AccentPolicy { int state; int flags; uint32_t gradient_color; int anim_id; };
+        struct WinCompAttr  { DWORD attr; PVOID data; SIZE_T size; };
+        typedef BOOL (WINAPI *PFN_SetWCA)(HWND, WinCompAttr *);
+        auto pSetWCA = (PFN_SetWCA)(void *)GetProcAddress(u32, "SetWindowCompositionAttribute");
+        if (pSetWCA) {
+            AccentPolicy ap = { 4 /* ACCENT_ENABLE_ACRYLICBLURBEHIND */, 2, 0xE30F0C0Bu, 0 };
+            WinCompAttr  wc = { 19 /* WCA_ACCENT_POLICY */, &ap, sizeof(ap) };
+            if (pSetWCA(hwnd, &wc)) return true;
+        }
+    }
+    return false;
+}
+
+static bool run_demo_install_pipeline(SetupApp *a) {
+    setup_set_progress(a, 0, 12, "Preparing install folders");
+    Sleep(700);
+    setup_set_progress(a, 1, 34, "Installing Rosie");
+    Sleep(850);
+    setup_set_progress(a, 2, 58, "Checking drivers and firewall");
+    Sleep(850);
+    setup_set_progress(a, 3, 82, "Writing configuration");
+    Sleep(750);
+    setup_set_progress(a, 4, 96, "Generating TLS 1.3 keys");
+    Sleep(650);
+
+    rosie_strlcpy(a->pair_ip,    "192.168.1.42", sizeof(a->pair_ip));
+    rosie_strlcpy(a->secret_key, "demo7a9f3c1e8b4029d5e6a1c8f0b234", sizeof(a->secret_key));
+    rosie_strlcpy(a->host_key,   "9f86d081884c7d659a2feaa0c55ad015", sizeof(a->host_key));
+    if (rosie_remote_build_pair_uri(a->pair_ip, 7878, a->secret_key, a->host_key,
+                                    a->pair_uri, sizeof(a->pair_uri))) {
+        a->pair_qr_valid = rosie_qr_encode_str(a->pair_uri, &a->pair_qr);
+    }
+
+    setup_set_progress(a, 5, 100, "Installed (preview)");
+    Sleep(450);
+    EnterCriticalSection(&a->mu);
+    a->install_ok = true;
+    LeaveCriticalSection(&a->mu);
+    return true;
+}
+
 static DWORD WINAPI install_worker_thread(LPVOID ud) {
     SetupApp *a = (SetupApp *)ud;
-    (void)run_install_pipeline(a, false);
+    if (a->demo_mode) (void)run_demo_install_pipeline(a);
+    else              (void)run_install_pipeline(a, false);
     if (a->hwnd) PostMessageW(a->hwnd, WM_APP + 1, 0, 0);
     return 0;
 }
@@ -1305,13 +1375,14 @@ static ID2D1Bitmap *sdf_get_bitmap(SetupApp *a, int w_px, int h_px, int rad_px, 
     float by = fmaxf(0.0f, hh - rad - 0.5f);
 
     float br = 0.0f, bg = 0.0f, bb = 0.0f;
-    bool has_sheen = false, has_underglow = false, strong_glow = false, is_bar_grad = false;
+    bool has_sheen = false, has_underglow = false, has_left_glow = false, strong_glow = false, is_bar_grad = false;
 
     switch (style) {
     case SDF_GLASS:       rgb_from_hex(COL_PILL, &br, &bg, &bb);       has_sheen = true; break;
     case SDF_GLASS_HOV:   rgb_from_hex(COL_PILL_HOV, &br, &bg, &bb);   has_sheen = true; break;
     case SDF_PRIMARY:     rgb_from_hex(COL_PRIMARY_BG, &br, &bg, &bb); has_sheen = true; has_underglow = true; break;
     case SDF_PRIMARY_HOV: rgb_from_hex(COL_PRIMARY_HV, &br, &bg, &bb); has_sheen = true; has_underglow = true; strong_glow = true; break;
+    case SDF_NAV_ACTIVE:  rgb_from_hex(0x161922u, &br, &bg, &bb);      has_sheen = true; has_left_glow = true; break;
     case SDF_TRACK:       rgb_from_hex(COL_TRACK, &br, &bg, &bb);      has_sheen = true; break;
     case SDF_GROUP:       rgb_from_hex(COL_SURFACE, &br, &bg, &bb);    has_sheen = true; break;
     case SDF_ROSE_BAR:    rgb_from_hex(COL_ROSE, &br, &bg, &bb);       is_bar_grad = true; break;
@@ -1356,6 +1427,27 @@ static ID2D1Bitmap *sdf_get_bitmap(SetupApp *a, int w_px, int h_px, int rad_px, 
                 cr += (1.0f - cr) * sh;
                 cg += (1.0f - cg) * sh;
                 cb += (1.0f - cb) * sh;
+            }
+            if (has_left_glow) {
+                /* Quiet, understated left-middle Wild-Rose glow for active sidebar step (breaks bottom-glow repetition!) */
+                float gx = u / 0.34f;
+                float gy = (v - 0.50f) / 0.54f;
+                float gd = sqrtf(gx * gx + gy * gy);
+                if (gd < 1.0f) {
+                    float fall = 1.0f - gd;
+                    float ga = 0.22f * fall * fall;
+                    cr = cr + (r_rose - cr) * ga;
+                    cg = cg + (g_rose - cg) * ga;
+                    cb = cb + (b_rose - cb) * ga;
+                }
+                /* Subtle vertical fading left-middle edge accent (2px wide, fades smoothly top & bottom) */
+                if (x < 2 && v > 0.16f && v < 0.84f) {
+                    float rim_v = 1.0f - fabsf((v - 0.50f) / 0.34f);
+                    float ra = 0.58f * rim_v * rim_v;
+                    cr = cr + (r_blush - cr) * ra;
+                    cg = cg + (g_blush - cg) * ra;
+                    cb = cb + (b_blush - cb) * ra;
+                }
             }
             if (has_underglow) {
                 /* Exact `.rosie-btn-primary::before`: clipped bottom radial rose glow at (50%, 112%) */
@@ -1479,30 +1571,33 @@ static void d2d_discard_target(SetupApp *a) {
 }
 
 static void bake_bg_atmosphere(SetupApp *a) {
-    /* Subtle cool-obsidian native studio vignette (zero brownish tint; lets Wild Rose accent gleam!) */
+    /* Subtle cool-obsidian native studio vignette (~89% opaque over Windows Acrylic blur, 100% on Wine) */
     const int w = 160, h = 100;
     uint8_t *buf = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
     if (!buf) return;
     float br, bg, bb;
     rgb_from_hex(COL_BG, &br, &bg, &bb);
+    float alpha = a->acrylic_active ? 0.89f : 1.0f;
     for (int y = 0; y < h; y++) {
         float ny = (float)y / (float)(h - 1);
         for (int x = 0; x < w; x++) {
             float nx = ((float)x / (float)(w - 1) - 0.5f) / 0.65f;
             float d  = sqrtf(nx * nx + ny * ny * 1.35f);
             float g  = (d < 1.0f) ? (0.042f * (1.0f - d) * (1.0f - d)) : 0.0f;
-            float r  = br + (0.48f - br) * g;
-            float gr = bg + (0.54f - bg) * g;
-            float b  = bb + (0.68f - bb) * g;
+            float r  = (br + (0.48f - br) * g) * alpha;
+            float gr = (bg + (0.54f - bg) * g) * alpha;
+            float b  = (bb + (0.68f - bb) * g) * alpha;
             uint8_t *p = buf + ((size_t)y * (size_t)w + (size_t)x) * 4u;
             p[0] = (uint8_t)lrint(clamp01(b) * 255.0);
             p[1] = (uint8_t)lrint(clamp01(gr) * 255.0);
             p[2] = (uint8_t)lrint(clamp01(r) * 255.0);
-            p[3] = 255u;
+            p[3] = (uint8_t)lrint(clamp01(alpha) * 255.0);
         }
     }
     D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          a->acrylic_active ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+        96.0f, 96.0f
     );
     (void)a->rt->CreateBitmap(D2D1::SizeU((UINT32)w, (UINT32)h), buf, (UINT32)(w * 4), bp, &a->bg_glow_bmp);
     free(buf);
@@ -1518,7 +1613,8 @@ static bool d2d_ensure_target(SetupApp *a) {
 
     D2D1_RENDER_TARGET_PROPERTIES rtp = D2D1::RenderTargetProperties(
         D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          a->acrylic_active ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
         96.0f * a->dpi_scale,
         96.0f * a->dpi_scale
     );
@@ -2211,10 +2307,24 @@ static void render_setup(SetupApp *a) {
     a->hit_count = 0;
 
     a->rt->BeginDraw();
-    a->rt->Clear(hex_col(COL_BG));
-    if (a->bg_glow_bmp) {
-        a->rt->DrawBitmap(a->bg_glow_bmp, D2D1::RectF(0.0f, 0.0f, WIN_DIP_W, WIN_DIP_H * 0.65f),
-                          1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    if (a->acrylic_active) {
+        /* 89% opaque obsidian over heavy native DWM Acrylic frosted blur (~11% subtle glass translucency) */
+        a->rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+        if (a->bg_glow_bmp) {
+            a->rt->DrawBitmap(a->bg_glow_bmp, D2D1::RectF(0.0f, 0.0f, WIN_DIP_W, WIN_DIP_H),
+                              1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        }
+    } else {
+        a->rt->Clear(hex_col(COL_BG));
+        if (a->bg_glow_bmp) {
+            a->rt->DrawBitmap(a->bg_glow_bmp, D2D1::RectF(0.0f, 0.0f, WIN_DIP_W, WIN_DIP_H * 0.65f),
+                              1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        }
+    }
+
+    if (a->demo_mode) {
+        draw_text(a, "Preview mode", snap_rect(a, 18.0f, 16.0f, 140.0f, 34.0f),
+                  a->fmt_caption, hex_col(COL_SUBTLE, 0.85f));
     }
 
     const float ui_rev   = (float)clamp01(a->sp_ui_reveal.value);
@@ -2254,9 +2364,9 @@ static void render_setup(SetupApp *a) {
             float nav_y0   = 254.0f + ui_y;
             float nav_step = 36.0f;
 
-            /* Authentic `.rosie-btn-primary` smoked under-glow gliding active step pill (ZERO redundant dots!) */
+            /* Gliding active step with subtle left-middle glow & vertical left rim (not bottom-glow!) */
             float ay = nav_y0 + (float)a->sp_nav.value * nav_step;
-            draw_sdf_rrect(a, snap_rect(a, 24.0f, ay, LEFT_COL_W - 24.0f, ay + 32.0f), 16.0f, SDF_PRIMARY, setup_a);
+            draw_sdf_rrect(a, snap_rect(a, 24.0f, ay, LEFT_COL_W - 24.0f, ay + 32.0f), 10.0f, SDF_NAV_ACTIVE, setup_a);
 
             for (int i = 0; i < 4; i++) {
                 float sy = nav_y0 + i * nav_step;
@@ -2264,7 +2374,7 @@ static void render_setup(SetupApp *a) {
                 if (setup_a > 0.4f) add_hit(a, srect, HIT_NAV_0 + i);
                 bool act = ((int)a->page == i);
                 bool hov = (a->hover_id == HIT_NAV_0 + i);
-                if (!act && hov) draw_sdf_rrect(a, srect, 16.0f, SDF_GLASS_HOV, setup_a * 0.55f);
+                if (!act && hov) draw_sdf_rrect(a, srect, 10.0f, SDF_GLASS_HOV, setup_a * 0.45f);
                 draw_text(a, kSteps[i], snap_rect(a, 42.0f, sy, LEFT_COL_W - 30.0f, sy + 32.0f),
                           a->fmt_small, act ? hex_col(COL_INK_STRONG, setup_a) : hex_col(COL_MUTED, setup_a));
             }
@@ -2767,12 +2877,14 @@ static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             show_toast(&g_s, setup_copy_utf8(hwnd, g_s.host_key) ? "Copied Host Key" : "Clipboard busy");
             break;
         case HIT_LAUNCH: {
-            char exe_p[380];
-            snprintf(exe_p, sizeof(exe_p), "%s\\rosie.exe", g_s.plan.install_dir);
-            wchar_t wexe[MAX_PATH * 2], wdir[MAX_PATH * 2];
-            utf8_to_wide(exe_p, wexe, (int)(sizeof(wexe) / sizeof(wexe[0])));
-            utf8_to_wide(g_s.plan.install_dir, wdir, (int)(sizeof(wdir) / sizeof(wdir[0])));
-            if (file_exists_u8(exe_p)) ShellExecuteW(NULL, L"open", wexe, NULL, wdir, SW_SHOWNORMAL);
+            if (!g_s.demo_mode) {
+                char exe_p[380];
+                snprintf(exe_p, sizeof(exe_p), "%s\\rosie.exe", g_s.plan.install_dir);
+                wchar_t wexe[MAX_PATH * 2], wdir[MAX_PATH * 2];
+                utf8_to_wide(exe_p, wexe, (int)(sizeof(wexe) / sizeof(wexe[0])));
+                utf8_to_wide(g_s.plan.install_dir, wdir, (int)(sizeof(wdir) / sizeof(wdir[0])));
+                if (file_exists_u8(exe_p)) ShellExecuteW(NULL, L"open", wexe, NULL, wdir, SW_SHOWNORMAL);
+            }
             g_s.running = false;
             PostQuitMessage(0);
             break;
@@ -2874,6 +2986,9 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
 
     g_s.uninstall_mode = (cmd && strstr(cmd, "--uninstall") != NULL);
     g_s.manage_mode    = (cmd && strstr(cmd, "--manage") != NULL);
+    g_s.demo_mode      = (cmd && (strstr(cmd, "--demo") != NULL ||
+                                  strstr(cmd, "--dry-run") != NULL ||
+                                  strstr(cmd, "--test-ui") != NULL));
     g_s.page           = g_s.uninstall_mode ? PAGE_UNINSTALL : PAGE_OVERVIEW;
     if (g_s.uninstall_mode) {
         g_s.flight_mode = FLIGHT_DONE;
@@ -2911,6 +3026,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
     DWORD corners = 2;
     (void)DwmSetWindowAttribute(g_s.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     (void)DwmSetWindowAttribute(g_s.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
+    g_s.acrylic_active = try_enable_acrylic_backdrop(g_s.hwnd, g_s.hw.is_win11);
 
     if (!d2d_init(&g_s)) {
         MessageBoxW(NULL, L"Direct2D initialization failed.", L"Rosie Setup", MB_OK | MB_ICONERROR);
