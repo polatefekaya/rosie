@@ -26,10 +26,31 @@ typedef enum {
 } RosieInstallPreset;
 
 typedef enum {
-    ROSIE_INST_MODEL_NONE = 0, /* Skip local GGUF (remote host / API / stream-only) */
+    ROSIE_INST_MODEL_NONE = 0, /* Skip local dictation GGUF (remote host / stream-only) */
     ROSIE_INST_MODEL_E2B  = 1, /* Gemma 4 E2B (~4.2 GB, ideal for 6-9 GB VRAM) */
     ROSIE_INST_MODEL_E4B  = 2  /* Gemma 4 E4B (~6.5 GB, ideal for >= 10 GB VRAM) */
 } RosieInstallModelChoice;
+
+typedef enum {
+    ROSIE_INST_TTS_SUPERTONIC3 = 0, /* Supertonic 3 (CPU ONNX, 0 MB VRAM, ~90ms, EN/TR) */
+    ROSIE_INST_TTS_CHATTERBOX  = 1, /* Chatterbox (GPU expressive TTS, ~2.2 GB VRAM) */
+    ROSIE_INST_TTS_QWEN3_TTS   = 2, /* Qwen3-TTS (GPU multilingual TTS, ~3.2 GB VRAM) */
+    ROSIE_INST_TTS_OFF         = 3  /* Disable local voice replies */
+} RosieInstallTtsChoice;
+
+typedef enum {
+    ROSIE_INST_CHAT_SHARED     = 0, /* Share dictation model (0 extra VRAM) */
+    ROSIE_INST_CHAT_QWEN35_9B  = 1, /* Qwen 3.5 9B local Chat & Agent (~6.4 GB VRAM) */
+    ROSIE_INST_CHAT_GEMMA4_E4B = 2, /* Gemma 4 E4B local Chat & Agent (~6.5 GB VRAM) */
+    ROSIE_INST_CHAT_NONE       = 3  /* API / cloud provider or disabled */
+} RosieInstallChatChoice;
+
+typedef enum {
+    ROSIE_INST_VISION_AUTO        = 0, /* Auto (use Gemma 4 built-in SigLIP vision) */
+    ROSIE_INST_VISION_QWEN3_VL_8B = 1, /* Qwen 3 VL 8B Specialist (~5.8 GB VRAM, dynamic slot) */
+    ROSIE_INST_VISION_GEMMA4      = 2, /* Gemma 4 Vision (built-in) */
+    ROSIE_INST_VISION_OFF         = 3  /* Disable local screen vision */
+} RosieInstallVisionChoice;
 
 #define ROSIE_BROWSER_CHROME  (1u << 0)
 #define ROSIE_BROWSER_EDGE    (1u << 1)
@@ -39,6 +60,7 @@ typedef enum {
 typedef struct {
     char     gpu_name[128];
     uint32_t vram_mb;
+    uint64_t ram_total_mb;         /* System RAM in MiB */
     uint8_t  hw_codec_mask;        /* VWP_SCODEC_BIT_* */
     uint8_t  browsers_mask;        /* ROSIE_BROWSER_* */
     bool     has_vdd;              /* Virtual Display Driver already installed */
@@ -49,20 +71,27 @@ typedef struct {
 } RosieHostHardware;
 
 typedef struct {
-    RosieInstallPreset      preset;
-    RosieInstallModelChoice model;
-    bool                    install_wake;
-    bool                    install_vdd;
-    bool                    install_vigem;
-    bool                    install_vmic;
-    bool                    configure_firewall;
-    bool                    install_browser_bridge;
-    bool                    autostart;
-    bool                    enable_server_on_boot;
-    char                    install_dir[260];
-    char                    primary_lang[8];
-    char                    secondary_lang[8];
-    char                    palette[24];
+    RosieInstallPreset       preset;
+    RosieInstallModelChoice  model;              /* Dictation (ASR) model */
+    RosieInstallTtsChoice    tts;                /* Text-to-speech engine */
+    RosieInstallChatChoice   chat_model;         /* Local Chat & Agent model */
+    RosieInstallVisionChoice vision_model;       /* Local Vision specialist */
+    char                     dictation_path[260];/* Optional local .gguf path */
+    char                     tts_path[260];      /* Optional local TTS folder */
+    char                     chat_path[260];     /* Optional local Chat/Agent .gguf */
+    char                     vision_path[260];   /* Optional local Vision .gguf */
+    bool                     install_wake;
+    bool                     install_vdd;
+    bool                     install_vigem;
+    bool                     install_vmic;
+    bool                     configure_firewall;
+    bool                     install_browser_bridge;
+    bool                     autostart;
+    bool                     enable_server_on_boot;
+    char                     install_dir[260];
+    char                     primary_lang[8];
+    char                     secondary_lang[8];
+    char                     palette[24];
 } RosieInstallPlan;
 
 typedef struct {
@@ -92,6 +121,9 @@ bool rosie_inst_plan_needs_elevation(const RosieInstallPlan  *plan,
 /* Estimate total download & disk footprint in MB (overflow-safe, accounts for already-installed drivers). */
 uint64_t rosie_inst_plan_estimate_mb(const RosieInstallPlan  *plan,
                                      const RosieHostHardware *hw);
+
+/* Estimate peak active GPU VRAM usage in MiB for the selected dictation/TTS/chat/vision models. */
+uint64_t rosie_inst_plan_estimate_vram_mb(const RosieInstallPlan *plan);
 
 /* Strict install directory validation (blocks traversal "..", UNC "\\", control chars, shell metachars). */
 bool rosie_inst_validate_dir(const char *path);

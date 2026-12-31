@@ -2344,6 +2344,21 @@ static void test_installer_plan_and_pairing_torture(void) {
     rosie_inst_plan_from_preset(&plan, (RosieInstallPreset)99, &hw);
     ASSERT_EQ_INT((int)plan.preset, (int)ROSIE_INST_PRESET_FULL);
 
+    /* Multi-model VRAM estimator + TOML serialization with custom paths */
+    ASSERT_EQ_INT((int)rosie_inst_plan_estimate_vram_mb(NULL), 0);
+    rosie_inst_plan_from_preset(&plan, ROSIE_INST_PRESET_STREAM_HOST, &hw);
+    ASSERT_EQ_INT((int)rosie_inst_plan_estimate_vram_mb(&plan), 0);
+    hw.vram_mb = 16384u;
+    rosie_inst_plan_from_preset(&plan, ROSIE_INST_PRESET_FULL, &hw);
+    ASSERT_EQ_INT((int)plan.chat_model, (int)ROSIE_INST_CHAT_QWEN35_9B);
+    ASSERT_TRUE(rosie_inst_plan_estimate_vram_mb(&plan) > 12000ULL);
+    rosie_strlcpy(plan.chat_path, "C:\\Models\\qwen3.5-9b.gguf", sizeof(plan.chat_path));
+    char vram_toml[2560];
+    size_t vram_toml_n = rosie_inst_generate_config_toml(&plan, vram_toml, sizeof(vram_toml));
+    ASSERT_TRUE(vram_toml_n > 100u);
+    ASSERT_TRUE(strstr(vram_toml, "C:\\\\Models\\\\qwen3.5-9b.gguf") != NULL);
+    ASSERT_TRUE(strstr(vram_toml, "engine = \"supertonic3\"") != NULL);
+
     /* 3. Driver catalog invariants (Open/Closed data integrity) */
     size_t cat_n = 0u;
     const RosieDriverArtifact *cat = rosie_inst_driver_catalog(&cat_n);
